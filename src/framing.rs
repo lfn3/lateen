@@ -19,3 +19,34 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Resul
     reader.read_exact(&mut buf).await?;
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hegel::generators as gs;
+    use hegel::TestCase;
+
+    /// write_frame followed by read_frame returns the original bytes.
+    #[tokio::test]
+    #[hegel::test]
+    async fn roundtrip(tc: TestCase) {
+        let data = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(4096));
+        let mut buf: Vec<u8> = Vec::new();
+        write_frame(&mut buf, &data).await.unwrap();
+        let mut cursor = std::io::Cursor::new(buf);
+        let got = read_frame(&mut cursor).await.unwrap();
+        assert_eq!(got, data);
+    }
+
+    /// The 4-byte prefix encodes the payload length as a big-endian u32.
+    #[tokio::test]
+    #[hegel::test]
+    async fn length_prefix_encoding(tc: TestCase) {
+        let data = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(4096));
+        let mut buf: Vec<u8> = Vec::new();
+        write_frame(&mut buf, &data).await.unwrap();
+        let prefix = u32::from_be_bytes(buf[..4].try_into().unwrap());
+        assert_eq!(prefix as usize, data.len());
+        assert_eq!(buf.len(), 4 + data.len());
+    }
+}
