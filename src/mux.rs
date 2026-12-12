@@ -7,7 +7,7 @@ use crate::{
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -28,13 +28,17 @@ struct Pending {
 
 type PendingMap = Arc<Mutex<Pending>>;
 
-/// Locks the pending map, recovering it if the mutex is poisoned.
+/// Locks the pending map.
 ///
-/// Every critical section is a single map insert/remove/drain or flag write,
-/// so a panic while holding the lock cannot leave `Pending` half-updated; the
-/// data is still consistent and safe to keep using.
+/// # Panics
+///
+/// If the mutex is poisoned, i.e. another thread panicked while holding it.
+#[expect(
+    clippy::expect_used,
+    reason = "a poisoned lock means something has already gone badly wrong; fail loudly rather than carry on"
+)]
 fn lock(pending: &Mutex<Pending>) -> MutexGuard<'_, Pending> {
-    pending.lock().unwrap_or_else(PoisonError::into_inner)
+    pending.lock().expect("pending map mutex poisoned")
 }
 
 /// A [`Transport`] that handles request multiplexing over any [`RpcSink`] +
