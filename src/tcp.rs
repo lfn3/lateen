@@ -1,7 +1,7 @@
 use crate::{
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    framing::read_frame,
+    framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame},
     mux::MultiplexedTransport,
     transport::{RpcSink, RpcSource},
 };
@@ -26,8 +26,9 @@ pub struct TcpSource {
 impl RpcSink for TcpSink {
     async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
         let encoded = postcard::to_allocvec(&frame)?;
+        let prefix = encode_len_prefix(encoded.len(), DEFAULT_MAX_FRAME_SIZE)?;
         let mut framed = Vec::with_capacity(4 + encoded.len());
-        framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&prefix);
         framed.extend_from_slice(&encoded);
         self.write_tx
             .send(framed)
@@ -60,5 +61,31 @@ impl MultiplexedTransport<TcpSink> {
             TcpSink { write_tx },
             TcpSource { read_half },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request whose encoding is over the frame limit is refused with an
+    /// IO error and never handed to the writer task.
+    #[tokio::test]
+    async fn send_refuses_oversized_frame() {
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let sink = TcpSink { write_tx };
+        let frame = RequestFrame {
+            id: 1,
+            service: "S".into(),
+            method: "m".into(),
+            payload: vec![0u8; DEFAULT_MAX_FRAME_SIZE],
+        };
+
+        let err = sink.send(frame).await.unwrap_err();
+        let TransportError::Io(io_err) = err else {
+            panic!("expected TransportError::Io, got {err:?}");
+        };
+        assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(write_rx.try_recv().is_err());
     }
 }
