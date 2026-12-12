@@ -2,10 +2,21 @@
 members = [".", "rpc-macros"]
 resolver = "2"
 
+# Lints shared by every crate in the workspace. Crates opt in with
+# `[lints] workspace = true`.
+[workspace.lints.clippy]
+# Library code should return errors rather than panic. Tests may still use
+# unwrap/expect (see clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+
 [package]
 name = "rpc"
 version = "0.1.0"
 edition = "2024"
+
+[lints]
+workspace = true
 
 [dependencies]
 rpc-macros = { path = "rpc-macros" }
