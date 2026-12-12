@@ -355,3 +355,38 @@ async fn tcp_multiplexed_concurrent_calls() {
         assert_eq!(resp.echo, format!("pong: {}", i));
     }
 }
+
+#[tokio::test]
+async fn tcp_server_drops_connection_with_oversized_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // A length prefix of 4 GiB - 1, far over the frame limit, and no body.
+    stream.write_all(&[0xFF; 4]).await.unwrap();
+
+    // The server must close the connection rather than allocate the buffer
+    // and wait for a body that never comes.
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("server kept the connection open after an oversized prefix")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "expected EOF from the server");
+
+    // Other connections are still served.
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let client = PingServiceClient::new(transport);
+    let resp = client
+        .ping(PingRequest {
+            text: "still here".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: still here");
+}
