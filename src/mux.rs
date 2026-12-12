@@ -7,7 +7,7 @@ use crate::{
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -27,6 +27,15 @@ struct Pending {
 }
 
 type PendingMap = Arc<Mutex<Pending>>;
+
+/// Locks the pending map, recovering it if the mutex is poisoned.
+///
+/// Every critical section is a single map insert/remove/drain or flag write,
+/// so a panic while holding the lock cannot leave `Pending` half-updated; the
+/// data is still consistent and safe to keep using.
+fn lock(pending: &Mutex<Pending>) -> MutexGuard<'_, Pending> {
+    pending.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A [`Transport`] that handles request multiplexing over any [`RpcSink`] +
 /// [`RpcSource`] pair.
@@ -76,7 +85,7 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         {
-            let mut pending = self.inner.pending.lock().unwrap();
+            let mut pending = lock(&self.inner.pending);
             if pending.closed {
                 return Err(TransportError::ConnectionClosed);
             }
@@ -91,7 +100,7 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         };
 
         if let Err(e) = self.inner.sink.send(frame).await {
-            self.inner.pending.lock().unwrap().waiters.remove(&id);
+            lock(&self.inner.pending).waiters.remove(&id);
             return Err(e);
         }
 
@@ -103,12 +112,12 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
 
 async fn reader_task<So: RpcSource>(mut source: So, pending: PendingMap) {
     while let Ok(frame) = source.recv().await {
-        if let Some(tx) = pending.lock().unwrap().waiters.remove(&frame.id) {
+        if let Some(tx) = lock(&pending).waiters.remove(&frame.id) {
             let _ = tx.send(Ok(frame.payload));
         }
     }
     let waiters: Vec<_> = {
-        let mut pending = pending.lock().unwrap();
+        let mut pending = lock(&pending);
         pending.closed = true;
         pending.waiters.drain().map(|(_, tx)| tx).collect()
     };

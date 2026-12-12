@@ -1,0 +1,4 @@
+# Let tests use unwrap/expect; the workspace denies them everywhere else
+# (see [workspace.lints.clippy] in Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
