@@ -1,11 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use crate::{
     WireResponse,
     frame::{RequestFrame, ResponseFrame},
     framing::{read_frame, write_frame},
     transport::ServiceDispatcher,
 };
+use std::{collections::HashMap, sync::Arc};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 type Dispatchers = Arc<HashMap<String, Box<dyn ServiceDispatcher>>>;
 
@@ -92,15 +92,11 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
 
         tokio::spawn(async move {
             let id = frame.id;
-            let wire_response =
-                if let Some(dispatcher) = dispatchers.get(frame.service.as_str()) {
-                    dispatcher.dispatch(&frame.method, &frame.payload).await
-                } else {
-                    WireResponse::ProtocolError(format!(
-                        "unknown service: {}",
-                        frame.service
-                    ))
-                };
+            let wire_response = if let Some(dispatcher) = dispatchers.get(frame.service.as_str()) {
+                dispatcher.dispatch(&frame.method, &frame.payload).await
+            } else {
+                WireResponse::ProtocolError(format!("unknown service: {}", frame.service))
+            };
 
             let response_frame = ResponseFrame {
                 id,

@@ -46,9 +46,7 @@ struct ChannelSource {
 }
 
 impl RpcSource for ChannelSource {
-    fn recv(
-        &mut self,
-    ) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
+    fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
         async move { self.rx.recv().await.ok_or(TransportError::ConnectionClosed) }
     }
 }
@@ -66,11 +64,18 @@ fn harness() -> Harness {
     let (resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport =
         MultiplexedTransport::new(ChannelSink { tx: req_tx }, ChannelSource { rx: resp_rx });
-    Harness { transport, requests: req_rx, responses: resp_tx }
+    Harness {
+        transport,
+        requests: req_rx,
+        responses: resp_tx,
+    }
 }
 
 fn ok(id: u32, body: &[u8]) -> ResponseFrame {
-    ResponseFrame { id, payload: WireResponse::Ok(body.to_vec()) }
+    ResponseFrame {
+        id,
+        payload: WireResponse::Ok(body.to_vec()),
+    }
 }
 
 /// Bounds every await on the transport so a regression shows up as a test
@@ -168,7 +173,9 @@ async fn response_with_unknown_id_is_ignored() {
     let id = within(h.requests.recv()).await.unwrap().id;
 
     // A stray response must not be delivered to, or break, the pending call.
-    h.responses.send(ok(id.wrapping_add(1000), b"stray")).unwrap();
+    h.responses
+        .send(ok(id.wrapping_add(1000), b"stray"))
+        .unwrap();
     h.responses.send(ok(id, b"mine")).unwrap();
 
     assert_eq!(unwrap_ok(within(call).await.unwrap().unwrap()), b"mine");
@@ -181,7 +188,9 @@ async fn sink_failure_is_returned_to_the_caller() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
 
-    let err = within(transport.call("Svc", "m", vec![])).await.unwrap_err();
+    let err = within(transport.call("Svc", "m", vec![]))
+        .await
+        .unwrap_err();
     assert!(matches!(err, TransportError::SendError), "got {err:?}");
 }
 
@@ -196,7 +205,10 @@ async fn pending_call_fails_when_the_source_closes() {
     drop(h.responses);
 
     let err = within(call).await.unwrap().unwrap_err();
-    assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
+    assert!(
+        matches!(err, TransportError::ConnectionClosed),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -215,7 +227,10 @@ async fn all_pending_calls_fail_when_the_source_closes() {
 
     for call in calls {
         let err = within(call).await.unwrap().unwrap_err();
-        assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
+        assert!(
+            matches!(err, TransportError::ConnectionClosed),
+            "got {err:?}"
+        );
     }
 }
 
@@ -231,6 +246,11 @@ async fn call_after_source_closes_fails() {
 
     let result =
         tokio::time::timeout(Duration::from_secs(1), h.transport.call("Svc", "m", vec![])).await;
-    let err = result.expect("call hung after the source closed").unwrap_err();
-    assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
+    let err = result
+        .expect("call hung after the source closed")
+        .unwrap_err();
+    assert!(
+        matches!(err, TransportError::ConnectionClosed),
+        "got {err:?}"
+    );
 }

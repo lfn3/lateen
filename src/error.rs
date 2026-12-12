@@ -90,7 +90,10 @@ mod tests {
     #[test]
     fn source_is_set_for_wrapped_errors_only() {
         let transport: E = CallError::Transport(TransportError::SendError);
-        assert_eq!(transport.source().unwrap().to_string(), "channel send error");
+        assert_eq!(
+            transport.source().unwrap().to_string(),
+            "channel send error"
+        );
 
         let ser: E = CallError::Serialization(postcard_error());
         assert!(ser.source().is_some());

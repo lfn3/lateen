@@ -60,11 +60,18 @@ async fn inmemory_ping_ok() {
 
     let client = PingServiceClient::new(transport);
     let resp = client
-        .ping(PingRequest { text: "hello".into() })
+        .ping(PingRequest {
+            text: "hello".into(),
+        })
         .await
         .unwrap();
 
-    assert_eq!(resp, PingResponse { echo: "pong: hello".into() });
+    assert_eq!(
+        resp,
+        PingResponse {
+            echo: "pong: hello".into()
+        }
+    );
 }
 
 #[tokio::test]
@@ -112,7 +119,10 @@ async fn inmemory_concurrent_calls() {
         .map(|i| {
             let c = client.clone();
             tokio::spawn(async move {
-                c.ping(PingRequest { text: i.to_string() }).await
+                c.ping(PingRequest {
+                    text: i.to_string(),
+                })
+                .await
             })
         })
         .collect();
@@ -179,10 +189,7 @@ async fn start_server_with(server: Server) -> u16 {
     drop(listener);
 
     tokio::spawn(async move {
-        server
-            .serve(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
+        server.serve(format!("127.0.0.1:{port}")).await.unwrap();
     });
 
     // Give the server a moment to start.
@@ -199,7 +206,9 @@ async fn tcp_ping_ok() {
 
     let client = PingServiceClient::new(transport);
     let resp = client
-        .ping(PingRequest { text: "world".into() })
+        .ping(PingRequest {
+            text: "world".into(),
+        })
         .await
         .unwrap();
 
@@ -215,7 +224,9 @@ async fn tcp_service_error_propagates() {
 
     let client = PingServiceClient::new(transport);
     let err = client
-        .reject(PingRequest { text: "oops".into() })
+        .reject(PingRequest {
+            text: "oops".into(),
+        })
         .await
         .unwrap_err();
 
@@ -260,7 +271,10 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
-    let payload = postcard::to_allocvec(&PingRequest { text: "after".into() }).unwrap();
+    let payload = postcard::to_allocvec(&PingRequest {
+        text: "after".into(),
+    })
+    .unwrap();
     let request = RequestFrame {
         id: 7,
         service: "PingService".into(),
@@ -328,7 +342,10 @@ async fn tcp_multiplexed_concurrent_calls() {
         .map(|i| {
             let c = client.clone();
             tokio::spawn(async move {
-                c.ping(PingRequest { text: i.to_string() }).await
+                c.ping(PingRequest {
+                    text: i.to_string(),
+                })
+                .await
             })
         })
         .collect();

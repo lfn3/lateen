@@ -18,5 +18,4 @@ pub use transport::{RpcSink, RpcSource, ServiceDispatcher, Transport};
 
 /// Owned boxed future, used by [`ServiceDispatcher::dispatch`] to enable
 /// object-safe async dispatch across multiple service types.
-pub type BoxFuture<'a, T> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

@@ -121,11 +121,12 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
     let attrs = &input.attrs;
     let generics = &input.generics;
 
-    let handler_items: Vec<TokenStream2> =
-        input.items.iter().map(rewrite_handler_item).collect();
+    let handler_items: Vec<TokenStream2> = input.items.iter().map(rewrite_handler_item).collect();
 
     let methods = collect_methods(&input)?;
-    let client_methods = methods.iter().map(|m| gen_client_method(m, &service_name_lit));
+    let client_methods = methods
+        .iter()
+        .map(|m| gen_client_method(m, &service_name_lit));
     let dispatch_arms = methods.iter().map(gen_dispatch_arm);
 
     Ok(quote! {
@@ -282,7 +283,10 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
 
 fn extract_result_types(ty: &Type) -> syn::Result<(&Type, &Type)> {
     let Type::Path(tp) = ty else {
-        return Err(syn::Error::new_spanned(ty, "#[rpc] methods must return Result<T, E>"));
+        return Err(syn::Error::new_spanned(
+            ty,
+            "#[rpc] methods must return Result<T, E>",
+        ));
     };
 
     let seg = tp

@@ -1,14 +1,14 @@
-use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpStream, ToSocketAddrs, tcp::OwnedReadHalf},
-    sync::mpsc,
-};
 use crate::{
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
     framing::read_frame,
     mux::MultiplexedTransport,
     transport::{RpcSink, RpcSource},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpStream, ToSocketAddrs, tcp::OwnedReadHalf},
+    sync::mpsc,
 };
 
 pub type TcpTransport = MultiplexedTransport<TcpSink>;
@@ -33,7 +33,9 @@ impl RpcSink for TcpSink {
             let mut framed = Vec::with_capacity(4 + encoded.len());
             framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
             framed.extend_from_slice(&encoded);
-            self.write_tx.send(framed).map_err(|_| TransportError::SendError)
+            self.write_tx
+                .send(framed)
+                .map_err(|_| TransportError::SendError)
         }
     }
 }

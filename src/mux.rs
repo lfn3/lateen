@@ -1,3 +1,9 @@
+use crate::{
+    WireResponse,
+    error::TransportError,
+    frame::RequestFrame,
+    transport::{RpcSink, RpcSource, Transport},
+};
 use std::{
     collections::HashMap,
     future::Future,
@@ -7,12 +13,6 @@ use std::{
     },
 };
 use tokio::sync::oneshot;
-use crate::{
-    WireResponse,
-    error::TransportError,
-    frame::RequestFrame,
-    transport::{RpcSink, RpcSource, Transport},
-};
 
 type PendingMap = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<WireResponse, TransportError>>>>>;
 
@@ -48,7 +48,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
 
 impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
@@ -76,7 +78,9 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
                 return Err(e);
             }
 
-            reply_rx.await.map_err(|_| TransportError::ConnectionClosed)?
+            reply_rx
+                .await
+                .map_err(|_| TransportError::ConnectionClosed)?
         }
     }
 }

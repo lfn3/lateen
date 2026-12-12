@@ -1,9 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
 use crate::{
     WireResponse,
     error::TransportError,
     transport::{ServiceDispatcher, Transport},
 };
+use std::{collections::HashMap, sync::Arc};
 
 /// An in-process [`Transport`] that dispatches calls directly to registered
 /// handlers without any networking.
@@ -56,9 +56,10 @@ impl Transport for InMemoryTransport {
         payload: Vec<u8>,
     ) -> impl std::future::Future<Output = Result<WireResponse, TransportError>> + Send + '_ {
         async move {
-            let dispatcher = self.dispatchers.get(service).ok_or_else(|| {
-                TransportError::UnknownService(service.to_string())
-            })?;
+            let dispatcher = self
+                .dispatchers
+                .get(service)
+                .ok_or_else(|| TransportError::UnknownService(service.to_string()))?;
             Ok(dispatcher.dispatch(method, &payload).await)
         }
     }
