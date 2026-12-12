@@ -55,3 +55,57 @@ impl<E> From<TransportError> for CallError<E> {
         Self::Transport(e)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    type E = CallError<String>;
+
+    fn postcard_error() -> postcard::Error {
+        postcard::from_bytes::<String>(&[]).unwrap_err()
+    }
+
+    #[test]
+    fn display_prefixes_each_variant() {
+        let transport: E = CallError::Transport(TransportError::ConnectionClosed);
+        assert_eq!(transport.to_string(), "transport error: connection closed");
+
+        let service: E = CallError::Service("nope".into());
+        assert_eq!(service.to_string(), "service error: nope");
+
+        let protocol: E = CallError::Protocol("unknown method: x".into());
+        assert_eq!(protocol.to_string(), "protocol error: unknown method: x");
+
+        let ser: E = CallError::Serialization(postcard_error());
+        assert!(
+            ser.to_string().starts_with("serialization error: "),
+            "got {ser}"
+        );
+    }
+
+    #[test]
+    fn source_is_set_for_wrapped_errors_only() {
+        let transport: E = CallError::Transport(TransportError::SendError);
+        assert_eq!(transport.source().unwrap().to_string(), "channel send error");
+
+        let ser: E = CallError::Serialization(postcard_error());
+        assert!(ser.source().is_some());
+
+        let service: E = CallError::Service("nope".into());
+        assert!(service.source().is_none());
+
+        let protocol: E = CallError::Protocol("bad".into());
+        assert!(protocol.source().is_none());
+    }
+
+    #[test]
+    fn from_transport_error_wraps_it() {
+        let err: E = TransportError::ConnectionClosed.into();
+        assert!(matches!(
+            err,
+            CallError::Transport(TransportError::ConnectionClosed)
+        ));
+    }
+}

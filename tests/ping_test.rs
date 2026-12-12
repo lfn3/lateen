@@ -123,6 +123,49 @@ async fn inmemory_concurrent_calls() {
     }
 }
 
+// ── Protocol errors ───────────────────────────────────────────────────────────
+
+/// A client-side view of `PingService` that has drifted from the server: it
+/// knows a method the server lacks, and sends `ping` a request type the server
+/// cannot decode. The trait name, and so the service name, is the same.
+mod drifted {
+    use super::{PingError, PingResponse};
+
+    #[rpc::rpc]
+    pub trait PingService {
+        async fn ping(&self, req: u32) -> Result<PingResponse, PingError>;
+        async fn missing(&self) -> Result<PingResponse, PingError>;
+    }
+}
+
+fn drifted_client() -> drifted::PingServiceClient<InMemoryTransport> {
+    let transport = InMemoryTransport::builder()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .build();
+    drifted::PingServiceClient::new(transport)
+}
+
+#[tokio::test]
+async fn unknown_method_is_protocol_error() {
+    let err = drifted_client().missing().await.unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "unknown method: missing");
+}
+
+#[tokio::test]
+async fn undecodable_request_is_protocol_error() {
+    // A u32 of 1_000_000 decodes as a string length far past the end of the
+    // payload, so the server cannot deserialize a PingRequest from it.
+    let err = drifted_client().ping(1_000_000).await.unwrap_err();
+    assert!(
+        matches!(err, rpc::CallError::Protocol(_)),
+        "expected CallError::Protocol, got {:?}",
+        err
+    );
+}
+
 // ── TCP end-to-end tests ──────────────────────────────────────────────────────
 
 async fn start_server() -> u16 {
@@ -177,6 +220,101 @@ async fn tcp_service_error_propagates() {
         panic!("expected CallError::Service, got {:?}", err);
     };
     assert_eq!(e.message, "rejected: oops");
+}
+
+#[tokio::test]
+async fn tcp_unknown_service_is_protocol_error() {
+    // A server with no services registered.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    tokio::spawn(Server::default().serve(format!("127.0.0.1:{port}")));
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let client = PingServiceClient::new(transport);
+    let err = client
+        .ping(PingRequest { text: "x".into() })
+        .await
+        .unwrap_err();
+
+    // Note: the in-memory transport reports this case as
+    // `CallError::Transport(UnknownService)` instead.
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "unknown service: PingService");
+}
+
+#[tokio::test]
+async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
+    use rpc::frame::{RequestFrame, ResponseFrame};
+    use rpc::framing::{read_frame, write_frame};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // A correctly length-prefixed frame whose body is not a RequestFrame.
+    write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
+
+    // A valid request on the same connection must still be answered.
+    let payload = postcard::to_allocvec(&PingRequest { text: "after".into() }).unwrap();
+    let request = RequestFrame {
+        id: 7,
+        service: "PingService".into(),
+        method: "ping".into(),
+        payload,
+    };
+    write_frame(&mut stream, &postcard::to_allocvec(&request).unwrap())
+        .await
+        .unwrap();
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("server did not answer after a malformed frame")
+        .unwrap();
+    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    assert_eq!(response.id, 7);
+    let rpc::WireResponse::Ok(bytes) = response.payload else {
+        panic!("expected WireResponse::Ok, got {:?}", response.payload);
+    };
+    let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(resp.echo, "pong: after");
+}
+
+#[tokio::test]
+async fn tcp_pending_call_fails_when_server_disconnects() {
+    // A "server" that reads one request and then closes the connection
+    // without replying.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = rpc::framing::read_frame(&mut stream).await;
+    });
+
+    let transport = TcpTransport::connect(addr).await.unwrap();
+    let client = PingServiceClient::new(transport);
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.ping(PingRequest { text: "x".into() }),
+    )
+    .await
+    .expect("call hung after the server disconnected")
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            rpc::CallError::Transport(rpc::TransportError::ConnectionClosed)
+        ),
+        "got {:?}",
+        err
+    );
 }
 
 #[tokio::test]
