@@ -17,4 +17,4 @@ thiserror = "2"
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-hegeltest = "0.15"
+hegeltest = "0.54"
