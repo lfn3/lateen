@@ -14,7 +14,20 @@ use crate::{
     transport::{RpcSink, RpcSource, Transport},
 };
 
-type PendingMap = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<WireResponse, TransportError>>>>>;
+type Waiter = oneshot::Sender<Result<WireResponse, TransportError>>;
+
+/// In-flight calls awaiting a response, plus whether the reader task has
+/// exited. Both live under one lock so a call can never register after the
+/// reader's final drain.
+#[derive(Default)]
+struct Pending {
+    waiters: HashMap<u32, Waiter>,
+    /// Set by the reader task when the source fails. Once set, no response
+    /// will ever arrive, so new calls fail immediately.
+    closed: bool,
+}
+
+type PendingMap = Arc<Mutex<Pending>>;
 
 /// A [`Transport`] that handles request multiplexing over any [`RpcSink`] +
 /// [`RpcSource`] pair.
@@ -34,7 +47,7 @@ struct Inner<Si: RpcSink> {
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
     pub fn new<So: RpcSource>(sink: Si, source: So) -> Self {
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         tokio::spawn(reader_task(source, Arc::clone(&pending)));
         Self {
             inner: Arc::new(Inner {
@@ -62,7 +75,13 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         async move {
             let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = oneshot::channel();
-            self.inner.pending.lock().unwrap().insert(id, reply_tx);
+            {
+                let mut pending = self.inner.pending.lock().unwrap();
+                if pending.closed {
+                    return Err(TransportError::ConnectionClosed);
+                }
+                pending.waiters.insert(id, reply_tx);
+            }
 
             let frame = RequestFrame {
                 id,
@@ -72,7 +91,7 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
             };
 
             if let Err(e) = self.inner.sink.send(frame).await {
-                self.inner.pending.lock().unwrap().remove(&id);
+                self.inner.pending.lock().unwrap().waiters.remove(&id);
                 return Err(e);
             }
 
@@ -85,14 +104,18 @@ async fn reader_task<So: RpcSource>(mut source: So, pending: PendingMap) {
     loop {
         match source.recv().await {
             Ok(frame) => {
-                if let Some(tx) = pending.lock().unwrap().remove(&frame.id) {
+                if let Some(tx) = pending.lock().unwrap().waiters.remove(&frame.id) {
                     let _ = tx.send(Ok(frame.payload));
                 }
             }
             Err(_) => break,
         }
     }
-    let waiters: Vec<_> = pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
+    let waiters: Vec<_> = {
+        let mut pending = pending.lock().unwrap();
+        pending.closed = true;
+        pending.waiters.drain().map(|(_, tx)| tx).collect()
+    };
     for tx in waiters {
         let _ = tx.send(Err(TransportError::ConnectionClosed));
     }

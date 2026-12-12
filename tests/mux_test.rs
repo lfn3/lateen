@@ -219,10 +219,9 @@ async fn all_pending_calls_fail_when_the_source_closes() {
     }
 }
 
-/// Once the reader task has exited, nothing ever completes a new call's
-/// pending entry, so the call waits forever instead of failing.
+/// Once the reader task has exited no response can ever arrive, so a new call
+/// must fail straight away rather than wait forever.
 #[tokio::test]
-#[ignore = "known bug: calls made after the source closes never resolve"]
 async fn call_after_source_closes_fails() {
     let h = harness();
     drop(h.responses);
