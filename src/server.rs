@@ -1,7 +1,7 @@
 use crate::{
     WireResponse,
     frame::{RequestFrame, ResponseFrame},
-    framing::{read_frame, write_frame},
+    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
     transport::ServiceDispatcher,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -102,9 +102,30 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
                 id,
                 payload: wire_response,
             };
-            if let Ok(bytes) = postcard::to_allocvec(&response_frame) {
+            if let Some(bytes) = encode_response(&response_frame) {
                 let _ = resp_tx.send(bytes);
             }
         });
     }
+}
+
+/// Encodes a response frame for the writer task.
+///
+/// `write_frame` refuses frames over [`DEFAULT_MAX_FRAME_SIZE`], and the
+/// writer task stops on any write error, so an oversized response must never
+/// reach it. One that would is replaced by a `ProtocolError` with the same id,
+/// so the caller gets an error and the connection keeps serving.
+fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
+    let bytes = postcard::to_allocvec(frame).ok()?;
+    if bytes.len() <= DEFAULT_MAX_FRAME_SIZE {
+        return Some(bytes);
+    }
+    let too_large = ResponseFrame {
+        id: frame.id,
+        payload: WireResponse::ProtocolError(format!(
+            "response too large: {} bytes, limit {DEFAULT_MAX_FRAME_SIZE}",
+            bytes.len()
+        )),
+    };
+    postcard::to_allocvec(&too_large).ok()
 }
