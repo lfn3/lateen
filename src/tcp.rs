@@ -24,30 +24,21 @@ pub struct TcpSource {
 }
 
 impl RpcSink for TcpSink {
-    fn send(
-        &self,
-        frame: RequestFrame,
-    ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + '_ {
-        async move {
-            let encoded = postcard::to_allocvec(&frame)?;
-            let mut framed = Vec::with_capacity(4 + encoded.len());
-            framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-            framed.extend_from_slice(&encoded);
-            self.write_tx
-                .send(framed)
-                .map_err(|_| TransportError::SendError)
-        }
+    async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
+        let encoded = postcard::to_allocvec(&frame)?;
+        let mut framed = Vec::with_capacity(4 + encoded.len());
+        framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&encoded);
+        self.write_tx
+            .send(framed)
+            .map_err(|_| TransportError::SendError)
     }
 }
 
 impl RpcSource for TcpSource {
-    fn recv(
-        &mut self,
-    ) -> impl std::future::Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
-        async move {
-            let bytes = read_frame(&mut self.read_half).await?;
-            postcard::from_bytes::<ResponseFrame>(&bytes).map_err(Into::into)
-        }
+    async fn recv(&mut self) -> Result<ResponseFrame, TransportError> {
+        let bytes = read_frame(&mut self.read_half).await?;
+        postcard::from_bytes::<ResponseFrame>(&bytes).map_err(Into::into)
     }
 }
 

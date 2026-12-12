@@ -19,11 +19,8 @@ struct ChannelSink {
 }
 
 impl RpcSink for ChannelSink {
-    fn send(
-        &self,
-        frame: RequestFrame,
-    ) -> impl Future<Output = Result<(), TransportError>> + Send + '_ {
-        async move { self.tx.send(frame).map_err(|_| TransportError::SendError) }
+    async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
+        self.tx.send(frame).map_err(|_| TransportError::SendError)
     }
 }
 
@@ -31,11 +28,8 @@ impl RpcSink for ChannelSink {
 struct FailingSink;
 
 impl RpcSink for FailingSink {
-    fn send(
-        &self,
-        _frame: RequestFrame,
-    ) -> impl Future<Output = Result<(), TransportError>> + Send + '_ {
-        async { Err(TransportError::SendError) }
+    async fn send(&self, _frame: RequestFrame) -> Result<(), TransportError> {
+        Err(TransportError::SendError)
     }
 }
 
@@ -46,8 +40,8 @@ struct ChannelSource {
 }
 
 impl RpcSource for ChannelSource {
-    fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
-        async move { self.rx.recv().await.ok_or(TransportError::ConnectionClosed) }
+    async fn recv(&mut self) -> Result<ResponseFrame, TransportError> {
+        self.rx.recv().await.ok_or(TransportError::ConnectionClosed)
     }
 }
 

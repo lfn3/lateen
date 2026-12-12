@@ -49,18 +49,16 @@ impl InMemoryTransport {
 }
 
 impl Transport for InMemoryTransport {
-    fn call(
+    async fn call(
         &self,
         service: &'static str,
         method: &'static str,
         payload: Vec<u8>,
-    ) -> impl std::future::Future<Output = Result<WireResponse, TransportError>> + Send + '_ {
-        async move {
-            let dispatcher = self
-                .dispatchers
-                .get(service)
-                .ok_or_else(|| TransportError::UnknownService(service.to_string()))?;
-            Ok(dispatcher.dispatch(method, &payload).await)
-        }
+    ) -> Result<WireResponse, TransportError> {
+        let dispatcher = self
+            .dispatchers
+            .get(service)
+            .ok_or_else(|| TransportError::UnknownService(service.to_string()))?;
+        Ok(dispatcher.dispatch(method, &payload).await)
     }
 }

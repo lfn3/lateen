@@ -6,7 +6,6 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -55,45 +54,38 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
 }
 
 impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    fn call(
+    async fn call(
         &self,
         service: &'static str,
         method: &'static str,
         payload: Vec<u8>,
-    ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send + '_ {
-        async move {
-            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-            let (reply_tx, reply_rx) = oneshot::channel();
-            self.inner.pending.lock().unwrap().insert(id, reply_tx);
+    ) -> Result<WireResponse, TransportError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.pending.lock().unwrap().insert(id, reply_tx);
 
-            let frame = RequestFrame {
-                id,
-                service: service.to_string(),
-                method: method.to_string(),
-                payload,
-            };
+        let frame = RequestFrame {
+            id,
+            service: service.to_string(),
+            method: method.to_string(),
+            payload,
+        };
 
-            if let Err(e) = self.inner.sink.send(frame).await {
-                self.inner.pending.lock().unwrap().remove(&id);
-                return Err(e);
-            }
-
-            reply_rx
-                .await
-                .map_err(|_| TransportError::ConnectionClosed)?
+        if let Err(e) = self.inner.sink.send(frame).await {
+            self.inner.pending.lock().unwrap().remove(&id);
+            return Err(e);
         }
+
+        reply_rx
+            .await
+            .map_err(|_| TransportError::ConnectionClosed)?
     }
 }
 
 async fn reader_task<So: RpcSource>(mut source: So, pending: PendingMap) {
-    loop {
-        match source.recv().await {
-            Ok(frame) => {
-                if let Some(tx) = pending.lock().unwrap().remove(&frame.id) {
-                    let _ = tx.send(Ok(frame.payload));
-                }
-            }
-            Err(_) => break,
+    while let Ok(frame) = source.recv().await {
+        if let Some(tx) = pending.lock().unwrap().remove(&frame.id) {
+            let _ = tx.send(Ok(frame.payload));
         }
     }
     let waiters: Vec<_> = pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
