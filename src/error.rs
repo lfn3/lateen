@@ -67,6 +67,7 @@ mod tests {
         postcard::from_bytes::<String>(&[]).unwrap_err()
     }
 
+    /// Display names the kind of failure before the wrapped message.
     #[test]
     fn display_prefixes_each_variant() {
         let transport: E = CallError::Transport(TransportError::ConnectionClosed);
@@ -85,6 +86,7 @@ mod tests {
         );
     }
 
+    /// Only variants that wrap another error expose it as the source.
     #[test]
     fn source_is_set_for_wrapped_errors_only() {
         let transport: E = CallError::Transport(TransportError::SendError);
@@ -100,6 +102,7 @@ mod tests {
         assert!(protocol.source().is_none());
     }
 
+    /// A TransportError converts into CallError::Transport.
     #[test]
     fn from_transport_error_wraps_it() {
         let err: E = TransportError::ConnectionClosed.into();

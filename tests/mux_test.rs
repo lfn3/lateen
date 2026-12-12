@@ -1,13 +1,17 @@
-//! Tests for `MultiplexedTransport` driven by in-process mock sinks and
-//! sources, so failure modes can be triggered deterministically.
+// Tests for `MultiplexedTransport`, driven by in-process mock sinks and
+// sources so that failure modes can be triggered deterministically.
 
 use std::time::Duration;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use rpc::{
     MultiplexedTransport, RpcSink, RpcSource, Transport, TransportError, WireResponse,
     frame::{RequestFrame, ResponseFrame},
 };
 use tokio::sync::mpsc;
+
+// ── Mock sinks and sources ────────────────────────────────────────────────────
 
 /// Forwards every sent frame to the test over a channel.
 struct ChannelSink {
@@ -42,10 +46,14 @@ struct ChannelSource {
 }
 
 impl RpcSource for ChannelSource {
-    fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
+    fn recv(
+        &mut self,
+    ) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_ {
         async move { self.rx.recv().await.ok_or(TransportError::ConnectionClosed) }
     }
 }
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
 struct Harness {
     transport: MultiplexedTransport<ChannelSink>,
@@ -58,18 +66,11 @@ fn harness() -> Harness {
     let (resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport =
         MultiplexedTransport::new(ChannelSink { tx: req_tx }, ChannelSource { rx: resp_rx });
-    Harness {
-        transport,
-        requests: req_rx,
-        responses: resp_tx,
-    }
+    Harness { transport, requests: req_rx, responses: resp_tx }
 }
 
 fn ok(id: u32, body: &[u8]) -> ResponseFrame {
-    ResponseFrame {
-        id,
-        payload: WireResponse::Ok(body.to_vec()),
-    }
+    ResponseFrame { id, payload: WireResponse::Ok(body.to_vec()) }
 }
 
 /// Bounds every await on the transport so a regression shows up as a test
@@ -86,6 +87,8 @@ fn unwrap_ok(resp: WireResponse) -> Vec<u8> {
         other => panic!("expected WireResponse::Ok, got {other:?}"),
     }
 }
+
+// ── Request routing ───────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn request_frame_carries_service_method_and_payload() {
@@ -119,24 +122,42 @@ async fn each_call_gets_a_distinct_id() {
     assert_eq!(ids.len(), 3, "ids were not unique: {ids:?}");
 }
 
+/// However the responses to a batch of in-flight calls are ordered, each
+/// caller receives the response to its own request.
 #[tokio::test]
-async fn out_of_order_responses_reach_the_right_caller() {
+#[hegel::test]
+async fn responses_in_any_order_reach_the_right_caller(tc: TestCase) {
+    // One sort key per call. Answering in key order gives an arbitrary
+    // permutation of the calls.
+    let keys = tc.draw(gs::vecs(gs::integers::<u32>()).min_size(1).max_size(32));
+
     let mut h = harness();
+    let calls: Vec<_> = (0..keys.len())
+        .map(|i| {
+            let t = h.transport.clone();
+            tokio::spawn(async move { t.call("Svc", "m", vec![i as u8]).await })
+        })
+        .collect();
 
-    let t = h.transport.clone();
-    let first = tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
-    let first_id = within(h.requests.recv()).await.unwrap().id;
+    // Requests reach the sink in whatever order the tasks ran; the payload
+    // says which call each one belongs to.
+    let mut requests = Vec::new();
+    for _ in 0..keys.len() {
+        requests.push(within(h.requests.recv()).await.unwrap());
+    }
+    requests.sort_by_key(|r| r.payload[0]);
 
-    let t = h.transport.clone();
-    let second = tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
-    let second_id = within(h.requests.recv()).await.unwrap().id;
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| keys[i]);
+    for i in order {
+        let req = &requests[i];
+        h.responses.send(ok(req.id, &req.payload)).unwrap();
+    }
 
-    // Answer the second call before the first.
-    h.responses.send(ok(second_id, b"second")).unwrap();
-    h.responses.send(ok(first_id, b"first")).unwrap();
-
-    assert_eq!(unwrap_ok(within(first).await.unwrap().unwrap()), b"first");
-    assert_eq!(unwrap_ok(within(second).await.unwrap().unwrap()), b"second");
+    for (i, call) in calls.into_iter().enumerate() {
+        let body = unwrap_ok(within(call).await.unwrap().unwrap());
+        assert_eq!(body, vec![i as u8]);
+    }
 }
 
 #[tokio::test]
@@ -147,22 +168,20 @@ async fn response_with_unknown_id_is_ignored() {
     let id = within(h.requests.recv()).await.unwrap().id;
 
     // A stray response must not be delivered to, or break, the pending call.
-    h.responses
-        .send(ok(id.wrapping_add(1000), b"stray"))
-        .unwrap();
+    h.responses.send(ok(id.wrapping_add(1000), b"stray")).unwrap();
     h.responses.send(ok(id, b"mine")).unwrap();
 
     assert_eq!(unwrap_ok(within(call).await.unwrap().unwrap()), b"mine");
 }
+
+// ── Failures ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn sink_failure_is_returned_to_the_caller() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
 
-    let err = within(transport.call("Svc", "m", vec![]))
-        .await
-        .unwrap_err();
+    let err = within(transport.call("Svc", "m", vec![])).await.unwrap_err();
     assert!(matches!(err, TransportError::SendError), "got {err:?}");
 }
 
@@ -177,10 +196,7 @@ async fn pending_call_fails_when_the_source_closes() {
     drop(h.responses);
 
     let err = within(call).await.unwrap().unwrap_err();
-    assert!(
-        matches!(err, TransportError::ConnectionClosed),
-        "got {err:?}"
-    );
+    assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
 }
 
 #[tokio::test]
@@ -199,10 +215,7 @@ async fn all_pending_calls_fail_when_the_source_closes() {
 
     for call in calls {
         let err = within(call).await.unwrap().unwrap_err();
-        assert!(
-            matches!(err, TransportError::ConnectionClosed),
-            "got {err:?}"
-        );
+        assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
     }
 }
 
@@ -218,11 +231,6 @@ async fn call_after_source_closes_fails() {
 
     let result =
         tokio::time::timeout(Duration::from_secs(1), h.transport.call("Svc", "m", vec![])).await;
-    let err = result
-        .expect("call hung after the source closed")
-        .unwrap_err();
-    assert!(
-        matches!(err, TransportError::ConnectionClosed),
-        "got {err:?}"
-    );
+    let err = result.expect("call hung after the source closed").unwrap_err();
+    assert!(matches!(err, TransportError::ConnectionClosed), "got {err:?}");
 }

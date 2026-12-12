@@ -146,7 +146,7 @@ fn drifted_client() -> drifted::PingServiceClient<InMemoryTransport> {
 }
 
 #[tokio::test]
-async fn unknown_method_is_protocol_error() {
+async fn inmemory_unknown_method_is_protocol_error() {
     let err = drifted_client().missing().await.unwrap_err();
     let rpc::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
@@ -155,7 +155,7 @@ async fn unknown_method_is_protocol_error() {
 }
 
 #[tokio::test]
-async fn undecodable_request_is_protocol_error() {
+async fn inmemory_undecodable_request_is_protocol_error() {
     // A u32 of 1_000_000 decodes as a string length far past the end of the
     // payload, so the server cannot deserialize a PingRequest from it.
     let err = drifted_client().ping(1_000_000).await.unwrap_err();
@@ -169,14 +169,17 @@ async fn undecodable_request_is_protocol_error() {
 // ── TCP end-to-end tests ──────────────────────────────────────────────────────
 
 async fn start_server() -> u16 {
+    start_server_with(Server::new().register(PingServiceDispatcher::new(EchoHandler))).await
+}
+
+async fn start_server_with(server: Server) -> u16 {
     // Bind to port 0 to get an OS-assigned free port.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
     tokio::spawn(async move {
-        Server::new()
-            .register(PingServiceDispatcher::new(EchoHandler))
+        server
             .serve(format!("127.0.0.1:{port}"))
             .await
             .unwrap();
@@ -225,12 +228,7 @@ async fn tcp_service_error_propagates() {
 #[tokio::test]
 async fn tcp_unknown_service_is_protocol_error() {
     // A server with no services registered.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    tokio::spawn(Server::default().serve(format!("127.0.0.1:{port}")));
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
+    let port = start_server_with(Server::default()).await;
     let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
