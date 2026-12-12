@@ -1,18 +1,17 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
-};
-use tokio::sync::oneshot;
 use crate::{
     WireResponse,
     error::TransportError,
     frame::RequestFrame,
     transport::{RpcSink, RpcSource, Transport},
 };
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+use tokio::sync::oneshot;
 
 type Waiter = oneshot::Sender<Result<WireResponse, TransportError>>;
 
@@ -61,54 +60,51 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
 
 impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
-    }
-}
-
-impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    fn call(
-        &self,
-        service: &'static str,
-        method: &'static str,
-        payload: Vec<u8>,
-    ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send + '_ {
-        async move {
-            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-            let (reply_tx, reply_rx) = oneshot::channel();
-            {
-                let mut pending = self.inner.pending.lock().unwrap();
-                if pending.closed {
-                    return Err(TransportError::ConnectionClosed);
-                }
-                pending.waiters.insert(id, reply_tx);
-            }
-
-            let frame = RequestFrame {
-                id,
-                service: service.to_string(),
-                method: method.to_string(),
-                payload,
-            };
-
-            if let Err(e) = self.inner.sink.send(frame).await {
-                self.inner.pending.lock().unwrap().waiters.remove(&id);
-                return Err(e);
-            }
-
-            reply_rx.await.map_err(|_| TransportError::ConnectionClosed)?
+        Self {
+            inner: Arc::clone(&self.inner),
         }
     }
 }
 
-async fn reader_task<So: RpcSource>(mut source: So, pending: PendingMap) {
-    loop {
-        match source.recv().await {
-            Ok(frame) => {
-                if let Some(tx) = pending.lock().unwrap().waiters.remove(&frame.id) {
-                    let _ = tx.send(Ok(frame.payload));
-                }
+impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
+    async fn call(
+        &self,
+        service: &'static str,
+        method: &'static str,
+        payload: Vec<u8>,
+    ) -> Result<WireResponse, TransportError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut pending = self.inner.pending.lock().unwrap();
+            if pending.closed {
+                return Err(TransportError::ConnectionClosed);
             }
-            Err(_) => break,
+            pending.waiters.insert(id, reply_tx);
+        }
+
+        let frame = RequestFrame {
+            id,
+            service: service.to_string(),
+            method: method.to_string(),
+            payload,
+        };
+
+        if let Err(e) = self.inner.sink.send(frame).await {
+            self.inner.pending.lock().unwrap().waiters.remove(&id);
+            return Err(e);
+        }
+
+        reply_rx
+            .await
+            .map_err(|_| TransportError::ConnectionClosed)?
+    }
+}
+
+async fn reader_task<So: RpcSource>(mut source: So, pending: PendingMap) {
+    while let Ok(frame) = source.recv().await {
+        if let Some(tx) = pending.lock().unwrap().waiters.remove(&frame.id) {
+            let _ = tx.send(Ok(frame.payload));
         }
     }
     let waiters: Vec<_> = {

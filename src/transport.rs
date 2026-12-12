@@ -1,5 +1,9 @@
+use crate::{
+    BoxFuture, WireResponse,
+    error::TransportError,
+    frame::{RequestFrame, ResponseFrame},
+};
 use std::future::Future;
-use crate::{BoxFuture, WireResponse, error::TransportError, frame::{RequestFrame, ResponseFrame}};
 
 /// Sends a single RPC call and returns the server's [`WireResponse`].
 ///
@@ -19,8 +23,10 @@ pub trait Transport: Clone + Send + Sync + 'static {
 /// Implementations handle framing and I/O; the correlation/multiplexing layer
 /// lives in [`MultiplexedTransport`](crate::mux::MultiplexedTransport).
 pub trait RpcSink: Send + Sync + 'static {
-    fn send(&self, frame: RequestFrame)
-        -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+    fn send(
+        &self,
+        frame: RequestFrame,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 }
 
 /// Receives and deserializes a single [`ResponseFrame`] from some underlying channel.
@@ -29,8 +35,7 @@ pub trait RpcSink: Send + Sync + 'static {
 /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this; no
 /// external synchronization is needed.
 pub trait RpcSource: Send + 'static {
-    fn recv(&mut self)
-        -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
+    fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
 }
 
 /// Routes an incoming request to the correct method on a concrete handler.
@@ -41,9 +46,5 @@ pub trait RpcSource: Send + 'static {
 pub trait ServiceDispatcher: Send + Sync + 'static {
     fn service_name(&self) -> &'static str;
 
-    fn dispatch<'a>(
-        &'a self,
-        method: &'a str,
-        payload: &'a [u8],
-    ) -> BoxFuture<'a, WireResponse>;
+    fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, WireResponse>;
 }

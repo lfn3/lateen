@@ -23,8 +23,8 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hegel::generators as gs;
     use hegel::TestCase;
+    use hegel::generators as gs;
 
     /// write_frame followed by read_frame returns the original bytes.
     #[tokio::test]
