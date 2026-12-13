@@ -10,15 +10,22 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
-    pin::Pin,
-    sync::Arc,
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        watch,
+    },
+    task::JoinSet,
 };
 
 type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
@@ -39,15 +46,42 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 ///   connection without spawning anything, so the caller decides where and
 ///   how it runs.
 ///
+/// # Shutting down
+///
+/// Give the server a [`Shutdown`] with
+/// [`with_graceful_shutdown`](Self::with_graceful_shutdown), and trigger it to
+/// shut down gracefully. The server stops accepting, tells each client it is
+/// going away and runs no new requests, but finishes the ones it is running.
+/// A client of this crate then fails later calls with
+/// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown)
+/// without sending them, and closes its sending side as soon as no call is
+/// part-way through being sent. The server closes the connection once it has
+/// answered every request it read. Every call
+/// either gets its answer or fails with `ShuttingDown`, which means it was
+/// not run.
+///
+/// Without a `Shutdown`, dropping the future of [`serve`](Self::serve) or
+/// [`serve_listener`](Self::serve_listener) is the trigger: the connections it
+/// accepted shut down the same way.
+///
+/// A client that does not close its side holds its connection open until the
+/// [grace period](Self::grace_period) runs out, if one is set. The connection
+/// is then dropped, which cancels its handlers, and their callers fail with
+/// [`ConnectionClosed`](crate::TransportError::ConnectionClosed).
+///
 /// # Example
 /// ```rust,ignore
 /// Server::new()
 ///     .register(PingServiceDispatcher::new(MyPingHandler))
+///     .with_graceful_shutdown(&shutdown)
+///     .grace_period(Duration::from_secs(30))
 ///     .serve("127.0.0.1:9000")
 ///     .await?;
 /// ```
 pub struct Server {
     dispatchers: Dispatchers,
+    shutdown: Option<Shutdown>,
+    grace: Option<Duration>,
 }
 
 impl Default for Server {
@@ -60,6 +94,8 @@ impl Server {
     pub fn new() -> Self {
         Self {
             dispatchers: HashMap::new(),
+            shutdown: None,
+            grace: None,
         }
     }
 
@@ -69,29 +105,89 @@ impl Server {
         self
     }
 
+    /// Shuts the server down gracefully once `shutdown` is triggered (see
+    /// [Shutting down](Self#shutting-down)).
+    pub fn with_graceful_shutdown(mut self, shutdown: &Shutdown) -> Self {
+        self.shutdown = Some(shutdown.clone());
+        self
+    }
+
+    /// How long each connection may stay open once shutdown is triggered
+    /// before it is dropped. Without one, connections wait for their clients
+    /// however long that takes.
+    ///
+    /// A client of this crate stops sending as soon as it hears the server is
+    /// going away, so its connection closes once the calls it already sent are
+    /// answered: this only needs to cover the longest call.
+    pub fn grace_period(mut self, grace: Duration) -> Self {
+        self.grace = Some(grace);
+        self
+    }
+
     /// Binds `addr` and serves connections on it, handling accept errors as
     /// the [`TcpListener`] implementation of [`Listener`] does.
     ///
     /// Spawns a task per connection and per in-flight request onto the
-    /// current tokio runtime. Dropping the returned future stops accepting
-    /// connections; the ones already accepted keep being served by their
-    /// tasks.
+    /// current tokio runtime. Once shutdown is triggered, it stops accepting
+    /// (serving, to tell them it is going away, the connections already
+    /// waiting to be accepted) and completes when every connection has closed
+    /// and no handler is still running.
+    ///
+    /// Dropping the returned future stops accepting connections. The ones
+    /// already accepted keep running in their tasks: without
+    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), dropping it
+    /// triggers their shutdown; with it, they shut down when that is
+    /// triggered.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
 
-    /// Serves connections from `listener` until its `accept` returns an
-    /// error, which is returned.
+    /// Serves connections from `listener`. Spawns tasks, shuts down, and
+    /// behaves when dropped, as [`serve`](Self::serve) does.
     ///
-    /// Spawns tasks, and behaves when dropped, as [`serve`](Self::serve)
-    /// does.
-    pub async fn serve_listener(self, mut listener: impl Listener) -> io::Result<()> {
-        let dispatchers = Arc::new(self.dispatchers);
+    /// An error from [`Listener::accept`] is returned at once, leaving the
+    /// connections already accepted as dropping the future would.
+    pub async fn serve_listener<L: Listener>(self, mut listener: L) -> io::Result<()> {
+        let Self {
+            dispatchers,
+            shutdown,
+            grace,
+        } = self;
+        // Without a `Shutdown` of the caller's, dropping this future is the
+        // trigger.
+        let (shutdown, _trigger_on_drop) = match shutdown {
+            Some(shutdown) => (shutdown, None),
+            None => {
+                let shutdown = Shutdown::new();
+                (shutdown.clone(), Some(TriggerOnDrop(shutdown)))
+            }
+        };
+        let dispatchers = Arc::new(dispatchers);
+        let mut connections = DetachOnDrop(JoinSet::new());
+        let mut triggered = pin!(shutdown.triggered());
 
+        let spawn = |connections: &mut JoinSet<()>, io: L::Io| {
+            let dispatchers = Arc::clone(&dispatchers);
+            connections.spawn(serve_spawning(io, dispatchers, shutdown.clone(), grace));
+        };
         loop {
-            let io = listener.accept().await?;
-            tokio::spawn(serve_spawning(io, Arc::clone(&dispatchers)));
+            tokio::select! {
+                biased;
+                () = &mut triggered => break,
+                // Reap connections whose clients have hung up.
+                Some(_) = connections.0.join_next() => {}
+                io = listener.accept() => spawn(&mut connections.0, io?),
+            }
         }
+
+        // Clients waiting to be accepted have connected and may have sent
+        // calls already. Serving them tells them the server is going away;
+        // closing the listener would reset them with their calls unanswered.
+        for io in listener.accept_queued() {
+            spawn(&mut connections.0, io);
+        }
+        while connections.0.join_next().await.is_some() {}
+        Ok(())
     }
 
     /// Serves a single connection on the current task, without spawning.
@@ -102,38 +198,154 @@ impl Server {
     /// requests on the connection.
     ///
     /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered. Dropping
-    /// it before then cancels the handlers it is running and closes the
-    /// connection, so their callers fail with
+    /// fails, once the requests already received have been answered. Once
+    /// shutdown is triggered, a client of this crate stops sending at once, so
+    /// it completes when the calls already received are answered. Dropping it
+    /// before it completes, with or without
+    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), cancels the
+    /// handlers it is running and closes the connection, so their callers fail
+    /// with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
     {
+        // Without a `Shutdown`, one that is never triggered.
+        let shutdown = self.shutdown.clone().unwrap_or_default();
         let (reader, writer) = tokio::io::split(io);
         let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+        let run_request = move |frame| {
+            let _ = req_tx.send(frame);
+        };
 
-        tokio::join!(
-            read_requests(reader, resp_tx.clone(), move |frame| {
-                let _ = req_tx.send(frame);
-            }),
-            run_requests(&self.dispatchers, req_rx, resp_tx),
-            write_responses(writer, resp_rx),
-        );
+        let connection = async {
+            tokio::join!(
+                read_requests(reader, shutdown.triggered(), resp_tx.clone(), run_request),
+                run_requests(&self.dispatchers, req_rx, resp_tx),
+                write_responses(writer, &mut resp_rx),
+            );
+        };
+        // Past the grace period, dropping `connection` drops the handlers it
+        // was running, so none is left to wait for.
+        within_grace(connection, shutdown.triggered(), self.grace).await;
+    }
+}
+
+/// Starts a graceful shutdown of every server given it with
+/// [`Server::with_graceful_shutdown`]. Clones share one trigger.
+///
+/// To shut down on a signal, trigger it from wherever you wait for the
+/// signal:
+///
+/// ```rust,no_run
+/// # async fn f() -> std::io::Result<()> {
+/// let shutdown = rpc::Shutdown::new();
+/// // Give `shutdown` to the server and start it, then:
+/// tokio::signal::ctrl_c().await?;
+/// shutdown.trigger();
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Shutdown(Arc<watch::Sender<bool>>);
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shutdown {
+    pub fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(false)))
+    }
+
+    /// Starts the shutdown. Triggering it again does nothing.
+    pub fn trigger(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Completes once the shutdown is triggered, at once if it already was.
+    pub fn triggered(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut triggered = self.0.subscribe();
+        async move {
+            // Errs once every handle is dropped, after which nothing can
+            // trigger it.
+            if triggered.wait_for(|&yes| yes).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Runs `connection` until it completes, or until `grace` has passed since
+/// `triggered` completed, when it is dropped. Returns whether it completed.
+async fn within_grace(
+    connection: impl Future<Output = ()>,
+    triggered: impl Future<Output = ()>,
+    grace: Option<Duration>,
+) -> bool {
+    let Some(grace) = grace else {
+        connection.await;
+        return true;
+    };
+    let deadline = async move {
+        triggered.await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        biased;
+        () = connection => true,
+        () = deadline => false,
+    }
+}
+
+/// Triggers the shutdown when dropped.
+struct TriggerOnDrop(Shutdown);
+
+impl Drop for TriggerOnDrop {
+    fn drop(&mut self) {
+        self.0.trigger();
+    }
+}
+
+/// Leaves the connections running when the server's future is dropped.
+struct DetachOnDrop(JoinSet<()>);
+
+impl Drop for DetachOnDrop {
+    fn drop(&mut self) {
+        self.0.detach_all();
     }
 }
 
 /// A source of connections for [`Server::serve_listener`].
 ///
-/// The error policy lives here: `accept` retries whatever it can recover
-/// from, and an error it returns stops the server. To log accept errors, use
-/// a different policy, or accept from something other than TCP, implement
-/// this, for example as a wrapper around a [`TcpListener`].
+/// The accept-error policy lives here: `accept` retries what it can recover
+/// from, and an error it returns stops the server. Implement this, for
+/// example as a wrapper around a [`TcpListener`], to log accept errors, use a
+/// different policy, or accept from something other than TCP.
 pub trait Listener {
     type Io: AsyncRead + AsyncWrite + Send + 'static;
 
+    /// Must be cancel-safe: the server drops it unfinished whenever a
+    /// connection closes or shutdown is triggered, and no connection may be
+    /// lost when it does.
     fn accept(&mut self) -> impl Future<Output = io::Result<Self::Io>> + Send;
+
+    /// Called once on shutdown. Returns the connections already waiting,
+    /// without waiting for more, so they can be told the server is going away
+    /// rather than being reset. The default returns none.
+    fn accept_queued(self) -> Vec<Self::Io>
+    where
+        Self: Sized,
+    {
+        Vec::new()
+    }
 }
 
 /// Skips errors that concern only the incoming connection, backs off
@@ -155,6 +367,28 @@ impl Listener for TcpListener {
                     }
                     AcceptError::Fatal => return Err(e),
                 },
+            }
+        }
+    }
+
+    fn accept_queued(self) -> Vec<TcpStream> {
+        // Tokio only tries `accept` once the reactor has seen the listener
+        // become readable, so ask the socket directly instead.
+        let Ok(listener) = self.into_std() else {
+            return Vec::new();
+        };
+        let mut streams = Vec::new();
+        loop {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    let stream = stream
+                        .set_nonblocking(true)
+                        .and_then(|()| TcpStream::from_std(stream));
+                    streams.extend(stream.ok());
+                }
+                Err(e) if classify_accept_error(&e) == AcceptError::Connection => {}
+                // `WouldBlock` once the queue is empty.
+                Err(_) => return streams,
             }
         }
     }
@@ -216,55 +450,106 @@ fn classify_accept_error(e: &io::Error) -> AcceptError {
 
 /// Serves one connection, spawning a task per request so that requests on
 /// one connection can run in parallel on a multithreaded runtime.
-async fn serve_spawning<IO>(io: IO, dispatchers: Arc<Dispatchers>)
-where
+///
+/// Completes once the requests it received have been answered, even if the
+/// connection fails first. Past the grace period it drops the connection and
+/// cancels those tasks, completing once they have stopped. Dropping it
+/// cancels them without waiting.
+async fn serve_spawning<IO>(
+    io: IO,
+    dispatchers: Arc<Dispatchers>,
+    shutdown: Shutdown,
+    grace: Option<Duration>,
+) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (reader, writer) = tokio::io::split(io);
-    let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-    let error_tx = resp_tx.clone();
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+    // Never sent on: request tasks stop when it is dropped.
+    let (cancel, cancelled) = watch::channel(());
 
-    let spawn_request = move |frame| {
-        let dispatchers = Arc::clone(&dispatchers);
+    let spawn_request = {
         let resp_tx = resp_tx.clone();
-        tokio::spawn(async move {
-            if let Some(bytes) = respond(&dispatchers, frame).await {
-                let _ = resp_tx.send(bytes);
-            }
-        });
+        move |frame| {
+            let dispatchers = Arc::clone(&dispatchers);
+            let resp_tx = resp_tx.clone();
+            let mut cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    response = respond(&dispatchers, frame) => send_response(&resp_tx, response),
+                    _ = cancelled.changed() => {}
+                }
+            });
+        }
     };
 
-    tokio::join!(
-        read_requests(reader, error_tx, spawn_request),
-        write_responses(writer, resp_rx),
-    );
+    let connection = async {
+        tokio::join!(
+            read_requests(reader, shutdown.triggered(), resp_tx, spawn_request),
+            write_responses(writer, &mut resp_rx),
+        );
+    };
+    if !within_grace(connection, shutdown.triggered(), grace).await {
+        // Each request task holds a response sender until it stops, so the
+        // channel closes once no handler is still running.
+        drop(cancel);
+        while resp_rx.recv().await.is_some() {}
+    }
 }
 
 /// Reads request frames until the connection closes or fails, passing each
 /// to `on_request`. A frame that does not decode is answered with a protocol
 /// error if its id is readable, so its caller doesn't hang, and skipped
 /// otherwise.
+///
+/// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
+/// refuses every request it reads from then on.
 async fn read_requests(
     mut reader: impl AsyncRead + Unpin,
+    shutdown: impl Future,
     responses: UnboundedSender<Vec<u8>>,
     mut on_request: impl FnMut(RequestFrame),
 ) {
-    while let Ok(raw) = read_frame(&mut reader).await {
-        match postcard::from_bytes(&raw) {
-            Ok(frame) => on_request(frame),
-            Err(e) => {
-                // The id is the frame's first field.
-                if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
-                    let response = ResponseFrame {
-                        id,
-                        payload: WireResponse::ProtocolError(format!(
-                            "could not decode request frame: {e}"
-                        )),
+    let shutting_down = AtomicBool::new(false);
+    let mut read = pin!(async {
+        while let Ok(raw) = read_frame(&mut reader).await {
+            match postcard::from_bytes::<RequestFrame>(&raw) {
+                Ok(frame) if shutting_down.load(Ordering::Relaxed) => {
+                    let refusal = ResponseFrame {
+                        id: frame.id,
+                        payload: WireResponse::ShuttingDown,
                     };
-                    send_response(&responses, postcard::to_allocvec(&response).ok());
+                    send_response(&responses, postcard::to_allocvec(&refusal).ok());
+                }
+                Ok(frame) => on_request(frame),
+                Err(e) => {
+                    // The id is the frame's first field.
+                    if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
+                        let response = ResponseFrame {
+                            id,
+                            payload: WireResponse::ProtocolError(format!(
+                                "could not decode request frame: {e}"
+                            )),
+                        };
+                        send_response(&responses, postcard::to_allocvec(&response).ok());
+                    }
                 }
             }
         }
+    });
+    let announce = async {
+        shutdown.await;
+        shutting_down.store(true, Ordering::Relaxed);
+        let going_away = postcard::to_allocvec(&ResponseFrame::GOING_AWAY).ok();
+        send_response(&responses, going_away);
+    };
+
+    // A read cannot be cancelled without losing data, so it carries on after
+    // `announce` is done.
+    tokio::select! {
+        biased;
+        () = &mut read => {}
+        () = announce => read.await,
     }
 }
 
@@ -297,17 +582,22 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
     }
 }
 
-/// Writes encoded response frames until every sender is gone or writing
-/// fails.
+/// Writes encoded response frames until every sender is gone. Once writing
+/// fails it discards the rest, but still waits: a connection must not
+/// complete while the handlers that hold the senders are running.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
-    mut responses: UnboundedReceiver<Vec<u8>>,
+    responses: &mut UnboundedReceiver<Vec<u8>>,
 ) {
     while let Some(bytes) = responses.recv().await {
         if write_frame(&mut writer, &bytes).await.is_err() {
-            break;
+            drop(writer);
+            while responses.recv().await.is_some() {}
+            return;
         }
     }
+    // A split half doesn't close its side when dropped.
+    let _ = writer.shutdown().await;
 }
 
 /// Dispatches one request and encodes the response frame, or returns `None`
@@ -317,7 +607,9 @@ async fn write_responses(
 /// waits forever. Under [`Server::serve_connection`] the panic would also
 /// unwind through the whole connection, and every request on it.
 async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u8>> {
-    let payload = dispatch_frame(dispatchers, &frame).await;
+    let payload = dispatch_frame(dispatchers, &frame)
+        .await
+        .into_handler_reply(&frame.service, &frame.method);
     let response = ResponseFrame {
         id: frame.id,
         payload,

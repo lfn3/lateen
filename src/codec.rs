@@ -52,7 +52,7 @@
 //! # }
 //! ```
 
-use crate::{CallError, Transport, WireResponse};
+use crate::{CallError, Transport, TransportError, WireResponse};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Calls `service.method` with `req` and decodes the reply as `Resp`, or the
@@ -122,6 +122,7 @@ where
             Err(CallError::Service(err))
         }
         WireResponse::ProtocolError(msg) => Err(CallError::Protocol(msg)),
+        WireResponse::ShuttingDown => Err(CallError::Transport(TransportError::ShuttingDown)),
     }
 }
 
@@ -136,6 +137,7 @@ where
             "server returned a service error for a method that cannot fail",
         ))),
         WireResponse::ProtocolError(msg) => Err(CallError::Protocol(msg)),
+        WireResponse::ShuttingDown => Err(CallError::Transport(TransportError::ShuttingDown)),
     }
 }
 
@@ -237,6 +239,18 @@ mod tests {
         assert!(matches!(
             decode_response::<u32, String>(wire),
             Err(CallError::Protocol(msg)) if msg == "boom"
+        ));
+    }
+
+    #[test]
+    fn shutting_down_is_a_transport_error() {
+        assert!(matches!(
+            decode_response::<u32, String>(WireResponse::ShuttingDown),
+            Err(CallError::Transport(TransportError::ShuttingDown))
+        ));
+        assert!(matches!(
+            decode_infallible_response::<u32>(WireResponse::ShuttingDown),
+            Err(CallError::Transport(TransportError::ShuttingDown))
         ));
     }
 

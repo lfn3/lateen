@@ -19,7 +19,8 @@ pub type TcpTransport = MultiplexedTransport<TcpSink>;
 /// Sends length-prefixed frames over a TCP write half, through the
 /// connection's driver (see [`TcpTransport::from_stream`]).
 pub struct TcpSink {
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// `None` closes the write half after the frames queued before it.
+    write_tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
 }
 
 /// Reads length-prefixed frames from a TCP read half.
@@ -35,8 +36,12 @@ impl RpcSink for TcpSink {
         framed.extend_from_slice(&prefix);
         framed.extend_from_slice(&encoded);
         self.write_tx
-            .send(framed)
+            .send(Some(framed))
             .map_err(|_| TransportError::SendError)
+    }
+
+    fn close(&self) {
+        let _ = self.write_tx.send(None);
     }
 }
 
@@ -62,8 +67,9 @@ impl MultiplexedTransport<TcpSink> {
     ///
     /// The driver writes requests and reads responses, so calls only make
     /// progress while it is being polled. It completes when the connection
-    /// closes or fails; dropping every clone of the transport closes the
-    /// sending side, after which the server closes the connection. As with
+    /// closes or fails; dropping every clone of the transport, or the server
+    /// shutting down, closes the sending side, after which the server closes
+    /// the connection. As with
     /// [`with_driver`](Self::with_driver), calls fail once the driver has
     /// completed or been dropped.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
@@ -88,13 +94,14 @@ impl MultiplexedTransport<TcpSink> {
     }
 }
 
-/// Writes framed requests until every sender is gone or writing fails, then
-/// drops the write half, which shuts down the sending side of the stream.
+/// Writes framed requests until every sender is gone, the sink is closed or
+/// writing fails, then drops the write half, which shuts down the sending side
+/// of the stream.
 async fn write_requests(
     mut write_half: OwnedWriteHalf,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut frames: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
 ) {
-    while let Some(bytes) = frames.recv().await {
+    while let Some(Some(bytes)) = frames.recv().await {
         if write_half.write_all(&bytes).await.is_err() {
             break;
         }

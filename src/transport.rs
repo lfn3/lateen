@@ -27,6 +27,15 @@ pub trait RpcSink: Send + Sync + 'static {
         &self,
         frame: RequestFrame,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// Closes the sending side once the frames already sent have gone, so the
+    /// server sees that no more requests are coming.
+    ///
+    /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this
+    /// at most once, when the server is shutting down, after its last `send`
+    /// has returned. A sink that does nothing here keeps the connection open
+    /// until the server gives up waiting.
+    fn close(&self) {}
 }
 
 /// Receives and deserializes a single [`ResponseFrame`] from some underlying channel.
