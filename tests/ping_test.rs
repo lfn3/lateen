@@ -183,17 +183,16 @@ async fn start_server() -> u16 {
 }
 
 async fn start_server_with(server: Server) -> u16 {
-    // Bind to port 0 to get an OS-assigned free port.
+    // Bind to port 0 to get an OS-assigned free port, and hand the listener to
+    // the server rather than dropping it, so nothing else can take the port in
+    // between. Connections made before the server task first runs wait in the
+    // listener's backlog.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
 
     tokio::spawn(async move {
-        server.serve(format!("127.0.0.1:{port}")).await.unwrap();
+        server.serve_listener(listener).await.unwrap();
     });
-
-    // Give the server a moment to start.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     port
 }
 
@@ -267,7 +266,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .unwrap();
 
-    // A correctly length-prefixed frame whose body is not a RequestFrame.
+    // The leading varint overflows u32, so there is no id to reply to.
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
@@ -296,6 +295,34 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     };
     let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(resp.echo, "pong: after");
+}
+
+#[tokio::test]
+async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
+    use rpc::frame::ResponseFrame;
+    use rpc::framing::{read_frame, write_frame};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Unterminated service-name length.
+    let mut body = postcard::to_allocvec(&42u32).unwrap();
+    body.extend_from_slice(&[0xFF; 3]);
+    write_frame(&mut stream, &body).await.unwrap();
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("server did not answer an undecodable frame with a readable id")
+        .unwrap();
+    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    assert_eq!(response.id, 42);
+    assert!(
+        matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
+        "expected WireResponse::ProtocolError, got {:?}",
+        response.payload
+    );
 }
 
 #[tokio::test]
@@ -389,6 +416,147 @@ async fn tcp_server_drops_connection_with_oversized_prefix() {
         .await
         .unwrap();
     assert_eq!(resp.echo, "pong: still here");
+}
+
+/// A service whose handler panics, to check the server still answers.
+mod crashy {
+    #[rpc::rpc]
+    pub trait Crashy {
+        async fn boom(&self) -> Result<(), String>;
+    }
+
+    pub struct Panics;
+
+    impl Crashy for Panics {
+        async fn boom(&self) -> Result<(), String> {
+            panic!("handler bug");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_handler_panic_is_protocol_error() {
+    use crashy::{CrashyClient, CrashyDispatcher, Panics};
+
+    let server = Server::new()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .register(CrashyDispatcher::new(Panics));
+    let port = start_server_with(server).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Before the server caught panics, this call never got a reply, so bound
+    // the wait rather than hang the test.
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        CrashyClient::new(transport.clone()).boom(),
+    )
+    .await
+    .expect("no reply to a call whose handler panicked")
+    .unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "handler panicked: Crashy.boom");
+
+    // The connection and the other service keep working.
+    let resp = PingServiceClient::new(transport)
+        .ping(PingRequest {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: after");
+}
+
+/// A hand-written dispatcher whose future panics when dropped, after it has
+/// either returned a reply or panicked while polled.
+mod drop_panics {
+    use rpc::{ServiceDispatcher, WireResponse};
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    pub struct Dispatcher;
+
+    struct PanicOnDrop {
+        panic_in_poll: bool,
+    }
+
+    impl Future for PanicOnDrop {
+        type Output = WireResponse;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<WireResponse> {
+            if self.panic_in_poll {
+                panic!("poll bug");
+            }
+            Poll::Ready(WireResponse::Ok(Vec::new()))
+        }
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("drop bug");
+        }
+    }
+
+    impl ServiceDispatcher for Dispatcher {
+        fn service_name(&self) -> &'static str {
+            "DropPanics"
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            method: &'a str,
+            _payload: &'a [u8],
+        ) -> rpc::BoxFuture<'a, WireResponse> {
+            Box::pin(PanicOnDrop {
+                panic_in_poll: method == "panic_in_poll",
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
+    use rpc::{Transport, WireResponse};
+
+    let server = Server::new()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .register(drop_panics::Dispatcher);
+    let port = start_server_with(server).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let call = |method| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.call("DropPanics", method, Vec::new()),
+        )
+    };
+
+    // The reply was ready before the drop panicked, so it is still sent.
+    let resp = call("ok").await.expect("no reply").unwrap();
+    assert!(matches!(resp, WireResponse::Ok(_)), "got {resp:?}");
+
+    // Poll panicked, then the drop panicked too: still one protocol error.
+    let resp = call("panic_in_poll").await.expect("no reply").unwrap();
+    assert!(
+        matches!(&resp, WireResponse::ProtocolError(m) if m == "handler panicked: DropPanics.panic_in_poll"),
+        "got {resp:?}"
+    );
+
+    let resp = PingServiceClient::new(transport.clone())
+        .ping(PingRequest {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: after");
 }
 
 // ── Oversized responses ───────────────────────────────────────────────────────

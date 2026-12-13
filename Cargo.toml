@@ -1,6 +1,9 @@
 [workspace]
-members = [".", "rpc-macros"]
+members = [".", "rpc-macros", "examples/*"]
 resolver = "2"
+
+[workspace.package]
+rust-version = "1.100"
 
 # Lints shared by every crate in the workspace. Crates opt in with
 # `[lints] workspace = true`.
@@ -14,16 +17,25 @@ expect_used = "deny"
 name = "rpc"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
+description = "A small, typed RPC library: describe a service as a trait and get a client and dispatcher over TCP or in memory."
+repository = "https://github.com/lfn3/rust-messaging"
+readme = "README.md"
+# What goes into the published crate. docs/ holds files the crate docs include;
+# docs/kv.rs is a symlink to the kv-store example, which cargo would otherwise
+# leave out because it belongs to another package.
+include = ["/src", "/tests", "/docs", "/README.md"]
 
 [lints]
 workspace = true
 
 [dependencies]
-rpc-macros = { path = "rpc-macros" }
+rpc-macros = { path = "rpc-macros", version = "0.1.0" }
 tokio = { version = "1", features = ["full"] }
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
