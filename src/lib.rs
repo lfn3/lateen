@@ -4,8 +4,8 @@
 //! TCP or, for tests, entirely in memory.
 //!
 //! - **Define once:** one trait is the contract for both client and server.
-//! - **Typed errors:** each method returns `Result<T, E>`, and your `E` reaches
-//!   the caller intact.
+//! - **Typed errors:** a method that can fail returns `Result<T, E>`, and your
+//!   `E` reaches the caller intact. One that cannot fail returns plain `T`.
 //! - **Concurrent by default:** many calls can be in flight on one TCP
 //!   connection, and the server handles each request in its own task.
 //! - **Easy to test:** `InMemoryTransport` runs the same client against your
@@ -249,6 +249,36 @@
 //! error type from the trait. Your handler's `Err(e)` arrives as
 //! `CallError::Service(e)`; the other variants mean the call itself failed.
 //!
+//! A handler that cannot fail can return `T` directly (including `()`, or
+//! nothing at all), or `Result<T, !>` or `Result<T, Infallible>`. Its client
+//! method still returns a `Result`, because the call itself can fail, but with
+//! `CallError<!>`: there is no `Service` error to handle.
+//!
+//! ```rust
+//! #[rpc::rpc]
+//! pub trait Clock {
+//!     async fn now_millis(&self) -> u64;
+//!     async fn tick(&self);
+//! }
+//!
+//! async fn read<T: rpc::Transport>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>> {
+//!     client.tick().await?;
+//!     client.now_millis().await
+//! }
+//! # struct Fixed;
+//! # impl Clock for Fixed {
+//! #     async fn now_millis(&self) -> u64 { 42 }
+//! #     async fn tick(&self) {}
+//! # }
+//! # #[tokio::main]
+//! # async fn main() {
+//! #     let transport = rpc::InMemoryTransport::builder()
+//! #         .register(ClockDispatcher::new(Fixed))
+//! #         .build();
+//! #     assert_eq!(read(&ClockClient::new(transport)).await.unwrap(), 42);
+//! # }
+//! ```
+//!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::CallError;
@@ -405,9 +435,15 @@
 //!
 //! - Every method takes `&self` and at most one more argument. To send several
 //!   values, wrap them in a struct or a tuple.
-//! - Every method returns `Result<T, E>`.
+//! - Every method returns `Result<T, E>` if it can fail, or anything else if it
+//!   cannot: `T`, `()`, nothing, `Result<T, !>` or `Result<T, Infallible>`.
+//!   `#[rpc]` reads the return type as written, so spell out both arguments of
+//!   `Result` (an alias such as `io::Result<T>` is rejected) and write the error
+//!   as `!` or `Infallible` for a method that cannot fail.
 //! - The argument, `T` and `E` must all implement `Serialize` and
 //!   `DeserializeOwned`.
+//! - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
+//!   or later.
 //! - Implementations must be `Send + Sync + 'static`, and their futures `Send`.
 //! - The trait name is the service name on the wire, and method names are sent as
 //!   written. Renaming either is a breaking change for clients built against the
