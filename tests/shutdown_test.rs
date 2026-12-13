@@ -200,21 +200,33 @@ async fn dropping_a_call_does_not_cancel_it_on_the_server() {
     assert_eq!(c.client.ping().await.unwrap(), 0);
 }
 
-/// Dropping `Server::serve` (or `serve_listener`) stops new connections, but
-/// the connections it already spawned tasks for keep being served.
+/// Without a `Shutdown`, dropping `Server::serve` (or `serve_listener`) stops
+/// new connections and shuts down the ones it accepted gracefully: a call
+/// already running finishes, and later calls fail with `ShuttingDown`.
 #[tokio::test]
-async fn dropping_serve_stops_accepting_but_not_existing_connections() {
+async fn dropping_serve_shuts_its_connections_down_gracefully() {
+    let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::default())));
+    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     let serve = tokio::spawn(async move {
         let _ = server.serve_listener(listener).await;
     });
 
     let client = JobClient::new(TcpTransport::connect(addr).await.unwrap());
-    assert_eq!(client.ping().await.unwrap(), 0);
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move { client.run().await }
+    });
+    until(|| state.started.load(SeqCst) == 1).await;
 
     drop_task(serve).await;
-    assert_eq!(client.ping().await.unwrap(), 0);
     assert!(TcpStream::connect(addr).await.is_err());
+    assert!(matches!(
+        client.ping().await,
+        Err(CallError::Transport(TransportError::ShuttingDown))
+    ));
+
+    state.gate.send_replace(true);
+    assert_eq!(within(call).await.unwrap().unwrap(), 1);
 }

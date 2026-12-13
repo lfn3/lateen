@@ -287,6 +287,9 @@ server then drops the connection and cancels its handlers, and their
 callers fail with `TransportError::ConnectionClosed`. Without a grace
 period, the server waits for every client to hang up.
 
+A server without a `Shutdown` shuts down the same way when its `serve`
+future is dropped, with its grace period if it has one.
+
 ## Choosing where it runs
 
 `Server::serve` and `TcpTransport::connect` spawn tasks onto the current
@@ -378,8 +381,9 @@ Dropping anything out of turn fails the calls waiting on it with
 - Dropping a `serve_connection` future cancels the handlers it is running.
 - Dropping a call's future only stops the caller waiting. The request has
   been sent, and the server still runs it.
-- Dropping `Server::serve` stops new connections, but the ones it accepted
-  keep being served, and still shut down when the `Shutdown` is triggered.
+- Dropping `Server::serve` stops new connections. Without a `Shutdown`,
+  it also shuts the ones it accepted down gracefully; with one, they keep
+  being served until it is triggered.
 
 ## Handling errors
 

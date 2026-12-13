@@ -352,3 +352,19 @@ async fn dropping_serve_after_triggering_lets_connections_finish() {
     assert_eq!(within(run).await.unwrap().unwrap(), 1);
     assert!(is_shutting_down(&client.ping().await));
 }
+
+/// With a `Shutdown` attached, only triggering it shuts connections down:
+/// dropping `serve` leaves them serving.
+#[tokio::test]
+async fn dropping_serve_without_triggering_leaves_connections_serving() {
+    let s = serve(NEVER).await;
+    let client = client(s.addr).await;
+    client.ping().await.unwrap();
+
+    s.serve.abort();
+    assert!(s.serve.await.unwrap_err().is_cancelled());
+    client.ping().await.unwrap();
+
+    s.stop.trigger();
+    until_refused(&client).await;
+}

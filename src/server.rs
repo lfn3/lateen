@@ -58,6 +58,10 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// either gets its answer or fails with `ShuttingDown`, which means it was
 /// not run.
 ///
+/// Without a `Shutdown`, dropping the future of [`serve`](Self::serve) or
+/// [`serve_listener`](Self::serve_listener) is the trigger: the connections it
+/// accepted shut down the same way.
+///
 /// A client that does not close its side holds its connection open until the
 /// [grace period](Self::grace_period) runs out, if one is set. The connection
 /// is then dropped, which cancels its handlers, and their callers fail with
@@ -74,7 +78,7 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// ```
 pub struct Server {
     dispatchers: Dispatchers,
-    shutdown: Shutdown,
+    shutdown: Option<Shutdown>,
     grace: Option<Duration>,
 }
 
@@ -88,7 +92,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             dispatchers: HashMap::new(),
-            shutdown: Shutdown::new(),
+            shutdown: None,
             grace: None,
         }
     }
@@ -102,7 +106,7 @@ impl Server {
     /// Shuts the server down gracefully once `shutdown` is triggered (see
     /// [Shutting down](Self#shutting-down)).
     pub fn with_graceful_shutdown(mut self, shutdown: &Shutdown) -> Self {
-        self.shutdown = shutdown.clone();
+        self.shutdown = Some(shutdown.clone());
         self
     }
 
@@ -122,9 +126,13 @@ impl Server {
     ///
     /// Spawns a task per connection and per in-flight request onto the
     /// current tokio runtime. Once shutdown is triggered, it stops accepting
-    /// and completes when every connection has closed. Dropping the returned
-    /// future stops accepting connections; the ones already accepted keep
-    /// being served by their tasks, and still shut down when triggered.
+    /// and completes when every connection has closed.
+    ///
+    /// Dropping the returned future stops accepting connections. The ones
+    /// already accepted keep running in their tasks: without
+    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), dropping it
+    /// triggers their shutdown; with it, they shut down when that is
+    /// triggered.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
@@ -141,6 +149,15 @@ impl Server {
             shutdown,
             grace,
         } = self;
+        // Without a `Shutdown` of the caller's, dropping this future is the
+        // trigger.
+        let (shutdown, _trigger_on_drop) = match shutdown {
+            Some(shutdown) => (shutdown, None),
+            None => {
+                let shutdown = Shutdown::new();
+                (shutdown.clone(), Some(TriggerOnDrop(shutdown)))
+            }
+        };
         let dispatchers = Arc::new(dispatchers);
         let mut connections = DetachOnDrop(JoinSet::new());
         let mut triggered = pin!(shutdown.triggered());
@@ -173,13 +190,17 @@ impl Server {
     /// Completes when the client closes the connection or reading from it
     /// fails, once the requests already received have been answered. Once
     /// shutdown is triggered, the client closes the connection when its calls
-    /// are answered. Dropping it before it completes cancels the handlers it
-    /// is running and closes the connection, so their callers fail with
+    /// are answered. Dropping it before it completes, with or without
+    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), cancels the
+    /// handlers it is running and closes the connection, so their callers fail
+    /// with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
     {
+        // Without a `Shutdown`, one that is never triggered.
+        let shutdown = self.shutdown.clone().unwrap_or_default();
         let (reader, writer) = tokio::io::split(io);
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
@@ -189,17 +210,12 @@ impl Server {
 
         let connection = async {
             tokio::join!(
-                read_requests(
-                    reader,
-                    self.shutdown.triggered(),
-                    resp_tx.clone(),
-                    run_request
-                ),
+                read_requests(reader, shutdown.triggered(), resp_tx.clone(), run_request),
                 run_requests(&self.dispatchers, req_rx, resp_tx),
                 write_responses(writer, resp_rx),
             );
         };
-        within_grace(connection, self.shutdown.triggered(), self.grace).await;
+        within_grace(connection, shutdown.triggered(), self.grace).await;
     }
 }
 
@@ -272,6 +288,15 @@ async fn within_grace(
         biased;
         () = connection => {}
         () = deadline => {}
+    }
+}
+
+/// Triggers the shutdown when dropped.
+struct TriggerOnDrop(Shutdown);
+
+impl Drop for TriggerOnDrop {
+    fn drop(&mut self) {
+        self.0.trigger();
     }
 }
 
