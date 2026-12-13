@@ -103,7 +103,10 @@ async fn inmemory_unknown_service_error() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, rpc::CallError::Transport(_)));
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "unknown service: PingService");
 }
 
 #[tokio::test]
@@ -248,8 +251,6 @@ async fn tcp_unknown_service_is_protocol_error() {
         .await
         .unwrap_err();
 
-    // Note: the in-memory transport reports this case as
-    // `CallError::Transport(UnknownService)` instead.
     let rpc::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
@@ -266,7 +267,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .unwrap();
 
-    // A correctly length-prefixed frame whose body is not a RequestFrame.
+    // The leading varint overflows u32, so there is no id to reply to.
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
@@ -295,6 +296,34 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     };
     let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(resp.echo, "pong: after");
+}
+
+#[tokio::test]
+async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
+    use rpc::frame::ResponseFrame;
+    use rpc::framing::{read_frame, write_frame};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Unterminated service-name length.
+    let mut body = postcard::to_allocvec(&42u32).unwrap();
+    body.extend_from_slice(&[0xFF; 3]);
+    write_frame(&mut stream, &body).await.unwrap();
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("server did not answer an undecodable frame with a readable id")
+        .unwrap();
+    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    assert_eq!(response.id, 42);
+    assert!(
+        matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
+        "expected WireResponse::ProtocolError, got {:?}",
+        response.payload
+    );
 }
 
 #[tokio::test]
@@ -529,4 +558,48 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
         .await
         .unwrap();
     assert_eq!(resp.echo, "pong: after");
+}
+
+// ── Oversized responses ───────────────────────────────────────────────────────
+
+#[rpc]
+pub trait BlobService {
+    /// Returns `len` zero bytes.
+    async fn blob(&self, len: u32) -> Result<Vec<u8>, PingError>;
+}
+
+struct BlobHandler;
+
+impl BlobService for BlobHandler {
+    async fn blob(&self, len: u32) -> Result<Vec<u8>, PingError> {
+        Ok(vec![0; len as usize])
+    }
+}
+
+#[tokio::test]
+async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
+    let port =
+        start_server_with(Server::new().register(BlobServiceDispatcher::new(BlobHandler))).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let client = BlobServiceClient::new(transport);
+    let timeout = std::time::Duration::from_secs(10);
+
+    let too_big = (rpc::framing::DEFAULT_MAX_FRAME_SIZE + 1024) as u32;
+    let err = tokio::time::timeout(timeout, client.blob(too_big))
+        .await
+        .expect("oversized call hung")
+        .unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert!(msg.starts_with("response too large: "), "got {msg:?}");
+
+    // The connection's writer must still be alive for later calls.
+    let small = tokio::time::timeout(timeout, client.blob(16))
+        .await
+        .expect("call after an oversized response hung")
+        .unwrap();
+    assert_eq!(small, vec![0; 16]);
 }
