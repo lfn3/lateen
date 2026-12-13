@@ -58,6 +58,9 @@ the dependencies above:
 - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
   a service whose client and dispatcher are written with `rpc::codec`
   instead of `#[rpc]`.
+- [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
+  a server and clients on one thread, shut down in an order that loses no
+  work, with a grace period for a client that does not hang up.
 
 To run one, use `cargo run -p example-kv-store` from a clone of this
 repository.
@@ -289,12 +292,40 @@ use tokio::net::TcpStream;
 async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
     let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
     let client = KvStoreClient::new(transport);
-    tokio::select! {
-        count = client.count() => Ok(count?),
-        () = driver => Err("connection closed".into()),
-    }
+    let calls = async move {
+        let count = client.count().await;
+        // The last client is gone, so the driver closes the connection.
+        drop(client);
+        count
+    };
+    let (count, ()) = tokio::join!(calls, driver);
+    Ok(count?)
 }
 ```
+
+### Shutting down
+
+To close a connection without losing work, let the client's calls finish,
+drop every clone of its client and transport, then await the driver. The
+driver sends what is queued, closes its side, and completes once the server
+has answered every request it received and closed the connection. On the
+server, stop accepting and await each `serve_connection` future: it
+completes once its client has done this.
+
+Dropping anything out of turn fails the calls waiting on it with
+`TransportError::ConnectionClosed`:
+
+- Dropping the client's driver closes the connection, but the server still
+  runs the requests it received: the error does not mean the call did not
+  run.
+- Dropping a `serve_connection` future cancels the handlers it is running.
+- Dropping a call's future only stops the caller waiting. The request has
+  been sent, and the server still runs it.
+- Dropping `Server::serve` stops new connections, but the ones it accepted
+  keep being served.
+
+The `clean-shutdown` example puts this together, with a grace period for
+clients that never hang up.
 
 ## Handling errors
 

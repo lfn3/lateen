@@ -1,4 +1,4 @@
-use rpc::{Server, TcpTransport, rpc};
+use rpc::{CallError, Server, TcpTransport, rpc};
 use std::time::Duration;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -11,6 +11,7 @@ pub trait Gate {
     /// Completes once `open` has been called, with the value it was given.
     async fn wait(&self) -> u32;
     fn open(&self, value: u32);
+    fn boom(&self) -> u32;
 }
 
 struct WatchGate(watch::Sender<u32>);
@@ -23,12 +24,17 @@ impl Gate for WatchGate {
     fn open(&self, value: u32) {
         self.0.send_replace(value);
     }
+
+    fn boom(&self) -> u32 {
+        panic!("handler bug");
+    }
 }
 
 /// A server and a client share one task on a single-threaded runtime and
 /// nothing is spawned. The client's `wait` only returns after its `open`, so
 /// this also checks that requests on one connection run concurrently, and it
-/// finishes only if dropping the client shuts the connection down.
+/// finishes only if dropping the client shuts the connection down. A panicking
+/// handler gets its caller a protocol error without taking down the task.
 #[tokio::test(flavor = "current_thread")]
 async fn server_and_client_run_on_one_task() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -43,6 +49,10 @@ async fn server_and_client_run_on_one_task() {
     let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
     let calls = async move {
         let client = GateClient::new(transport);
+        match client.boom().await {
+            Err(CallError::Protocol(msg)) => assert_eq!(msg, "handler panicked: Gate.boom"),
+            other => panic!("expected CallError::Protocol, got {other:?}"),
+        }
         let (waited, opened) = tokio::join!(client.wait(), client.open(7));
         assert_eq!(waited.unwrap(), 7);
         opened.unwrap();

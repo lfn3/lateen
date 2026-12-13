@@ -69,7 +69,9 @@ impl Server {
     /// Binds `addr` and serves connections on it until accepting fails.
     ///
     /// Spawns a task per connection and per in-flight request onto the
-    /// current tokio runtime.
+    /// current tokio runtime. Dropping the returned future stops accepting
+    /// connections; the ones already accepted keep being served by their
+    /// tasks.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> std::io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
@@ -78,7 +80,7 @@ impl Server {
     ///
     /// Useful when the caller needs the address before the server starts, for
     /// example after binding port 0 to get a free port from the OS. Spawns
-    /// tasks as [`serve`](Self::serve) does.
+    /// tasks, and behaves when dropped, as [`serve`](Self::serve) does.
     pub async fn serve_listener(self, listener: TcpListener) -> std::io::Result<()> {
         let dispatchers = Arc::new(self.dispatchers);
 
@@ -96,7 +98,10 @@ impl Server {
     /// requests on the connection.
     ///
     /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered.
+    /// fails, once the requests already received have been answered. Dropping
+    /// it before then cancels the handlers it is running and closes the
+    /// connection, so their callers fail with
+    /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
