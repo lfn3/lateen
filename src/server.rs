@@ -5,7 +5,14 @@ use crate::{
     transport::ServiceDispatcher,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashMap,
+    panic::{self, AssertUnwindSafe},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, ToSocketAddrs},
@@ -17,7 +24,8 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
 ///
 /// Multiple services can be registered; they are routed by the service name
-/// embedded in each request frame.
+/// embedded in each request frame. If a handler panics, its caller gets a
+/// protocol error and the connection keeps serving.
 ///
 /// There are two ways to run it:
 ///
@@ -186,14 +194,75 @@ async fn write_responses(
 
 /// Dispatches one request and encodes the response frame, or returns `None`
 /// if the response cannot be encoded.
+///
+/// A panicking handler must still produce a response: otherwise the caller
+/// waits forever. Under [`Server::serve_connection`] the panic would also
+/// unwind through the whole connection, and every request on it.
 async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u8>> {
-    let payload = match dispatchers.get(frame.service.as_str()) {
-        Some(dispatcher) => dispatcher.dispatch(&frame.method, &frame.payload).await,
-        None => WireResponse::ProtocolError(format!("unknown service: {}", frame.service)),
-    };
+    let payload = dispatch_frame(dispatchers, &frame).await;
     let response = ResponseFrame {
         id: frame.id,
         payload,
     };
     postcard::to_allocvec(&response).ok()
+}
+
+/// Routes one request frame to its service's dispatcher, turning a panic in
+/// the dispatcher or its future into a protocol error.
+async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> WireResponse {
+    let Some(dispatcher) = dispatchers.get(frame.service.as_str()) else {
+        return WireResponse::ProtocolError(format!("unknown service: {}", frame.service));
+    };
+    let panicked = || {
+        WireResponse::ProtocolError(format!(
+            "handler panicked: {}.{}",
+            frame.service, frame.method
+        ))
+    };
+
+    // The dispatcher's future goes straight into `CatchUnwind`, not behind an
+    // `.await` in this function: if it were awaited here, a panic in its
+    // `poll` would drop it while unwinding, and a second panic from its
+    // destructor would abort the process.
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        dispatcher.dispatch(&frame.method, &frame.payload)
+    })) {
+        Ok(future) => CatchUnwind(Some(future))
+            .await
+            .unwrap_or_else(|_panic| panicked()),
+        Err(_panic) => panicked(),
+    }
+}
+
+/// Polls a future, turning a panic during any poll into `Err` with the panic
+/// payload, as `std::panic::catch_unwind` does for a closure.
+///
+/// Once the future finishes or panics, it is dropped inside `catch_unwind`
+/// too, so a destructor that panics is caught rather than taking down the
+/// task (or, during an unwind, the process). A finished future's output is
+/// kept even if its destructor then panics.
+///
+/// The future is not polled again after it panics. Whatever state the panic
+/// left behind (a handler's half-updated data, say) is not repaired, which is
+/// what `AssertUnwindSafe` accepts.
+struct CatchUnwind<F>(Option<F>);
+
+impl<F: Future + Unpin> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let slot = &mut self.get_mut().0;
+        let Some(inner) = slot.as_mut() else {
+            panic!("CatchUnwind polled after completion");
+        };
+        let output = match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(output)) => Ok(output),
+            Err(payload) => Err(payload),
+        };
+        let finished = slot.take();
+        // The panic hook has already reported a destructor's panic.
+        let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
+        Poll::Ready(output)
+    }
 }

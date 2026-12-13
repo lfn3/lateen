@@ -48,6 +48,20 @@ The client and dispatcher that `#[rpc]` writes are thin wrappers around the
 functions in `rpc::codec`. To write them by hand instead, call those
 functions yourself; the `codec` module docs show how.
 
+For complete programs to copy from, see the
+[`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
+directory. Each example is a crate with its own `Cargo.toml`, listing only
+the dependencies above:
+
+- [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
+  the key-value store from this guide, served and called over TCP.
+- [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
+  a service whose client and dispatcher are written with `rpc::codec`
+  instead of `#[rpc]`.
+
+To run one, use `cargo run -p example-kv-store` from a clone of this
+repository.
+
 ## Defining a service
 
 The examples below build a small key-value store. Start with the message
@@ -326,7 +340,7 @@ async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
 | `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
-| `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply. Usually means client and server were built from different versions of the trait. |
+| `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
 | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 
 If a TCP connection drops, every call waiting on it fails with

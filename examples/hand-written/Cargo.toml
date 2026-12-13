@@ -1,0 +1,21 @@
+[package]
+name = "example-hand-written"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Only what a crate writing its client and dispatcher by hand needs. Copying
+# this example into your own project? Swap the `rpc` line for the git one in
+# the comment above it.
+[dependencies]
+# rpc = { git = "https://github.com/lfn3/rust-messaging" }
+rpc = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+
+# The same rules as the rest of this repository, written out rather than
+# inherited so this file still works when copied elsewhere.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

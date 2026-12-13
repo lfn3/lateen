@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rpc-macros"]
+members = [".", "rpc-macros", "examples/*"]
 resolver = "2"
 
 [workspace.package]
