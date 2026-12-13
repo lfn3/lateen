@@ -54,8 +54,16 @@ impl Server {
         self
     }
 
+    /// Binds `addr` and serves connections on it until accepting fails.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> std::io::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        self.serve_listener(TcpListener::bind(addr).await?).await
+    }
+
+    /// Serves connections on a listener that is already bound.
+    ///
+    /// Useful when the caller needs the address before the server starts, for
+    /// example after binding port 0 to get a free port from the OS.
+    pub async fn serve_listener(self, listener: TcpListener) -> std::io::Result<()> {
         let dispatchers: Dispatchers = Arc::new(self.dispatchers);
 
         loop {

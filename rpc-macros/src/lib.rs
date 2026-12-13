@@ -30,6 +30,9 @@ use syn::{
 /// written with both type arguments, and only `!` and `Infallible` (by any
 /// path) count as an error that cannot happen.
 ///
+/// Methods may be `async fn` or plain `fn`. A plain `fn` is called
+/// synchronously by the dispatcher; the client method is `async` either way.
+///
 /// # Example
 /// ```rust,ignore
 /// #[rpc]
@@ -111,6 +114,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
+// Plain (non-async) methods are kept as written; the dispatcher calls them
+// without awaiting.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
@@ -160,7 +165,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
     let client_methods = methods
         .iter()
         .map(|m| gen_client_method(m, &service_name_lit));
-    let dispatch_arms = methods.iter().map(gen_dispatch_arm);
+    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, trait_ident));
 
     Ok(quote! {
         // Handler trait — user implements this for the server side.
@@ -233,36 +238,18 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
     let resp_ty = m.returns.ok_type();
     let err_ty = m.returns.err_type();
 
-    let service_error = match m.returns {
-        Returns::Fallible { .. } => quote! {
-            ::rpc::WireResponse::ServiceError(bytes) => {
-                let err: #err_ty = ::postcard::from_bytes(&bytes)
-                    .map_err(::rpc::CallError::Serialization)?;
-                ::std::result::Result::Err(::rpc::CallError::Service(err))
-            }
-        },
-        // The handler cannot fail, so a service error means the server was
-        // built from a different version of the trait.
-        Returns::InfallibleResult { .. } | Returns::Plain { .. } => quote! {
-            ::rpc::WireResponse::ServiceError(_) => {
-                ::std::result::Result::Err(::rpc::CallError::Protocol(
-                    ::std::string::String::from(
-                        "server returned a service error for a method that cannot fail",
-                    ),
-                ))
-            }
-        },
+    // A method without an argument sends `()`, which encodes to an empty
+    // payload.
+    let (param, req) = match m.req_type {
+        Some(req_ty) => (quote! { req: #req_ty }, quote! { req }),
+        None => (quote! {}, quote! { () }),
     };
 
-    let (param, serialize) = match m.req_type {
-        Some(req_ty) => (
-            quote! { req: #req_ty },
-            quote! {
-                let payload = ::postcard::to_allocvec(&req)
-                    .map_err(::rpc::CallError::Serialization)?;
-            },
-        ),
-        None => (quote! {}, quote! { let payload = ::std::vec::Vec::new(); }),
+    let call = match m.returns {
+        Returns::Fallible { .. } => quote! { ::rpc::codec::call },
+        Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
+            quote! { ::rpc::codec::call_infallible }
+        }
     };
 
     quote! {
@@ -270,68 +257,48 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
             &self,
             #param
         ) -> ::std::result::Result<#resp_ty, ::rpc::CallError<#err_ty>> {
-            #serialize
-            let wire = self.transport.call(
-                #service_name,
-                #method_lit,
-                payload,
-            ).await.map_err(::rpc::CallError::Transport)?;
-            match wire {
-                ::rpc::WireResponse::Ok(bytes) => {
-                    ::postcard::from_bytes::<#resp_ty>(&bytes)
-                        .map_err(::rpc::CallError::Serialization)
-                }
-                #service_error
-                ::rpc::WireResponse::ProtocolError(msg) => {
-                    ::std::result::Result::Err(::rpc::CallError::Protocol(msg))
-                }
-            }
+            #call(&self.transport, #service_name, #method_lit, #req).await
         }
     }
 }
 
-fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
+fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
+    // Synchronous handler methods return their value directly; only async
+    // ones produce a future to await.
+    let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
+    // Call through the handler trait rather than with method syntax on the
+    // `Arc<H>`: method syntax would pick any same-named method that `Arc`
+    // itself has (`clone`, `as_ref`) or that a trait in scope at the
+    // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
+    let method_path = quote! { <H as #trait_ident>::#method_ident };
 
     let (deserialize, call) = match m.req_type {
         Some(req_ty) => (
             quote! {
-                let req: #req_ty = match ::postcard::from_bytes(&payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return ::rpc::WireResponse::ProtocolError(e.to_string());
-                    }
+                let req: #req_ty = match ::rpc::codec::decode_request(&payload) {
+                    ::std::result::Result::Ok(req) => req,
+                    ::std::result::Result::Err(response) => return response,
                 };
             },
-            quote! { handler.#method_ident(req).await },
+            quote! { #method_path(&*handler, req) #await_ },
         ),
-        None => (quote! {}, quote! { handler.#method_ident().await }),
-    };
-
-    let ok = quote! {
-        ::rpc::WireResponse::Ok(::postcard::to_allocvec(&resp).unwrap_or_default())
+        None => (quote! {}, quote! { #method_path(&*handler) #await_ }),
     };
 
     let respond = match &m.returns {
         Returns::Fallible { ok: ok_ty, err } => quote! {
             let result: ::std::result::Result<#ok_ty, #err> = #call;
-            match result {
-                ::std::result::Result::Ok(resp) => #ok,
-                ::std::result::Result::Err(err) => {
-                    ::rpc::WireResponse::ServiceError(
-                        ::postcard::to_allocvec(&err).unwrap_or_default()
-                    )
-                }
-            }
+            ::rpc::codec::respond(&result)
         },
         Returns::InfallibleResult { ret, .. } => quote! {
             let ::std::result::Result::Ok(resp): #ret = #call;
-            #ok
+            ::rpc::codec::respond_ok(&resp)
         },
         Returns::Plain { ok: ok_ty } => quote! {
             let resp: #ok_ty = #call;
-            #ok
+            ::rpc::codec::respond_ok(&resp)
         },
     };
 

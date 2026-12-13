@@ -26,17 +26,21 @@
 //!
 //! ## Setup
 //!
-//! The crate is not on crates.io yet, so depend on it from git. The code that
-//! `#[rpc]` generates calls `serde` and `postcard` directly, so your crate needs
-//! both as dependencies, and it must keep the dependency named `rpc`.
+//! The crate is not on crates.io yet, so depend on it from git. You also need
+//! `serde` to derive `Serialize` and `Deserialize` for your messages. The code
+//! `#[rpc]` generates refers to this crate as `rpc`, so keep the dependency
+//! named `rpc`.
 //!
 //! ```toml
 //! [dependencies]
 //! rpc = { git = "https://github.com/lfn3/rust-messaging" }
 //! serde = { version = "1", features = ["derive"] }
-//! postcard = { version = "1", features = ["alloc"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
+//!
+//! The client and dispatcher that `#[rpc]` writes are thin wrappers around the
+//! functions in `rpc::codec`. To write them by hand instead, call those
+//! functions yourself; the `codec` module docs show how.
 //!
 //! ## Defining a service
 //!
@@ -304,7 +308,7 @@
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
 //! | `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, or could not decode the request, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
 //! | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with
@@ -440,6 +444,9 @@
 //!   `#[rpc]` reads the return type as written, so spell out both arguments of
 //!   `Result` (an alias such as `io::Result<T>` is rejected) and write the error
 //!   as `!` or `Infallible` for a method that cannot fail.
+//! - A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
+//!   that never wait: the server calls it directly, on the task handling the
+//!   request, so it should not block. The client method is `async` either way.
 //! - The argument, `T` and `E` must all implement `Serialize` and
 //!   `DeserializeOwned`.
 //! - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
@@ -453,6 +460,7 @@
 // regenerate the README by running `cargo rdme`; CI runs `cargo rdme --check`,
 // which fails if the two differ.
 
+pub mod codec;
 pub mod error;
 pub mod frame;
 pub mod framing;

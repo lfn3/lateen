@@ -183,17 +183,16 @@ async fn start_server() -> u16 {
 }
 
 async fn start_server_with(server: Server) -> u16 {
-    // Bind to port 0 to get an OS-assigned free port.
+    // Bind to port 0 to get an OS-assigned free port, and hand the listener to
+    // the server rather than dropping it, so nothing else can take the port in
+    // between. Connections made before the server task first runs wait in the
+    // listener's backlog.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
 
     tokio::spawn(async move {
-        server.serve(format!("127.0.0.1:{port}")).await.unwrap();
+        server.serve_listener(listener).await.unwrap();
     });
-
-    // Give the server a moment to start.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     port
 }
 
