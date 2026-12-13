@@ -1,0 +1,395 @@
+# rpc
+
+<!-- Generated from the crate docs in src/lib.rs by cargo-rdme: edit them there. -->
+<!-- cargo-rdme start -->
+
+A small, typed RPC library for async Rust. You describe a service as a trait,
+put `#[rpc]` on it, and get a client and a server-side dispatcher generated for
+you. Messages are encoded with [postcard](https://docs.rs/postcard) and run over
+TCP or, for tests, entirely in memory.
+
+- **Define once:** one trait is the contract for both client and server.
+- **Typed errors:** each method returns `Result<T, E>`, and your `E` reaches
+  the caller intact.
+- **Concurrent by default:** many calls can be in flight on one TCP
+  connection, and the server handles each request in its own task.
+- **Easy to test:** `InMemoryTransport` runs the same client against your
+  handler with no sockets.
+
+## Contents
+
+- [Setup](#setup)
+- [Defining a service](#defining-a-service)
+- [Implementing the server side](#implementing-the-server-side)
+- [Calling it in memory](#calling-it-in-memory)
+- [Running over TCP](#running-over-tcp)
+- [Handling errors](#handling-errors)
+- [Making concurrent calls](#making-concurrent-calls)
+- [Several services on one server](#several-services-on-one-server)
+- [Wrapping a transport](#wrapping-a-transport)
+- [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
+
+## Setup
+
+The crate is not on crates.io yet, so depend on it from git. The code that
+`#[rpc]` generates calls `serde` and `postcard` directly, so your crate needs
+both as dependencies, and it must keep the dependency named `rpc`.
+
+```toml
+[dependencies]
+rpc = { git = "https://github.com/lfn3/rust-messaging" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+tokio = { version = "1", features = ["full"] }
+```
+
+## Defining a service
+
+The examples below build a small key-value store. Start with the message
+types: anything that implements `Serialize` and `Deserialize` can be sent.
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Put {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Get {
+    pub key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum KvError {
+    NotFound(String),
+}
+
+// Not required by #[rpc], but it lets `?` turn a CallError<KvError>
+// into a Box<dyn Error>, as the client examples below do.
+impl std::fmt::Display for KvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KvError::NotFound(key) => write!(f, "no value for key {key:?}"),
+        }
+    }
+}
+
+impl std::error::Error for KvError {}
+```
+
+Then describe the service as a trait:
+
+```rust
+#[rpc::rpc]
+pub trait KvStore {
+    async fn put(&self, req: Put) -> Result<(), KvError>;
+    async fn get(&self, req: Get) -> Result<String, KvError>;
+    // A method can also take no request at all.
+    async fn count(&self) -> Result<usize, KvError>;
+}
+```
+
+`#[rpc]` keeps the trait and generates two more types next to it:
+
+| Generated type | Used on | What it does |
+| --- | --- | --- |
+| `KvStore` (the trait itself) | server | Implement it to handle calls. |
+| `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
+| `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
+
+## Implementing the server side
+
+Implement the trait on your own type. The dispatcher shares one instance of it
+across all requests, so keep state behind something like a `Mutex`.
+
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Default)]
+pub struct MemoryKv {
+    map: Mutex<HashMap<String, String>>,
+}
+
+impl KvStore for MemoryKv {
+    async fn put(&self, req: Put) -> Result<(), KvError> {
+        self.map.lock().unwrap().insert(req.key, req.value);
+        Ok(())
+    }
+
+    async fn get(&self, req: Get) -> Result<String, KvError> {
+        self.map
+            .lock()
+            .unwrap()
+            .get(&req.key)
+            .cloned()
+            .ok_or(KvError::NotFound(req.key))
+    }
+
+    async fn count(&self) -> Result<usize, KvError> {
+        Ok(self.map.lock().unwrap().len())
+    }
+}
+```
+
+Handler futures must be `Send`, because the server runs them on a
+multithreaded runtime. In practice that means not holding a
+`std::sync::MutexGuard` across an `.await`; use `tokio::sync::Mutex` if you
+need to.
+
+## Calling it in memory
+
+`InMemoryTransport` hands each call straight to the dispatcher. Nothing is
+bound or spawned, but requests and responses still go through postcard, so
+tests that use it exercise the same encoding as production. The same code
+works inside a `#[tokio::test]`.
+
+```rust
+use rpc::InMemoryTransport;
+
+#[tokio::main]
+async fn main() {
+    let transport = InMemoryTransport::builder()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .build();
+    let client = KvStoreClient::new(transport);
+
+    client
+        .put(Put { key: "colour".into(), value: "teal".into() })
+        .await
+        .unwrap();
+
+    let value = client.get(Get { key: "colour".into() }).await.unwrap();
+    assert_eq!(value, "teal");
+    assert_eq!(client.count().await.unwrap(), 1);
+}
+```
+
+## Running over TCP
+
+On the server, register dispatchers with a `Server` and call `serve`. It
+accepts connections until it hits an I/O error.
+
+```rust
+use rpc::Server;
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    Server::new()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .serve("127.0.0.1:9000")
+        .await
+}
+```
+
+On the client, connect a `TcpTransport` and wrap it in the generated client.
+The client code is the same as with `InMemoryTransport`; only the transport
+changes.
+
+```rust
+use rpc::TcpTransport;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transport = TcpTransport::connect("127.0.0.1:9000").await?;
+    let client = KvStoreClient::new(transport);
+
+    client
+        .put(Put { key: "colour".into(), value: "teal".into() })
+        .await?;
+    let value = client.get(Get { key: "colour".into() }).await?;
+    println!("colour = {value}");
+
+    Ok(())
+}
+```
+
+To pick the transport at the call site, write your code against the
+`Transport` trait:
+
+```rust
+use rpc::Transport;
+
+async fn copy_key<T: Transport>(
+    client: &KvStoreClient<T>,
+    from: &str,
+    to: &str,
+) -> Result<(), rpc::CallError<KvError>> {
+    let value = client.get(Get { key: from.into() }).await?;
+    client.put(Put { key: to.into(), value }).await
+}
+```
+
+## Handling errors
+
+Every client method returns `Result<T, rpc::CallError<E>>`, where `E` is the
+error type from the trait. Your handler's `Err(e)` arrives as
+`CallError::Service(e)`; the other variants mean the call itself failed.
+
+```rust
+use rpc::CallError;
+
+async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
+    match client.get(Get { key: key.into() }).await {
+        Ok(value) => println!("{key} = {value}"),
+        Err(CallError::Service(KvError::NotFound(key))) => {
+            println!("{key} is not set");
+        }
+        Err(CallError::Transport(e)) => eprintln!("connection problem: {e}"),
+        Err(CallError::Protocol(msg)) => eprintln!("client and server disagree: {msg}"),
+        Err(CallError::Serialization(e)) => eprintln!("could not decode the reply: {e}"),
+    }
+}
+```
+
+| Variant | When you get it |
+| --- | --- |
+| `Service(E)` | The handler returned `Err(E)`. |
+| `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
+| `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, or could not decode the request. Usually means client and server were built from different versions of the trait. |
+| `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
+
+If a TCP connection drops, every call waiting on it fails with
+`CallError::Transport`, and so does every later call on that transport.
+Reconnect by calling `TcpTransport::connect` again.
+
+## Making concurrent calls
+
+Clients are cheap to clone, and clones share their transport. Over TCP that
+means one connection: each call is tagged with an ID, so many calls can be in
+flight at once and replies can come back in any order. The server runs each
+request in its own task, so a slow call does not hold up the others.
+
+```rust
+use tokio::task::JoinSet;
+
+async fn fill<T: rpc::Transport>(
+    client: &KvStoreClient<T>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut tasks = JoinSet::new();
+    for i in 0..100 {
+        let client = client.clone();
+        tasks.spawn(async move {
+            client
+                .put(Put { key: format!("key-{i}"), value: i.to_string() })
+                .await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result??;
+    }
+    Ok(())
+}
+```
+
+## Several services on one server
+
+A server can host any number of services, and one client connection can talk
+to all of them. Calls are routed by service name, which is the trait's name.
+
+```rust
+#[rpc::rpc]
+pub trait Health {
+    async fn status(&self) -> Result<String, String>;
+}
+
+pub struct AlwaysOk;
+
+impl Health for AlwaysOk {
+    async fn status(&self) -> Result<String, String> {
+        Ok("ok".into())
+    }
+}
+```
+
+```rust
+use rpc::{Server, TcpTransport};
+
+async fn serve() -> std::io::Result<()> {
+    Server::new()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .register(HealthDispatcher::new(AlwaysOk))
+        .serve("127.0.0.1:9000")
+        .await
+}
+
+async fn connect() -> std::io::Result<(KvStoreClient<TcpTransport>, HealthClient<TcpTransport>)> {
+    let transport = TcpTransport::connect("127.0.0.1:9000").await?;
+    // Both clients share the one connection.
+    Ok((KvStoreClient::new(transport.clone()), HealthClient::new(transport)))
+}
+```
+
+`InMemoryTransport::builder()` takes several `register` calls in the same
+way.
+
+## Wrapping a transport
+
+`Transport` has a single method, so adding cross-cutting behaviour such as
+logging, timing or retries is a matter of wrapping another transport:
+
+```rust
+use rpc::{Transport, TransportError, WireResponse};
+use std::time::Instant;
+
+#[derive(Clone)]
+pub struct Timed<T>(pub T);
+
+impl<T: Transport> Transport for Timed<T> {
+    async fn call(
+        &self,
+        service: &'static str,
+        method: &'static str,
+        payload: Vec<u8>,
+    ) -> Result<WireResponse, TransportError> {
+        let start = Instant::now();
+        let result = self.0.call(service, method, payload).await;
+        println!("{service}.{method} took {:?}", start.elapsed());
+        result
+    }
+}
+
+// let client = KvStoreClient::new(Timed(TcpTransport::connect(addr).await?));
+```
+
+To carry calls over something other than TCP, implement `RpcSink` (send a
+request frame) and `RpcSource` (receive a response frame) for your channel and
+pass them to `MultiplexedTransport::new`, which handles call IDs and matching
+replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
+
+## Rules for `#[rpc]` traits
+
+- Every method takes `&self` and at most one more argument. To send several
+  values, wrap them in a struct or a tuple.
+- Every method returns `Result<T, E>`.
+- The argument, `T` and `E` must all implement `Serialize` and
+  `DeserializeOwned`.
+- Implementations must be `Send + Sync + 'static`, and their futures `Send`.
+- The trait name is the service name on the wire, and method names are sent as
+  written. Renaming either is a breaking change for clients built against the
+  old name.
+
+<!-- cargo-rdme end -->
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+The section above is generated from the crate docs in `src/lib.rs` by
+[cargo-rdme](https://github.com/orium/cargo-rdme), and its examples run as
+doctests. After editing those docs, regenerate this file:
+
+```sh
+cargo install cargo-rdme --locked
+cargo rdme
+```
+
+CI runs `cargo rdme --check`, which fails whenever the two differ, so it
+catches a README that has fallen behind.

@@ -1,3 +1,11 @@
+//! The messages exchanged for each call. Over TCP, each is postcard-encoded
+//! and sent as one length-prefixed frame (see [`crate::framing`]).
+//!
+//! - A request is a [`RequestFrame`], where `payload` is the postcard-encoded
+//!   argument (empty for methods without one).
+//! - A response is a [`ResponseFrame`], where `id` matches the request and
+//!   `payload` is a [`WireResponse`].
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
