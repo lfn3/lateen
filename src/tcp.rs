@@ -119,7 +119,7 @@ mod tests {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink { write_tx };
         let frame = RequestFrame {
-            id: 1,
+            id: Some(1),
             service: "S".into(),
             method: "m".into(),
             payload: vec![0u8; DEFAULT_MAX_FRAME_SIZE],

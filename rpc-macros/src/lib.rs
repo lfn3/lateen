@@ -20,8 +20,9 @@ use syn::{
 ///   `CallError::Service(E)`.
 /// - `Result<T, !>` or `Result<T, Infallible>`: the handler cannot fail, so
 ///   the client returns `Result<T, CallError<!>>`.
-/// - Any other type `T`, including `()` or no return type at all: treated like
-///   `Result<T, !>`.
+/// - Any other type `T`, including `()`: treated like `Result<T, !>`.
+/// - No return type at all: the method is a cast, sent one way with no reply.
+///   The client returns `Result<(), TransportError>` once it is sent.
 ///
 /// The request argument, `T` and `E` must implement
 /// `serde::Serialize + serde::de::DeserializeOwned`.
@@ -63,17 +64,20 @@ enum Returns<'a> {
     /// `Result<T, !>` or `Result<T, Infallible>`: written as a `Result`, but
     /// the handler cannot fail. `ret` is the type as the user wrote it.
     InfallibleResult { ok: &'a Type, ret: &'a Type },
-    /// Any other `T`, including `()` or no return type. The handler cannot
-    /// fail.
-    Plain { ok: TokenStream2 },
+    /// Any other `T`, including `()`. The handler cannot fail.
+    Plain { ok: &'a Type },
+    /// No return type: a cast, which gets no reply.
+    Cast,
 }
 
 impl Returns<'_> {
     /// The type the client decodes a successful reply as.
     fn ok_type(&self) -> TokenStream2 {
         match self {
-            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } => quote! { #ok },
-            Self::Plain { ok } => ok.clone(),
+            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } | Self::Plain { ok } => {
+                quote! { #ok }
+            }
+            Self::Cast => quote! { () },
         }
     }
 
@@ -81,7 +85,7 @@ impl Returns<'_> {
     fn err_type(&self) -> TokenStream2 {
         match self {
             Self::Fallible { err, .. } => quote! { #err },
-            Self::InfallibleResult { .. } | Self::Plain { .. } => quote! { ! },
+            Self::InfallibleResult { .. } | Self::Plain { .. } | Self::Cast => quote! { ! },
         }
     }
 }
@@ -98,7 +102,7 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 
         let returns = match &func.sig.output {
             ReturnType::Type(_, ty) => classify_return_type(ty)?,
-            ReturnType::Default => Returns::Plain { ok: quote! { () } },
+            ReturnType::Default => Returns::Cast,
         };
 
         methods.push(MethodInfo {
@@ -211,22 +215,19 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
                 #service_name_lit
             }
 
+            // Admission only decodes the request, so calls run concurrently.
             fn dispatch<'__a>(
                 &'__a self,
                 method: &'__a str,
                 payload: &'__a [u8],
-            ) -> ::rpc::BoxFuture<'__a, ::rpc::WireResponse> {
-                let handler = ::std::sync::Arc::clone(&self.handler);
-                let method = method.to_owned();
-                let payload = payload.to_owned();
-                ::std::boxed::Box::pin(async move {
-                    match method.as_str() {
-                        #(#dispatch_arms,)*
-                        unknown => ::rpc::WireResponse::ProtocolError(
-                            ::std::format!("unknown method: {}", unknown)
-                        ),
-                    }
-                })
+            ) -> ::rpc::BoxFuture<'__a, ::rpc::Reply> {
+                let reply: ::rpc::Reply = match method {
+                    #(#dispatch_arms,)*
+                    unknown => ::rpc::codec::reply_now(::rpc::WireResponse::ProtocolError(
+                        ::std::format!("unknown method: {}", unknown)
+                    )),
+                };
+                ::std::boxed::Box::pin(::std::future::ready(reply))
             }
         }
     })
@@ -249,6 +250,16 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
         Returns::Fallible { .. } => quote! { ::rpc::codec::call },
         Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
             quote! { ::rpc::codec::call_infallible }
+        }
+        Returns::Cast => {
+            return quote! {
+                pub async fn #method_ident(
+                    &self,
+                    #param
+                ) -> ::std::result::Result<(), ::rpc::TransportError> {
+                    ::rpc::codec::cast(&self.transport, #service_name, #method_lit, #req).await
+                }
+            };
         }
     };
 
@@ -274,45 +285,51 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream
     // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
     let method_path = quote! { <H as #trait_ident>::#method_ident };
 
-    let (deserialize, call) = match m.req_type {
-        Some(req_ty) => (
-            quote! {
-                let req: #req_ty = match ::rpc::codec::decode_request(&payload) {
-                    ::std::result::Result::Ok(req) => req,
-                    ::std::result::Result::Err(response) => return response,
-                };
-            },
+    let (args, call) = match m.req_type {
+        Some(_) => (
+            quote! { req },
             quote! { #method_path(&*handler, req) #await_ },
         ),
-        None => (quote! {}, quote! { #method_path(&*handler) #await_ }),
+        None => (quote! { () }, quote! { #method_path(&*handler) #await_ }),
+    };
+    let req_ty = match m.req_type {
+        Some(req_ty) => quote! { #req_ty },
+        None => quote! { () },
     };
 
     let respond = match &m.returns {
         Returns::Fallible { ok: ok_ty, err } => quote! {
             let result: ::std::result::Result<#ok_ty, #err> = #call;
-            ::rpc::codec::respond(&result)
+            ::std::option::Option::Some(::rpc::codec::respond(&result))
         },
         Returns::InfallibleResult { ret, .. } => quote! {
             let ::std::result::Result::Ok(resp): #ret = #call;
-            ::rpc::codec::respond_ok(&resp)
+            ::std::option::Option::Some(::rpc::codec::respond_ok(&resp))
         },
         Returns::Plain { ok: ok_ty } => quote! {
             let resp: #ok_ty = #call;
-            ::rpc::codec::respond_ok(&resp)
+            ::std::option::Option::Some(::rpc::codec::respond_ok(&resp))
+        },
+        Returns::Cast => quote! {
+            let () = #call;
+            ::std::option::Option::None
         },
     };
 
     quote! {
-        #method_lit => {
-            #deserialize
-            #respond
+        #method_lit => match ::rpc::codec::decode_request::<#req_ty>(payload) {
+            ::std::result::Result::Ok(#args) => {
+                let handler = ::std::sync::Arc::clone(&self.handler);
+                ::std::boxed::Box::pin(async move { #respond })
+            }
+            ::std::result::Result::Err(response) => ::rpc::codec::reply_now(response),
         }
     }
 }
 
 fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
     let Some(seg) = result_segment(ty) else {
-        return Ok(Returns::Plain { ok: quote! { #ty } });
+        return Ok(Returns::Plain { ok: ty });
     };
 
     let PathArguments::AngleBracketed(ab) = &seg.arguments else {

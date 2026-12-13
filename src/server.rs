@@ -1,8 +1,8 @@
 use crate::{
-    WireResponse,
+    WireResponse, codec,
     frame::{RequestFrame, ResponseFrame},
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::ServiceDispatcher,
+    transport::{Reply, ServiceDispatcher},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
@@ -35,6 +35,11 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// Multiple services can be registered; they are routed by the service name
 /// embedded in each request frame. If a handler panics, its caller gets a
 /// protocol error and the connection keeps serving.
+///
+/// Dispatch starts in frame order: on each connection, requests are admitted
+/// one at a time in the order they were sent, then run concurrently (see
+/// [`ServiceDispatcher::dispatch`]). A cast gets no response, even if it
+/// cannot be routed.
 ///
 /// There are two ways to run it:
 ///
@@ -215,14 +220,18 @@ impl Server {
         let (reader, writer) = tokio::io::split(io);
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
-        let run_request = move |frame| {
-            let _ = req_tx.send(frame);
+        let dispatchers = &self.dispatchers;
+        let admit_request = move |frame| {
+            let req_tx = req_tx.clone();
+            async move {
+                let _ = req_tx.send(admit(dispatchers, frame).await);
+            }
         };
 
         let connection = async {
             tokio::join!(
-                read_requests(reader, shutdown.triggered(), resp_tx.clone(), run_request),
-                run_requests(&self.dispatchers, req_rx, resp_tx),
+                read_requests(reader, shutdown.triggered(), resp_tx.clone(), admit_request),
+                run_requests(req_rx, resp_tx),
                 write_responses(writer, &mut resp_rx),
             );
         };
@@ -448,8 +457,8 @@ fn classify_accept_error(e: &io::Error) -> AcceptError {
     AcceptError::Fatal
 }
 
-/// Serves one connection, spawning a task per request so that requests on
-/// one connection can run in parallel on a multithreaded runtime.
+/// Serves one connection, spawning a task per admitted request so that
+/// requests on one connection can run in parallel on a multithreaded runtime.
 ///
 /// Completes once the requests it received have been answered, even if the
 /// connection fails first. Past the grace period it drops the connection and
@@ -472,14 +481,18 @@ async fn serve_spawning<IO>(
         let resp_tx = resp_tx.clone();
         move |frame| {
             let dispatchers = Arc::clone(&dispatchers);
+            // Held until the request stops, even for a cast.
             let resp_tx = resp_tx.clone();
             let mut cancelled = cancelled.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    response = respond(&dispatchers, frame) => send_response(&resp_tx, response),
-                    _ = cancelled.changed() => {}
-                }
-            });
+            async move {
+                let run = admit(&dispatchers, frame).await;
+                tokio::spawn(async move {
+                    tokio::select! {
+                        response = run => send_response(&resp_tx, response),
+                        _ = cancelled.changed() => {}
+                    }
+                });
+            }
         }
     };
 
@@ -498,33 +511,36 @@ async fn serve_spawning<IO>(
 }
 
 /// Reads request frames until the connection closes or fails, passing each
-/// to `on_request`. A frame that does not decode is answered with a protocol
-/// error if its id is readable, so its caller doesn't hang, and skipped
-/// otherwise.
+/// to `admit` and awaiting it before reading the next, so requests start in
+/// the order they were sent. A frame that does not decode is answered with a
+/// protocol error if it has a readable id, so its caller doesn't hang, and
+/// skipped otherwise.
 ///
 /// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
-/// refuses every request it reads from then on.
-async fn read_requests(
+/// refuses every call it reads from then on. Casts it drops.
+async fn read_requests<Admit: Future<Output = ()>>(
     mut reader: impl AsyncRead + Unpin,
     shutdown: impl Future,
     responses: UnboundedSender<Vec<u8>>,
-    mut on_request: impl FnMut(RequestFrame),
+    mut admit: impl FnMut(RequestFrame) -> Admit,
 ) {
     let shutting_down = AtomicBool::new(false);
     let mut read = pin!(async {
         while let Ok(raw) = read_frame(&mut reader).await {
             match postcard::from_bytes::<RequestFrame>(&raw) {
                 Ok(frame) if shutting_down.load(Ordering::Relaxed) => {
-                    let refusal = ResponseFrame {
-                        id: frame.id,
-                        payload: WireResponse::ShuttingDown,
-                    };
-                    send_response(&responses, postcard::to_allocvec(&refusal).ok());
+                    if let Some(id) = frame.id {
+                        let refusal = ResponseFrame {
+                            id,
+                            payload: WireResponse::ShuttingDown,
+                        };
+                        send_response(&responses, postcard::to_allocvec(&refusal).ok());
+                    }
                 }
-                Ok(frame) => on_request(frame),
+                Ok(frame) => admit(frame).await,
                 Err(e) => {
                     // The id is the frame's first field.
-                    if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
+                    if let Ok((Some(id), _)) = postcard::take_from_bytes::<Option<u32>>(&raw) {
                         let response = ResponseFrame {
                             id,
                             payload: WireResponse::ProtocolError(format!(
@@ -553,11 +569,10 @@ async fn read_requests(
     }
 }
 
-/// Answers requests as they arrive, polling every in-flight one within this
-/// future, until `requests` closes and all of them are answered.
-async fn run_requests(
-    dispatchers: &Dispatchers,
-    mut requests: UnboundedReceiver<RequestFrame>,
+/// Runs admitted requests as they arrive, polling every in-flight one within
+/// this future, until `requests` closes and all of them are done.
+async fn run_requests<F: Future<Output = Option<Vec<u8>>>>(
+    mut requests: UnboundedReceiver<F>,
     responses: UnboundedSender<Vec<u8>>,
 ) {
     let mut in_flight = FuturesUnordered::new();
@@ -566,7 +581,7 @@ async fn run_requests(
             biased;
             Some(response) = in_flight.next() => send_response(&responses, response),
             request = requests.recv() => match request {
-                Some(frame) => in_flight.push(respond(dispatchers, frame)),
+                Some(run) => in_flight.push(run),
                 None => break,
             },
         }
@@ -600,48 +615,64 @@ async fn write_responses(
     let _ = writer.shutdown().await;
 }
 
-/// Dispatches one request and encodes the response frame, or returns `None`
-/// if the response cannot be encoded.
+/// Admits one request, returning the future that runs it to its encoded
+/// response frame. That future yields `None` for a cast, or if the response
+/// cannot be encoded.
 ///
 /// A panicking handler must still produce a response: otherwise the caller
 /// waits forever. Under [`Server::serve_connection`] the panic would also
 /// unwind through the whole connection, and every request on it.
-async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u8>> {
-    let payload = dispatch_frame(dispatchers, &frame)
-        .await
-        .into_handler_reply(&frame.service, &frame.method);
-    let response = ResponseFrame {
-        id: frame.id,
+async fn admit(
+    dispatchers: &Dispatchers,
+    frame: RequestFrame,
+) -> impl Future<Output = Option<Vec<u8>>> + Send + 'static {
+    let RequestFrame {
+        id,
+        service,
+        method,
         payload,
-    };
-    encode_response(&response)
+    } = frame;
+    let reply = admit_frame(dispatchers, &service, &method, &payload).await;
+    async move {
+        let reply = CatchUnwind(Some(reply))
+            .await
+            .unwrap_or_else(|_panic| Some(panicked(&service, &method)));
+        let response = ResponseFrame {
+            id: id?,
+            payload: WireResponse::handler_reply(reply, &service, &method),
+        };
+        encode_response(&response)
+    }
 }
 
-/// Routes one request frame to its service's dispatcher, turning a panic in
-/// the dispatcher or its future into a protocol error.
-async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> WireResponse {
-    let Some(dispatcher) = dispatchers.get(frame.service.as_str()) else {
-        return WireResponse::ProtocolError(format!("unknown service: {}", frame.service));
-    };
-    let panicked = || {
-        WireResponse::ProtocolError(format!(
-            "handler panicked: {}.{}",
-            frame.service, frame.method
-        ))
+/// Routes one request to its service's dispatcher and admits it, turning a
+/// panic in the dispatcher or its future into a protocol error.
+async fn admit_frame(
+    dispatchers: &Dispatchers,
+    service: &str,
+    method: &str,
+    payload: &[u8],
+) -> Reply {
+    let Some(dispatcher) = dispatchers.get(service) else {
+        let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
+        return codec::reply_now(unknown);
     };
 
     // The dispatcher's future goes straight into `CatchUnwind`, not behind an
     // `.await` in this function: if it were awaited here, a panic in its
     // `poll` would drop it while unwinding, and a second panic from its
     // destructor would abort the process.
-    match panic::catch_unwind(AssertUnwindSafe(|| {
-        dispatcher.dispatch(&frame.method, &frame.payload)
-    })) {
-        Ok(future) => CatchUnwind(Some(future))
-            .await
-            .unwrap_or_else(|_panic| panicked()),
-        Err(_panic) => panicked(),
+    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, payload))) {
+        Ok(future) => match CatchUnwind(Some(future)).await {
+            Ok(reply) => reply,
+            Err(_panic) => codec::reply_now(panicked(service, method)),
+        },
+        Err(_panic) => codec::reply_now(panicked(service, method)),
     }
+}
+
+fn panicked(service: &str, method: &str) -> WireResponse {
+    WireResponse::ProtocolError(format!("handler panicked: {service}.{method}"))
 }
 
 /// Polls a future, turning a panic during any poll into `Err` with the panic

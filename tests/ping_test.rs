@@ -276,7 +276,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     })
     .unwrap();
     let request = RequestFrame {
-        id: 7,
+        id: Some(7),
         service: "PingService".into(),
         method: "ping".into(),
         payload,
@@ -309,7 +309,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .unwrap();
 
     // Unterminated service-name length.
-    let mut body = postcard::to_allocvec(&42u32).unwrap();
+    let mut body = postcard::to_allocvec(&Some(42u32)).unwrap();
     body.extend_from_slice(&[0xFF; 3]);
     write_frame(&mut stream, &body).await.unwrap();
 
@@ -398,7 +398,7 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
     let (mut client, server_end) = tokio::io::duplex(1024);
     conn_tx.send(server_end).unwrap();
     let request = RequestFrame {
-        id: 1,
+        id: Some(1),
         service: "PingService".into(),
         method: "ping".into(),
         payload: postcard::to_allocvec(&PingRequest {
@@ -571,10 +571,11 @@ async fn tcp_handler_panic_is_protocol_error() {
     assert_eq!(resp.echo, "pong: after");
 }
 
-/// A hand-written dispatcher whose future panics when dropped, after it has
-/// either returned a reply or panicked while polled.
+/// A hand-written dispatcher whose futures panic when dropped, after they
+/// have either finished or panicked while polled. Methods starting `admit_`
+/// do so in admission, the others in the reply.
 mod drop_panics {
-    use rpc::{ServiceDispatcher, WireResponse};
+    use rpc::{Reply, ServiceDispatcher, WireResponse, codec};
     use std::{
         future::Future,
         pin::Pin,
@@ -583,22 +584,23 @@ mod drop_panics {
 
     pub struct Dispatcher;
 
-    struct PanicOnDrop {
+    struct PanicOnDrop<T> {
         panic_in_poll: bool,
+        output: Option<T>,
     }
 
-    impl Future for PanicOnDrop {
-        type Output = WireResponse;
+    impl<T: Unpin> Future for PanicOnDrop<T> {
+        type Output = T;
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<WireResponse> {
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
             if self.panic_in_poll {
                 panic!("poll bug");
             }
-            Poll::Ready(WireResponse::Ok(Vec::new()))
+            Poll::Ready(self.output.take().unwrap())
         }
     }
 
-    impl Drop for PanicOnDrop {
+    impl<T> Drop for PanicOnDrop<T> {
         fn drop(&mut self) {
             panic!("drop bug");
         }
@@ -613,10 +615,21 @@ mod drop_panics {
             &'a self,
             method: &'a str,
             _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, WireResponse> {
-            Box::pin(PanicOnDrop {
-                panic_in_poll: method == "panic_in_poll",
-            })
+        ) -> rpc::BoxFuture<'a, Reply> {
+            let ok = || WireResponse::Ok(Vec::new());
+            match method.strip_prefix("admit_") {
+                Some(method) => Box::pin(PanicOnDrop {
+                    panic_in_poll: method == "panic_in_poll",
+                    output: Some(codec::reply_now(ok())),
+                }),
+                None => {
+                    let reply: Reply = Box::pin(PanicOnDrop {
+                        panic_in_poll: method == "panic_in_poll",
+                        output: Some(Some(ok())),
+                    });
+                    Box::pin(std::future::ready(reply))
+                }
+            }
         }
     }
 }
@@ -640,16 +653,20 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
         )
     };
 
-    // The reply was ready before the drop panicked, so it is still sent.
-    let resp = call("ok").await.expect("no reply").unwrap();
-    assert!(matches!(resp, WireResponse::Ok(_)), "got {resp:?}");
+    for prefix in ["", "admit_"] {
+        // The reply was ready before the drop panicked, so it is still sent.
+        let resp = call(format!("{prefix}ok").leak()).await.expect("no reply");
+        assert!(matches!(resp, Ok(WireResponse::Ok(_))), "got {resp:?}");
 
-    // Poll panicked, then the drop panicked too: still one protocol error.
-    let resp = call("panic_in_poll").await.expect("no reply").unwrap();
-    assert!(
-        matches!(&resp, WireResponse::ProtocolError(m) if m == "handler panicked: DropPanics.panic_in_poll"),
-        "got {resp:?}"
-    );
+        // Poll panicked, then the drop panicked too: still one protocol error.
+        let method = format!("{prefix}panic_in_poll").leak();
+        let resp = call(method).await.expect("no reply").unwrap();
+        let expected = format!("handler panicked: DropPanics.{method}");
+        assert!(
+            matches!(&resp, WireResponse::ProtocolError(m) if *m == expected),
+            "got {resp:?}"
+        );
+    }
 
     let resp = PingServiceClient::new(transport.clone())
         .ping(PingRequest {
@@ -719,8 +736,10 @@ mod claims_shutdown {
             &'a self,
             _method: &'a str,
             _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, WireResponse> {
-            Box::pin(async { WireResponse::ShuttingDown })
+        ) -> rpc::BoxFuture<'a, rpc::Reply> {
+            Box::pin(std::future::ready(rpc::codec::reply_now(
+                WireResponse::ShuttingDown,
+            )))
         }
     }
 }

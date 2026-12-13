@@ -8,10 +8,12 @@
 //! - On the client, [`call`] (or [`call_infallible`] for a method that cannot
 //!   fail) encodes the request, sends it over a [`Transport`] and decodes the
 //!   reply. [`encode_request`] and [`decode_response`] are the two halves, for
-//!   a client that sends the payload itself.
+//!   a client that sends the payload itself. [`cast`] sends a request that
+//!   gets no reply.
 //! - On the server, a [`ServiceDispatcher`](crate::ServiceDispatcher) decodes
 //!   the request with [`decode_request`] and turns the handler's result into a
-//!   [`WireResponse`] with [`respond`] or [`respond_ok`].
+//!   [`WireResponse`] with [`respond`] or [`respond_ok`]. [`reply_now`] wraps
+//!   a response it already has, such as a decoding error, as a [`Reply`].
 //!
 //! A method without an argument sends `()`, which encodes to an empty payload.
 //!
@@ -20,7 +22,7 @@
 //! A service with one method, `greet`, written without `#[rpc]`:
 //!
 //! ```rust
-//! use rpc::{BoxFuture, InMemoryTransport, ServiceDispatcher, WireResponse, codec};
+//! use rpc::{BoxFuture, InMemoryTransport, Reply, ServiceDispatcher, WireResponse, codec};
 //!
 //! struct Greeter;
 //!
@@ -29,16 +31,19 @@
 //!         "Greeter"
 //!     }
 //!
-//!     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, WireResponse> {
-//!         Box::pin(async move {
-//!             match method {
-//!                 "greet" => match codec::decode_request::<String>(payload) {
-//!                     Ok(name) => codec::respond_ok(&format!("hello, {name}")),
-//!                     Err(response) => response,
-//!                 },
-//!                 other => WireResponse::ProtocolError(format!("unknown method: {other}")),
-//!             }
-//!         })
+//!     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
+//!         let reply: Reply = match method {
+//!             "greet" => match codec::decode_request::<String>(payload) {
+//!                 Ok(name) => Box::pin(async move {
+//!                     Some(codec::respond_ok(&format!("hello, {name}")))
+//!                 }),
+//!                 Err(response) => codec::reply_now(response),
+//!             },
+//!             other => codec::reply_now(WireResponse::ProtocolError(format!(
+//!                 "unknown method: {other}"
+//!             ))),
+//!         };
+//!         Box::pin(std::future::ready(reply))
 //!     }
 //! }
 //!
@@ -52,7 +57,7 @@
 //! # }
 //! ```
 
-use crate::{CallError, Transport, TransportError, WireResponse};
+use crate::{CallError, Reply, Transport, TransportError, WireResponse};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Calls `service.method` with `req` and decodes the reply as `Resp`, or the
@@ -99,6 +104,24 @@ where
         .await
         .map_err(CallError::Transport)?;
     decode_infallible_response(wire)
+}
+
+/// Casts `service.method` with `req`: sends it, and gets no reply.
+///
+/// Every error is local: the request could not be encoded, or the transport
+/// could not send it.
+pub async fn cast<T, Req>(
+    transport: &T,
+    service: &'static str,
+    method: &'static str,
+    req: Req,
+) -> Result<(), TransportError>
+where
+    T: Transport,
+    Req: Serialize,
+{
+    let payload = postcard::to_allocvec(&req)?;
+    transport.cast(service, method, payload).await
 }
 
 /// Encodes a request as the payload to pass to [`Transport::call`].
@@ -150,6 +173,11 @@ where
     Req: DeserializeOwned,
 {
     postcard::from_bytes(payload).map_err(|e| WireResponse::ProtocolError(e.to_string()))
+}
+
+/// A [`Reply`] that is already done, with `response`.
+pub fn reply_now(response: WireResponse) -> Reply {
+    Box::pin(std::future::ready(Some(response)))
 }
 
 /// Turns a handler's result into the reply to send: `Ok` becomes

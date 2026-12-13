@@ -16,7 +16,8 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Server, ServiceDispatcher, TcpTransport, Transport, WireResponse, codec,
+    BoxFuture, CallError, Reply, Server, ServiceDispatcher, TcpTransport, Transport, WireResponse,
+    codec,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -70,21 +71,24 @@ impl ServiceDispatcher for CounterDispatcher {
         SERVICE
     }
 
-    fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, WireResponse> {
-        Box::pin(async move {
-            match method {
-                "add" => {
-                    // On failure, `decode_request` gives back the reply to send.
-                    let amount: u64 = match codec::decode_request(payload) {
-                        Ok(amount) => amount,
-                        Err(response) => return response,
-                    };
-                    codec::respond(&self.handler.add(amount).await)
+    /// Admits each call at once, so calls on a connection run concurrently.
+    /// The `Reply` outlives `self`, so it holds its own handle to the handler.
+    fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
+        let handler = Arc::clone(&self.handler);
+        let reply: Reply = match method {
+            // On failure, `decode_request` gives back the reply to send.
+            "add" => match codec::decode_request::<u64>(payload) {
+                Ok(amount) => {
+                    Box::pin(async move { Some(codec::respond(&handler.add(amount).await)) })
                 }
-                "total" => codec::respond_ok(&self.handler.total().await),
-                other => WireResponse::ProtocolError(format!("unknown method: {other}")),
-            }
-        })
+                Err(response) => codec::reply_now(response),
+            },
+            "total" => Box::pin(async move { Some(codec::respond_ok(&handler.total().await)) }),
+            other => codec::reply_now(WireResponse::ProtocolError(format!(
+                "unknown method: {other}"
+            ))),
+        };
+        Box::pin(std::future::ready(reply))
     }
 }
 

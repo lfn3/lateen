@@ -1,9 +1,10 @@
 //! `#[rpc]` methods may return a plain type, or a `Result` whose error type is
-//! `!` or `Infallible`, as well as a fallible `Result<T, E>`.
+//! `!` or `Infallible`, as well as a fallible `Result<T, E>`. One that returns
+//! nothing is a cast.
 
 use std::convert::Infallible;
 
-use rpc::{CallError, InMemoryTransport, Server, TcpTransport, rpc};
+use rpc::{CallError, InMemoryTransport, Server, TcpTransport, TransportError, rpc};
 
 #[rpc]
 pub trait Counter {
@@ -69,13 +70,14 @@ fn in_memory_client() -> CounterClient<InMemoryTransport> {
     )
 }
 
-/// Each shape of return type round-trips, and methods that cannot fail give
-/// the client a `CallError<!>`.
+/// Each shape of return type round-trips, methods that cannot fail give the
+/// client a `CallError<!>`, and a cast only a `TransportError`. In memory, a
+/// cast has run by the time it returns.
 #[tokio::test]
 async fn every_return_shape_round_trips() {
     let client = in_memory_client();
 
-    let bumped: Result<(), CallError<!>> = client.bump().await;
+    let bumped: Result<(), TransportError> = client.bump().await;
     bumped.unwrap();
     let got: Result<u32, CallError<!>> = client.get().await;
     assert_eq!(got.unwrap(), 1);
@@ -113,9 +115,9 @@ async fn infallible_methods_over_tcp() {
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
 
     let client = CounterClient::new(TcpTransport::connect(addr).await.unwrap());
-    client.bump().await.unwrap();
-    assert_eq!(client.add(2).await.unwrap(), 3);
-    assert_eq!(client.get().await.unwrap(), 3);
+    client.reset().await.unwrap();
+    assert_eq!(client.add(2).await.unwrap(), 2);
+    assert_eq!(client.get().await.unwrap(), 2);
 }
 
 mod fallible {

@@ -10,7 +10,7 @@ pub trait Counter {
     fn add(&self, n: u32) -> Result<u32, String>;
     async fn add_later(&self, n: u32) -> Result<u32, String>;
     fn take(&self) -> Result<u32, String>;
-    fn set(&self, n: u32);
+    fn set(&self, n: u32) -> ();
     fn get(&self) -> u32;
     fn checked_get(&self) -> Result<u32, !>;
 }

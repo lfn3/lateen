@@ -100,7 +100,7 @@ async fn request_frame_carries_service_method_and_payload() {
     assert_eq!(req.method, "method");
     assert_eq!(req.payload, vec![1, 2, 3]);
 
-    h.responses.send(ok(req.id, b"done")).unwrap();
+    h.responses.send(ok(req.id.unwrap(), b"done")).unwrap();
     let resp = within(call).await.unwrap().unwrap();
     assert_eq!(unwrap_ok(resp), b"done");
 }
@@ -114,7 +114,7 @@ async fn each_call_gets_a_distinct_id() {
     }
     let mut ids = Vec::new();
     for _ in 0..3 {
-        ids.push(within(h.requests.recv()).await.unwrap().id);
+        ids.push(within(h.requests.recv()).await.unwrap().id.unwrap());
     }
     ids.sort_unstable();
     ids.dedup();
@@ -150,7 +150,7 @@ async fn responses_in_any_order_reach_the_right_caller(tc: TestCase) {
     order.sort_by_key(|&i| keys[i]);
     for i in order {
         let req = &requests[i];
-        h.responses.send(ok(req.id, &req.payload)).unwrap();
+        h.responses.send(ok(req.id.unwrap(), &req.payload)).unwrap();
     }
 
     for (i, call) in calls.into_iter().enumerate() {
@@ -164,7 +164,7 @@ async fn response_with_unknown_id_is_ignored() {
     let mut h = harness();
     let t = h.transport.clone();
     let call = tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
-    let id = within(h.requests.recv()).await.unwrap().id;
+    let id = within(h.requests.recv()).await.unwrap().id.unwrap();
 
     // A stray response must not be delivered to, or break, the pending call.
     h.responses
@@ -175,7 +175,62 @@ async fn response_with_unknown_id_is_ignored() {
     assert_eq!(unwrap_ok(within(call).await.unwrap().unwrap()), b"mine");
 }
 
+/// A cast is sent without an id, in the order it was cast, and returns once
+/// sent: nothing waits for a reply.
+#[tokio::test]
+async fn casts_are_sent_without_an_id() {
+    let mut h = harness();
+    for i in 0..3u8 {
+        within(h.transport.cast("Svc", "m", vec![i])).await.unwrap();
+    }
+    for i in 0..3u8 {
+        let req = within(h.requests.recv()).await.unwrap();
+        assert_eq!((req.id, req.payload), (None, vec![i]));
+    }
+}
+
 // ── Failures ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cast_after_source_closes_fails() {
+    let h = harness();
+    drop(h.responses);
+    // Let the reader task observe the closed source and exit.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let err = within(h.transport.cast("Svc", "m", vec![]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TransportError::ConnectionClosed),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn cast_after_going_away_fails_unsent() {
+    let mut h = harness();
+    h.responses.send(ResponseFrame::GOING_AWAY).unwrap();
+    // Let the reader task observe GOING_AWAY.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let err = within(h.transport.cast("Svc", "m", vec![]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
+    assert!(h.requests.try_recv().is_err(), "a request was sent");
+}
+
+#[tokio::test]
+async fn cast_sink_failure_is_returned() {
+    let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
+    let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
+
+    let err = within(transport.cast("Svc", "m", vec![]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::SendError), "got {err:?}");
+}
 
 #[tokio::test]
 async fn sink_failure_is_returned_to_the_caller() {

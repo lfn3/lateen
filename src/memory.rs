@@ -62,9 +62,22 @@ impl Transport for InMemoryTransport {
                 "unknown service: {service}"
             )));
         };
-        Ok(dispatcher
-            .dispatch(method, &payload)
-            .await
-            .into_handler_reply(service, method))
+        let reply = dispatcher.dispatch(method, &payload).await.await;
+        Ok(WireResponse::handler_reply(reply, service, method))
+    }
+
+    /// Runs the handler before returning, so casts from one task run in order.
+    /// One the server would drop, to an unknown service or method, is
+    /// dropped here too.
+    async fn cast(
+        &self,
+        service: &'static str,
+        method: &'static str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        if let Some(dispatcher) = self.dispatchers.get(service) {
+            dispatcher.dispatch(method, &payload).await.await;
+        }
+        Ok(())
     }
 }

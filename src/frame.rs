@@ -2,7 +2,8 @@
 //! and sent as one length-prefixed frame (see [`crate::framing`]).
 //!
 //! - A request is a [`RequestFrame`], where `payload` is the postcard-encoded
-//!   argument (empty for methods without one).
+//!   argument (empty for methods without one). A cast has no `id`, and gets
+//!   no response.
 //! - A response is a [`ResponseFrame`], where `id` matches the request and
 //!   `payload` is a [`WireResponse`].
 //! - When the server starts shutting down it sends [`ResponseFrame::GOING_AWAY`]
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestFrame {
-    pub id: u32,
+    /// `None` for a cast, which expects no reply.
+    pub id: Option<u32>,
     pub service: String,
     pub method: String,
     pub payload: Vec<u8>,
@@ -58,14 +60,19 @@ pub enum WireResponse {
 }
 
 impl WireResponse {
-    /// Checks a response a dispatcher returned. `ShuttingDown` would tell the
-    /// caller its call did not run, and so was safe to retry, after it had.
-    pub(crate) fn into_handler_reply(self, service: &str, method: &str) -> Self {
-        match self {
-            Self::ShuttingDown => Self::ProtocolError(format!(
+    /// The response to send a call, given its dispatcher's reply. `None`
+    /// means the method is a cast, so client and server disagree about it.
+    /// `ShuttingDown` would tell the caller its call did not run, and so was
+    /// safe to retry, after it had.
+    pub(crate) fn handler_reply(reply: Option<Self>, service: &str, method: &str) -> Self {
+        match reply {
+            None => Self::ProtocolError(format!(
+                "{service}.{method} is a cast, which sends no reply"
+            )),
+            Some(Self::ShuttingDown) => Self::ProtocolError(format!(
                 "{service}.{method} returned ShuttingDown, which only the server may send"
             )),
-            other => other,
+            Some(other) => other,
         }
     }
 }

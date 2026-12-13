@@ -142,7 +142,7 @@ fn run_request(id: u32) -> Vec<u8> {
 
 fn request(id: u32, method: &str, payload: Vec<u8>) -> Vec<u8> {
     postcard::to_allocvec(&RequestFrame {
-        id,
+        id: Some(id),
         service: "Job".into(),
         method: method.into(),
         payload,
