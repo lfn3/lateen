@@ -197,8 +197,8 @@ async fn main() {
 ## Running over TCP
 
 On the server, register dispatchers with a `Server` and call `serve`. It
-serves until it is dropped: an error accepting a connection does not stop
-it.
+serves until it is dropped or shut down, or hits an accept error it can't
+recover from. Implement `Listener` to handle accept errors differently.
 
 ```rust
 use rpc::Server;

@@ -123,8 +123,8 @@
 //! ## Running over TCP
 //!
 //! On the server, register dispatchers with a `Server` and call `serve`. It
-//! serves until it is dropped: an error accepting a connection does not stop
-//! it.
+//! serves until it is dropped or shut down, or hits an accept error it can't
+//! recover from. Implement `Listener` to handle accept errors differently.
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
@@ -570,7 +570,7 @@ pub use frame::WireResponse;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use rpc_macros::rpc;
-pub use server::{Server, Shutdown};
+pub use server::{Listener, Server, Shutdown};
 pub use tcp::{TcpSink, TcpSource, TcpTransport};
 pub use transport::{RpcSink, RpcSource, ServiceDispatcher, Transport};
 
