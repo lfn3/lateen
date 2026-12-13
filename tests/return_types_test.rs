@@ -103,15 +103,14 @@ async fn every_return_shape_round_trips() {
 /// The same methods work over TCP.
 #[tokio::test]
 async fn infallible_methods_over_tcp() {
-    // Bind to port 0 to get an OS-assigned free port.
+    // Bind to port 0 to get an OS-assigned free port, and hand the listener to
+    // the server rather than dropping it, so nothing else can take the port in
+    // between.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
 
     let server = Server::new().register(CounterDispatcher::new(Count::default()));
-    tokio::spawn(async move { server.serve(addr).await.unwrap() });
-    // Give the server a moment to start.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
 
     let client = CounterClient::new(TcpTransport::connect(addr).await.unwrap());
     client.bump().await.unwrap();
