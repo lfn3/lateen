@@ -2,6 +2,9 @@
 members = [".", "rpc-macros"]
 resolver = "2"
 
+[workspace.package]
+rust-version = "1.100"
+
 # Lints shared by every crate in the workspace. Crates opt in with
 # `[lints] workspace = true`.
 [workspace.lints.clippy]
@@ -14,6 +17,7 @@ expect_used = "deny"
 name = "rpc"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 
 [lints]
 workspace = true
