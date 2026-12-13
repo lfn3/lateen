@@ -37,6 +37,10 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
+# Accept-error codes with no stable io::ErrorKind. Already a dependency of tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
