@@ -355,20 +355,7 @@ impl Listener for TcpListener {
     type Io = TcpStream;
 
     async fn accept(&mut self) -> io::Result<TcpStream> {
-        let mut backoff = MIN_ACCEPT_BACKOFF;
-        loop {
-            match TcpListener::accept(self).await {
-                Ok((stream, _peer)) => return Ok(stream),
-                Err(e) => match classify_accept_error(&e) {
-                    AcceptError::Connection => {}
-                    AcceptError::Resources => {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
-                    }
-                    AcceptError::Fatal => return Err(e),
-                },
-            }
-        }
+        accept_retrying(self).await
     }
 
     fn accept_queued(self) -> Vec<TcpStream> {
@@ -390,6 +377,44 @@ impl Listener for TcpListener {
                 // `WouldBlock` once the queue is empty.
                 Err(_) => return streams,
             }
+        }
+    }
+}
+
+/// A single accept attempt with no error policy. Separate from [`Listener`]
+/// so the policy in [`accept_retrying`] can be tested against scripted errors.
+trait AcceptOnce {
+    type Io;
+
+    /// Must be cancel-safe, as [`Listener::accept`] must.
+    fn accept_once(&mut self) -> impl Future<Output = io::Result<Self::Io>> + Send;
+}
+
+impl AcceptOnce for TcpListener {
+    type Io = TcpStream;
+
+    async fn accept_once(&mut self) -> io::Result<TcpStream> {
+        TcpListener::accept(self)
+            .await
+            .map(|(stream, _peer)| stream)
+    }
+}
+
+/// The policy documented on `impl Listener for TcpListener`. Cancel-safe if
+/// `accept_once` is; the backoff starts over on each call.
+async fn accept_retrying<A: AcceptOnce>(source: &mut A) -> io::Result<A::Io> {
+    let mut backoff = MIN_ACCEPT_BACKOFF;
+    loop {
+        match source.accept_once().await {
+            Ok(io) => return Ok(io),
+            Err(e) => match classify_accept_error(&e) {
+                AcceptError::Connection => {}
+                AcceptError::Resources => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
+                }
+                AcceptError::Fatal => return Err(e),
+            },
         }
     }
 }
@@ -697,6 +722,8 @@ fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use tokio::time::Instant;
 
     #[test]
     fn classifies_accept_errors() {
@@ -725,6 +752,94 @@ mod tests {
         assert_eq!(
             classify(io::Error::from_raw_os_error(libc::EPROTO)),
             AcceptError::Connection
+        );
+    }
+
+    /// Replays scripted accept results, recording when each attempt was made.
+    struct Scripted {
+        results: VecDeque<io::Result<u32>>,
+        attempts: Vec<Instant>,
+    }
+
+    impl Scripted {
+        fn new(results: impl IntoIterator<Item = io::Result<u32>>) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                attempts: Vec::new(),
+            }
+        }
+
+        /// The time between each attempt and the one before it.
+        fn gaps(&self) -> Vec<Duration> {
+            self.attempts.windows(2).map(|w| w[1] - w[0]).collect()
+        }
+    }
+
+    impl AcceptOnce for Scripted {
+        type Io = u32;
+
+        async fn accept_once(&mut self) -> io::Result<u32> {
+            self.attempts.push(Instant::now());
+            self.results
+                .pop_front()
+                .expect("accepted past the end of the script")
+        }
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_skips_connection_errors_without_waiting() {
+        let mut source = Scripted::new([
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::Interrupted.into()),
+            Ok(7),
+        ]);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 7);
+        assert_eq!(source.gaps(), [Duration::ZERO; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backs_off_on_resource_errors_doubling_to_a_cap() {
+        let out_of_memory = || Err(ErrorKind::OutOfMemory.into());
+        let mut source = Scripted::new((0..10).map(|_| out_of_memory()).chain([Ok(7)]));
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 7);
+        assert_eq!(
+            source.gaps(),
+            [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000].map(ms)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backoff_starts_over_on_each_call() {
+        let out_of_memory = || Err(ErrorKind::OutOfMemory.into());
+        let mut source = Scripted::new([
+            out_of_memory(),
+            out_of_memory(),
+            Ok(1),
+            out_of_memory(),
+            Ok(2),
+        ]);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 1);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 2);
+        assert_eq!(source.gaps(), [ms(5), ms(10), ms(0), ms(5)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_returns_fatal_errors() {
+        let mut source = Scripted::new([
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::InvalidInput.into()),
+            Ok(7),
+        ]);
+        let err = accept_retrying(&mut source).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            source.results.len(),
+            1,
+            "kept accepting after a fatal error"
         );
     }
 }
