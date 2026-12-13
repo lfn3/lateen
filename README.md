@@ -365,6 +365,9 @@ replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
 - Every method takes `&self` and at most one more argument. To send several
   values, wrap them in a struct or a tuple.
 - Every method returns `Result<T, E>`.
+- A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
+  that never wait: the server calls it directly, on the task handling the
+  request, so it should not block. The client method is `async` either way.
 - The argument, `T` and `E` must all implement `Serialize` and
   `DeserializeOwned`.
 - Implementations must be `Send + Sync + 'static`, and their futures `Send`.

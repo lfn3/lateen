@@ -19,6 +19,9 @@ use syn::{
 /// - Return `Result<Response, Error>` where both types implement
 ///   `serde::Serialize + serde::de::DeserializeOwned`
 ///
+/// Methods may be `async fn` or plain `fn`. A plain `fn` is called
+/// synchronously by the dispatcher; the client method is `async` either way.
+///
 /// # Example
 /// ```rust,ignore
 /// #[rpc]
@@ -78,6 +81,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
+// Plain (non-async) methods are kept as written; the dispatcher calls them
+// without awaiting.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
@@ -245,6 +250,9 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
     let method_lit = &m.name_str;
     let resp_ty = m.resp_type;
     let err_ty = m.err_type;
+    // Synchronous handler methods return the Result directly; only async
+    // ones produce a future to await.
+    let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
 
     let (deserialize, call) = match m.req_type {
         Some(req_ty) => (
@@ -256,9 +264,9 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
                     }
                 };
             },
-            quote! { handler.#method_ident(req).await },
+            quote! { handler.#method_ident(req) #await_ },
         ),
-        None => (quote! {}, quote! { handler.#method_ident().await }),
+        None => (quote! {}, quote! { handler.#method_ident() #await_ }),
     };
 
     quote! {
