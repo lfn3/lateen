@@ -285,13 +285,13 @@ async fn all_pending_calls_fail_when_the_source_closes() {
     }
 }
 
-/// Once the reader task has exited no response can ever arrive, so a new call
+/// Once the driver has stopped no response can ever arrive, so a new call
 /// must fail straight away rather than wait forever.
 #[tokio::test]
 async fn call_after_source_closes_fails() {
     let h = harness();
     drop(h.responses);
-    // Let the reader task observe the closed source and exit.
+    // Let the driver observe the closed source and stop.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let result =

@@ -211,6 +211,9 @@ impl Server {
     /// handlers it is running and closes the connection, so their callers fail
     /// with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
+    ///
+    /// For a TCP connection, set `TCP_NODELAY` on it first, as
+    /// [`serve`](Self::serve) does.
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
@@ -337,7 +340,9 @@ impl Drop for DetachOnDrop {
 /// The accept-error policy lives here: `accept` retries what it can recover
 /// from, and an error it returns stops the server. Implement this, for
 /// example as a wrapper around a [`TcpListener`], to log accept errors, use a
-/// different policy, or accept from something other than TCP.
+/// different policy, or accept from something other than TCP. One that
+/// accepts TCP streams should set `TCP_NODELAY` on them, as the
+/// [`TcpListener`] implementation does.
 pub trait Listener {
     type Io: AsyncRead + AsyncWrite + Send + 'static;
 
@@ -357,6 +362,14 @@ pub trait Listener {
     }
 }
 
+/// Turns off Nagle's algorithm on an accepted stream.
+fn set_nodelay(stream: &TcpStream) {
+    // Otherwise a response can be held back until the client ACKs the one
+    // before. Failing only costs latency, so it is not worth refusing the
+    // connection over.
+    let _ = stream.set_nodelay(true);
+}
+
 /// Skips errors that concern only the incoming connection, backs off
 /// (5 ms doubling to 1 s) while out of file descriptors, buffers or memory,
 /// and returns any other error.
@@ -364,20 +377,9 @@ impl Listener for TcpListener {
     type Io = TcpStream;
 
     async fn accept(&mut self) -> io::Result<TcpStream> {
-        let mut backoff = MIN_ACCEPT_BACKOFF;
-        loop {
-            match TcpListener::accept(self).await {
-                Ok((stream, _peer)) => return Ok(stream),
-                Err(e) => match classify_accept_error(&e) {
-                    AcceptError::Connection => {}
-                    AcceptError::Resources => {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
-                    }
-                    AcceptError::Fatal => return Err(e),
-                },
-            }
-        }
+        let stream = accept_retrying(self).await?;
+        set_nodelay(&stream);
+        Ok(stream)
     }
 
     fn accept_queued(self) -> Vec<TcpStream> {
@@ -393,12 +395,53 @@ impl Listener for TcpListener {
                     let stream = stream
                         .set_nonblocking(true)
                         .and_then(|()| TcpStream::from_std(stream));
+                    if let Ok(stream) = &stream {
+                        set_nodelay(stream);
+                    }
                     streams.extend(stream.ok());
                 }
                 Err(e) if classify_accept_error(&e) == AcceptError::Connection => {}
                 // `WouldBlock` once the queue is empty.
                 Err(_) => return streams,
             }
+        }
+    }
+}
+
+/// A single accept attempt with no error policy. Separate from [`Listener`]
+/// so the policy in [`accept_retrying`] can be tested against scripted errors.
+trait AcceptOnce {
+    type Io;
+
+    /// Must be cancel-safe, as [`Listener::accept`] must.
+    fn accept_once(&mut self) -> impl Future<Output = io::Result<Self::Io>> + Send;
+}
+
+impl AcceptOnce for TcpListener {
+    type Io = TcpStream;
+
+    async fn accept_once(&mut self) -> io::Result<TcpStream> {
+        TcpListener::accept(self)
+            .await
+            .map(|(stream, _peer)| stream)
+    }
+}
+
+/// The policy documented on `impl Listener for TcpListener`. Cancel-safe if
+/// `accept_once` is; the backoff starts over on each call.
+async fn accept_retrying<A: AcceptOnce>(source: &mut A) -> io::Result<A::Io> {
+    let mut backoff = MIN_ACCEPT_BACKOFF;
+    loop {
+        match source.accept_once().await {
+            Ok(io) => return Ok(io),
+            Err(e) => match classify_accept_error(&e) {
+                AcceptError::Connection => {}
+                AcceptError::Resources => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
+                }
+                AcceptError::Fatal => return Err(e),
+            },
         }
     }
 }
@@ -598,22 +641,40 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
     }
 }
 
-/// Writes encoded response frames until every sender is gone. Once writing
-/// fails it discards the rest, but still waits: a connection must not
-/// complete while the handlers that hold the senders are running.
+/// Writes encoded response frames until every sender is gone, then shuts the
+/// writer down. If writing fails, the rest are discarded, but it still
+/// returns only once every sender is gone.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
     responses: &mut UnboundedReceiver<Vec<u8>>,
 ) {
-    while let Some(bytes) = responses.recv().await {
-        if write_frame(&mut writer, &bytes).await.is_err() {
-            drop(writer);
-            while responses.recv().await.is_some() {}
-            return;
+    'responses: while let Some(mut bytes) = responses.recv().await {
+        loop {
+            if write_frame(&mut writer, &bytes).await.is_err() {
+                break 'responses;
+            }
+            match responses.try_recv() {
+                Ok(next) => bytes = next,
+                Err(_) => break,
+            }
+        }
+        // Nothing more is waiting, so flush: a buffering writer (a
+        // `BufWriter`, or TLS) would otherwise hold the responses back.
+        if writer.flush().await.is_err() {
+            break;
         }
     }
-    // A split half doesn't close its side when dropped.
+    // Shut down after a failure too, so the client hears no more responses
+    // are coming. The read side keeps the connection open, and the
+    // `tokio::io::split` half `serve_connection` passes doesn't close its side
+    // when dropped, so without this the client would wait forever on every
+    // call it has made or will make.
     let _ = writer.shutdown().await;
+    drop(writer);
+    // Returns at once if every sender is gone. After a failure it waits for
+    // them: a connection must not complete while the handlers holding them
+    // are running.
+    while responses.recv().await.is_some() {}
 }
 
 /// Admits one request, returning the future that runs it to its encoded
@@ -729,6 +790,103 @@ fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use tokio::time::Instant;
+
+    /// Records what `write_responses` does to its writer. Writes are held in
+    /// a buffer until flushed, like a `BufWriter`, and every write fails once
+    /// `fail` is set.
+    #[derive(Default)]
+    struct Recorder {
+        buffered: Vec<u8>,
+        flushed: Vec<u8>,
+        shut_down: bool,
+        fail: bool,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            this.buffered.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.flushed.append(&mut this.buffered);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().shut_down = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every response is flushed, even to a writer that buffers, and the
+    /// writer is shut down once the responses end.
+    #[tokio::test]
+    async fn responses_are_flushed_then_the_writer_shut_down() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(b"one".to_vec()).unwrap();
+        tx.send(b"two".to_vec()).unwrap();
+        drop(tx);
+
+        let mut writer = Recorder::default();
+        write_responses(&mut writer, &mut rx).await;
+
+        let mut expected = Vec::new();
+        for body in [&b"one"[..], b"two"] {
+            write_frame(&mut expected, body).await.unwrap();
+        }
+        assert_eq!(writer.flushed, expected);
+        assert!(writer.buffered.is_empty());
+        assert!(writer.shut_down);
+    }
+
+    /// Runs `write_responses` while a sender is still open: it shuts the
+    /// writer down at once, but keeps waiting for the sender to go.
+    async fn write_until_shut_down(writer: &mut Recorder, frame: Vec<u8>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(frame).unwrap();
+        let still_waiting = tokio::time::timeout(
+            Duration::from_millis(50),
+            write_responses(&mut *writer, &mut rx),
+        )
+        .await
+        .is_err();
+        assert!(still_waiting, "returned while a sender was open");
+        assert!(writer.shut_down);
+        drop(tx);
+    }
+
+    /// A response that cannot be written still shuts the writer down, so the
+    /// client hears that no more responses are coming.
+    #[tokio::test]
+    async fn failed_write_shuts_the_writer_down() {
+        let mut writer = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        write_until_shut_down(&mut writer, b"lost".to_vec()).await;
+    }
+
+    /// A frame over the limit is a write failure too. `encode_response`
+    /// replaces oversized responses, so this is only a backstop.
+    #[tokio::test]
+    async fn oversized_response_shuts_the_writer_down() {
+        let mut writer = Recorder::default();
+        let frame = vec![0; crate::framing::DEFAULT_MAX_FRAME_SIZE + 1];
+        write_until_shut_down(&mut writer, frame).await;
+        assert!(writer.flushed.is_empty() && writer.buffered.is_empty());
+    }
 
     #[test]
     fn classifies_accept_errors() {
@@ -757,6 +915,94 @@ mod tests {
         assert_eq!(
             classify(io::Error::from_raw_os_error(libc::EPROTO)),
             AcceptError::Connection
+        );
+    }
+
+    /// Replays scripted accept results, recording when each attempt was made.
+    struct Scripted {
+        results: VecDeque<io::Result<u32>>,
+        attempts: Vec<Instant>,
+    }
+
+    impl Scripted {
+        fn new(results: impl IntoIterator<Item = io::Result<u32>>) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                attempts: Vec::new(),
+            }
+        }
+
+        /// The time between each attempt and the one before it.
+        fn gaps(&self) -> Vec<Duration> {
+            self.attempts.windows(2).map(|w| w[1] - w[0]).collect()
+        }
+    }
+
+    impl AcceptOnce for Scripted {
+        type Io = u32;
+
+        async fn accept_once(&mut self) -> io::Result<u32> {
+            self.attempts.push(Instant::now());
+            self.results
+                .pop_front()
+                .expect("accepted past the end of the script")
+        }
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_skips_connection_errors_without_waiting() {
+        let mut source = Scripted::new([
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::Interrupted.into()),
+            Ok(7),
+        ]);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 7);
+        assert_eq!(source.gaps(), [Duration::ZERO; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backs_off_on_resource_errors_doubling_to_a_cap() {
+        let out_of_memory = || Err(ErrorKind::OutOfMemory.into());
+        let mut source = Scripted::new((0..10).map(|_| out_of_memory()).chain([Ok(7)]));
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 7);
+        assert_eq!(
+            source.gaps(),
+            [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000].map(ms)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backoff_starts_over_on_each_call() {
+        let out_of_memory = || Err(ErrorKind::OutOfMemory.into());
+        let mut source = Scripted::new([
+            out_of_memory(),
+            out_of_memory(),
+            Ok(1),
+            out_of_memory(),
+            Ok(2),
+        ]);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 1);
+        assert_eq!(accept_retrying(&mut source).await.unwrap(), 2);
+        assert_eq!(source.gaps(), [ms(5), ms(10), ms(0), ms(5)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_returns_fatal_errors() {
+        let mut source = Scripted::new([
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::InvalidInput.into()),
+            Ok(7),
+        ]);
+        let err = accept_retrying(&mut source).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            source.results.len(),
+            1,
+            "kept accepting after a fatal error"
         );
     }
 }

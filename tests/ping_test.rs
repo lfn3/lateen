@@ -677,6 +677,63 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
     assert_eq!(resp.echo, "pong: after");
 }
 
+/// A hand-written dispatcher that panics in `dispatch` itself, before it
+/// returns a future. Generated dispatchers can't: their work is all inside the
+/// future.
+mod dispatch_panics {
+    use rpc::{ServiceDispatcher, WireResponse};
+
+    pub struct Dispatcher;
+
+    impl ServiceDispatcher for Dispatcher {
+        fn service_name(&self) -> &'static str {
+            "DispatchPanics"
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            _method: &'a str,
+            _payload: &'a [u8],
+        ) -> rpc::BoxFuture<'a, WireResponse> {
+            panic!("dispatch bug");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
+    use rpc::{Transport, WireResponse};
+
+    let server = Server::new()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .register(dispatch_panics::Dispatcher);
+    let port = start_server_with(server).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        transport.call("DispatchPanics", "boom", Vec::new()),
+    )
+    .await
+    .expect("no reply to a call whose dispatcher panicked")
+    .unwrap();
+    assert!(
+        matches!(&resp, WireResponse::ProtocolError(m) if m == "handler panicked: DispatchPanics.boom"),
+        "got {resp:?}"
+    );
+
+    // The connection and the other service keep working.
+    let resp = PingServiceClient::new(transport)
+        .ping(PingRequest {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: after");
+}
+
 // ── Oversized responses ───────────────────────────────────────────────────────
 
 #[rpc]
