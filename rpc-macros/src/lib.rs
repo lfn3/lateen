@@ -30,6 +30,9 @@ use syn::{
 /// written with both type arguments, and only `!` and `Infallible` (by any
 /// path) count as an error that cannot happen.
 ///
+/// Methods may be `async fn` or plain `fn`. A plain `fn` is called
+/// synchronously by the dispatcher; the client method is `async` either way.
+///
 /// # Example
 /// ```rust,ignore
 /// #[rpc]
@@ -111,6 +114,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
+// Plain (non-async) methods are kept as written; the dispatcher calls them
+// without awaiting.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
@@ -160,7 +165,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
     let client_methods = methods
         .iter()
         .map(|m| gen_client_method(m, &service_name_lit));
-    let dispatch_arms = methods.iter().map(gen_dispatch_arm);
+    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, trait_ident));
 
     Ok(quote! {
         // Handler trait — user implements this for the server side.
@@ -290,9 +295,17 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
     }
 }
 
-fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
+fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
+    // Synchronous handler methods return their value directly; only async
+    // ones produce a future to await.
+    let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
+    // Call through the handler trait rather than with method syntax on the
+    // `Arc<H>`: method syntax would pick any same-named method that `Arc`
+    // itself has (`clone`, `as_ref`) or that a trait in scope at the
+    // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
+    let method_path = quote! { <H as #trait_ident>::#method_ident };
 
     let (deserialize, call) = match m.req_type {
         Some(req_ty) => (
@@ -304,9 +317,9 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
                     }
                 };
             },
-            quote! { handler.#method_ident(req).await },
+            quote! { #method_path(&*handler, req) #await_ },
         ),
-        None => (quote! {}, quote! { handler.#method_ident().await }),
+        None => (quote! {}, quote! { #method_path(&*handler) #await_ }),
     };
 
     let ok = quote! {

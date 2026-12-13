@@ -387,6 +387,9 @@ replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
   `#[rpc]` reads the return type as written, so spell out both arguments of
   `Result` (an alias such as `io::Result<T>` is rejected) and write the error
   as `!` or `Infallible` for a method that cannot fail.
+- A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
+  that never wait: the server calls it directly, on the task handling the
+  request, so it should not block. The client method is `async` either way.
 - The argument, `T` and `E` must all implement `Serialize` and
   `DeserializeOwned`.
 - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
