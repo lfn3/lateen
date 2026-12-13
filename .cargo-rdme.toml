@@ -1,4 +1,0 @@
-# Generate README.md from the crate docs of the root `rpc` package.
-workspace-project = "rpc"
-# Keep the docs' `##` headings as `##` in the README.
-heading-base-level = 0

@@ -70,7 +70,7 @@
 //! example. The examples after this one use these types without repeating them.
 //!
 //! ```rust
-#![doc = include_str!("../examples/kv-store/src/kv.rs")]
+#![doc = include_str!("../docs/kv.rs")]
 //! ```
 //!
 //! `#[rpc]` keeps the trait and generates two more types next to it:

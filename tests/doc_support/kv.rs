@@ -2,12 +2,13 @@
 // pull this file in through a hidden `include!` line, so the README can show
 // each step on its own while every example still compiles and runs.
 //
-// The key-value store itself is the one in examples/kv-store, so the docs and
-// that example cannot drift apart. Only helpers the doc examples need live here.
+// The key-value store itself is docs/kv.rs, a symlink to the kv-store example's
+// kv.rs, so the docs and that example cannot drift apart. Only helpers the doc
+// examples need live here.
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/examples/kv-store/src/kv.rs"
+    "/docs/kv.rs"
 ));
 
 /// An in-memory transport serving a fresh `MemoryKv`, for examples that need

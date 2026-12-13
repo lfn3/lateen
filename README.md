@@ -428,6 +428,7 @@ replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo package --workspace --exclude 'example-*'
 ```
 
 The section above is generated from the crate docs in `src/lib.rs`, including
