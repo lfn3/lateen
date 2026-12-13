@@ -42,6 +42,20 @@
 //! functions in `rpc::codec`. To write them by hand instead, call those
 //! functions yourself; the `codec` module docs show how.
 //!
+//! For complete programs to copy from, see the
+//! [`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
+//! directory. Each example is a crate with its own `Cargo.toml`, listing only
+//! the dependencies above:
+//!
+//! - [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
+//!   the key-value store from this guide, served and called over TCP.
+//! - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
+//!   a service whose client and dispatcher are written with `rpc::codec`
+//!   instead of `#[rpc]`.
+//!
+//! To run one, use `cargo run -p example-kv-store` from a clone of this
+//! repository.
+//!
 //! ## Defining a service
 //!
 //! The examples below build a small key-value store. Start with the message
