@@ -38,8 +38,8 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 ///
 /// Dispatch starts in frame order: on each connection, requests are admitted
 /// one at a time in the order they were sent, then run concurrently (see
-/// [`ServiceDispatcher::dispatch`]). A cast gets no response, even if it
-/// cannot be routed.
+/// [`ServiceDispatcher::dispatch`]). A fire-and-forget request gets no
+/// response, even if it cannot be routed.
 ///
 /// There are two ways to run it:
 ///
@@ -481,7 +481,7 @@ async fn serve_spawning<IO>(
         let resp_tx = resp_tx.clone();
         move |frame| {
             let dispatchers = Arc::clone(&dispatchers);
-            // Held until the request stops, even for a cast.
+            // Held until the request stops, even with no reply to send.
             let resp_tx = resp_tx.clone();
             let mut cancelled = cancelled.clone();
             async move {
@@ -517,7 +517,8 @@ async fn serve_spawning<IO>(
 /// skipped otherwise.
 ///
 /// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
-/// refuses every call it reads from then on. Casts it drops.
+/// refuses every call it reads from then on. Fire-and-forget requests it
+/// drops.
 async fn read_requests<Admit: Future<Output = ()>>(
     mut reader: impl AsyncRead + Unpin,
     shutdown: impl Future,
@@ -616,8 +617,8 @@ async fn write_responses(
 }
 
 /// Admits one request, returning the future that runs it to its encoded
-/// response frame. That future yields `None` for a cast, or if the response
-/// cannot be encoded.
+/// response frame. That future yields `None` for a fire-and-forget request,
+/// or if the response cannot be encoded.
 ///
 /// A panicking handler must still produce a response: otherwise the caller
 /// waits forever. Under [`Server::serve_connection`] the panic would also

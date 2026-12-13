@@ -8,8 +8,8 @@
 //! - On the client, [`call`] (or [`call_infallible`] for a method that cannot
 //!   fail) encodes the request, sends it over a [`Transport`] and decodes the
 //!   reply. [`encode_request`] and [`decode_response`] are the two halves, for
-//!   a client that sends the payload itself. [`cast`] sends a request that
-//!   gets no reply.
+//!   a client that sends the payload itself. [`fire_and_forget`] sends a
+//!   request that gets no reply.
 //! - On the server, a [`ServiceDispatcher`](crate::ServiceDispatcher) decodes
 //!   the request with [`decode_request`] and turns the handler's result into a
 //!   [`WireResponse`] with [`respond`] or [`respond_ok`]. [`reply_now`] wraps
@@ -106,11 +106,11 @@ where
     decode_infallible_response(wire)
 }
 
-/// Casts `service.method` with `req`: sends it, and gets no reply.
+/// Sends `service.method` with `req`, fire-and-forget: it gets no reply.
 ///
 /// Every error is local: the request could not be encoded, or the transport
 /// could not send it.
-pub async fn cast<T, Req>(
+pub async fn fire_and_forget<T, Req>(
     transport: &T,
     service: &'static str,
     method: &'static str,
@@ -121,7 +121,7 @@ where
     Req: Serialize,
 {
     let payload = postcard::to_allocvec(&req)?;
-    transport.cast(service, method, payload).await
+    transport.fire_and_forget(service, method, payload).await
 }
 
 /// Encodes a request as the payload to pass to [`Transport::call`].

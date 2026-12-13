@@ -66,10 +66,10 @@ impl Transport for InMemoryTransport {
         Ok(WireResponse::handler_reply(reply, service, method))
     }
 
-    /// Runs the handler before returning, so casts from one task run in order.
-    /// One the server would drop, to an unknown service or method, is
-    /// dropped here too.
-    async fn cast(
+    /// Runs the handler before returning, so fire-and-forget calls from one
+    /// task run in order. One the server would drop, to an unknown service or
+    /// method, is dropped here too.
+    async fn fire_and_forget(
         &self,
         service: &'static str,
         method: &'static str,

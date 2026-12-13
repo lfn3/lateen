@@ -21,7 +21,7 @@
 //! - [Choosing where it runs](#choosing-where-it-runs)
 //! - [Handling errors](#handling-errors)
 //! - [Making concurrent calls](#making-concurrent-calls)
-//! - [One-way calls](#one-way-calls)
+//! - [Fire-and-forget calls](#fire-and-forget-calls)
 //! - [Several services on one server](#several-services-on-one-server)
 //! - [Wrapping a transport](#wrapping-a-transport)
 //! - [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
@@ -345,8 +345,8 @@
 //! error type from the trait. Your handler's `Err(e)` arrives as
 //! `CallError::Service(e)`; the other variants mean the call itself failed.
 //!
-//! A handler that cannot fail can return `T` directly (including `()`), or
-//! `Result<T, !>` or `Result<T, Infallible>`. Its client
+//! A handler that cannot fail can return `T` directly (including `()`, or
+//! nothing at all), or `Result<T, !>` or `Result<T, Infallible>`. Its client
 //! method still returns a `Result`, because the call itself can fail, but with
 //! `CallError<!>`: there is no `Service` error to handle.
 //!
@@ -354,7 +354,7 @@
 //! #[rpc::rpc]
 //! pub trait Clock {
 //!     async fn now_millis(&self) -> u64;
-//!     async fn tick(&self) -> ();
+//!     async fn tick(&self);
 //! }
 //!
 //! async fn read<T: rpc::Transport>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>> {
@@ -445,16 +445,17 @@
 //! # }
 //! ```
 //!
-//! ## One-way calls
+//! ## Fire-and-forget calls
 //!
-//! A method with no return type is a *cast*: the client sends it and returns
-//! without waiting, and the server runs the handler and sends nothing back.
-//! Casts suit notifications and logging, where the caller has nothing to wait
-//! for.
+//! Mark a method `#[fire_and_forget]` and it gets no reply: the client sends
+//! it and returns without waiting, and the server runs the handler and sends
+//! nothing back. This suits notifications and logging, where the caller has
+//! nothing to wait for. Such a method returns nothing.
 //!
 //! ```rust
 //! #[rpc::rpc]
 //! pub trait Audit {
+//!     #[fire_and_forget]
 //!     async fn record(&self, line: String);
 //! }
 //!
@@ -475,20 +476,21 @@
 //! ```
 //!
 //! The client method returns `Result<(), TransportError>`, and `Ok` means the
-//! cast was sent, not that it ran. Every error is local: the argument could not
-//! be encoded, or the connection is closed or its server shutting down. The
-//! server drops a cast it cannot route, one whose argument does not decode,
-//! and one it reads after it starts shutting down, and no one hears if the
-//! handler panics. To know that a method ran, give it a return type: one
-//! returning `()` is a call that returns once its handler has.
+//! request was sent, not that it ran. Its errors are all local: the argument
+//! could not be encoded, or the connection is closed or its server shutting
+//! down. The server drops a fire-and-forget request it cannot route, one
+//! whose argument does not decode, and one it reads after it starts shutting
+//! down, and no one hears if the handler panics. To know that a method ran,
+//! leave the attribute off: a method that returns nothing is then a call that
+//! returns once its handler has.
 //!
-//! The server starts handling a connection's requests, calls and casts alike,
-//! in the order they were sent. The generated dispatcher then runs them
-//! concurrently, so two casts from one client may run in either order, and so
-//! may a cast and the call after it. A hand-written `ServiceDispatcher` that
-//! queues requests for a single worker while admitting them keeps them in
-//! order (see `ServiceDispatcher::dispatch`). `InMemoryTransport` runs a
-//! cast's handler before the cast returns.
+//! The server starts handling a connection's requests, with or without a
+//! reply, in the order they were sent. The generated dispatcher then runs them
+//! concurrently, so two fire-and-forget calls from one client may run in
+//! either order, and so may one and the call after it. A hand-written
+//! `ServiceDispatcher` that queues requests for a single worker while
+//! admitting them keeps them in order (see `ServiceDispatcher::dispatch`).
+//! `InMemoryTransport` runs the handler before the client method returns.
 //!
 //! ## Several services on one server
 //!
@@ -536,9 +538,9 @@
 //!
 //! ## Wrapping a transport
 //!
-//! `Transport` has two methods, `call` and `cast`, so adding cross-cutting
-//! behaviour such as logging, timing or retries is a matter of wrapping
-//! another transport:
+//! `Transport` has two methods, `call` and `fire_and_forget`, so adding
+//! cross-cutting behaviour such as logging, timing or retries is a matter of
+//! wrapping another transport:
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
@@ -561,13 +563,13 @@
 //!         result
 //!     }
 //!
-//!     async fn cast(
+//!     async fn fire_and_forget(
 //!         &self,
 //!         service: &'static str,
 //!         method: &'static str,
 //!         payload: Vec<u8>,
 //!     ) -> Result<(), TransportError> {
-//!         self.0.cast(service, method, payload).await
+//!         self.0.fire_and_forget(service, method, payload).await
 //!     }
 //! }
 //!
@@ -591,11 +593,12 @@
 //! - Every method takes `&self` and at most one more argument. To send several
 //!   values, wrap them in a struct or a tuple.
 //! - Every method returns `Result<T, E>` if it can fail, or anything else if it
-//!   cannot: `T`, `()`, `Result<T, !>` or `Result<T, Infallible>`. A method
-//!   that returns nothing is a [cast](#one-way-calls). `#[rpc]` reads the
-//!   return type as written, so spell out both arguments of `Result` (an alias
-//!   such as `io::Result<T>` is rejected) and write the error as `!` or
-//!   `Infallible` for a method that cannot fail.
+//!   cannot: `T`, `()`, nothing, `Result<T, !>` or `Result<T, Infallible>`.
+//!   `#[rpc]` reads the return type as written, so spell out both arguments of
+//!   `Result` (an alias such as `io::Result<T>` is rejected) and write the error
+//!   as `!` or `Infallible` for a method that cannot fail.
+//! - A method marked [`#[fire_and_forget]`](#fire-and-forget-calls) gets no
+//!   reply, and returns nothing.
 //! - A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
 //!   that never wait: the server calls it directly, on the task handling the
 //!   request, so it should not block. The client method is `async` either way.

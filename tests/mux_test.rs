@@ -175,13 +175,15 @@ async fn response_with_unknown_id_is_ignored() {
     assert_eq!(unwrap_ok(within(call).await.unwrap().unwrap()), b"mine");
 }
 
-/// A cast is sent without an id, in the order it was cast, and returns once
+/// A fire-and-forget call is sent without an id, in order, and returns once
 /// sent: nothing waits for a reply.
 #[tokio::test]
-async fn casts_are_sent_without_an_id() {
+async fn fire_and_forget_is_sent_without_an_id() {
     let mut h = harness();
     for i in 0..3u8 {
-        within(h.transport.cast("Svc", "m", vec![i])).await.unwrap();
+        within(h.transport.fire_and_forget("Svc", "m", vec![i]))
+            .await
+            .unwrap();
     }
     for i in 0..3u8 {
         let req = within(h.requests.recv()).await.unwrap();
@@ -192,13 +194,13 @@ async fn casts_are_sent_without_an_id() {
 // ── Failures ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn cast_after_source_closes_fails() {
+async fn fire_and_forget_after_source_closes_fails() {
     let h = harness();
     drop(h.responses);
     // Let the reader task observe the closed source and exit.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.cast("Svc", "m", vec![]))
+    let err = within(h.transport.fire_and_forget("Svc", "m", vec![]))
         .await
         .unwrap_err();
     assert!(
@@ -208,13 +210,13 @@ async fn cast_after_source_closes_fails() {
 }
 
 #[tokio::test]
-async fn cast_after_going_away_fails_unsent() {
+async fn fire_and_forget_after_going_away_fails_unsent() {
     let mut h = harness();
     h.responses.send(ResponseFrame::GOING_AWAY).unwrap();
     // Let the reader task observe GOING_AWAY.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.cast("Svc", "m", vec![]))
+    let err = within(h.transport.fire_and_forget("Svc", "m", vec![]))
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
@@ -222,11 +224,11 @@ async fn cast_after_going_away_fails_unsent() {
 }
 
 #[tokio::test]
-async fn cast_sink_failure_is_returned() {
+async fn fire_and_forget_sink_failure_is_returned() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
 
-    let err = within(transport.cast("Svc", "m", vec![]))
+    let err = within(transport.fire_and_forget("Svc", "m", vec![]))
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::SendError), "got {err:?}");

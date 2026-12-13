@@ -1,4 +1,4 @@
-//! One-way calls: a method with no return type is sent with no reply.
+//! Fire-and-forget calls: a method marked `#[fire_and_forget]` gets no reply.
 
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
@@ -21,12 +21,16 @@ async fn within<F: Future>(f: F) -> F::Output {
         .expect("timed out")
 }
 
-// ── A generated service with casts ────────────────────────────────────────────
+// ── A generated service with fire-and-forget methods ──────────────────────────
 
 #[rpc]
 pub trait Notes {
+    #[fire_and_forget]
     async fn note(&self, text: String);
-    fn note_sync(&self, text: String);
+    #[fire_and_forget]
+    fn note_sync(&self, text: String) -> ();
+    /// A call, unlike `note`, though it also returns nothing.
+    async fn wait_note(&self, text: String);
     async fn ping(&self) -> u32;
 }
 
@@ -40,6 +44,10 @@ impl Notes for Forward {
 
     fn note_sync(&self, text: String) {
         let _ = self.0.send(format!("sync {text}"));
+    }
+
+    async fn wait_note(&self, text: String) {
+        let _ = self.0.send(format!("waited {text}"));
     }
 
     async fn ping(&self) -> u32 {
@@ -63,7 +71,7 @@ async fn serve(server: Server) -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn cast_reaches_its_handler_in_memory() {
+async fn reaches_its_handler_in_memory() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let transport = InMemoryTransport::builder()
         .register(NotesDispatcher::new(Forward(tx)))
@@ -72,7 +80,7 @@ async fn cast_reaches_its_handler_in_memory() {
 
     let sent: Result<(), TransportError> = client.note("hello".into()).await;
     sent.unwrap();
-    // In memory, the handler has run by the time the cast returns.
+    // In memory, the handler has run by the time the client method returns.
     assert_eq!(rx.try_recv().unwrap(), "hello");
 
     client.note_sync("there".into()).await.unwrap();
@@ -80,7 +88,7 @@ async fn cast_reaches_its_handler_in_memory() {
 }
 
 #[tokio::test]
-async fn cast_reaches_its_handler_over_tcp() {
+async fn reaches_its_handler_over_tcp() {
     let (server, mut rx) = notes_server();
     let client = NotesClient::new(TcpTransport::connect(serve(server).await).await.unwrap());
 
@@ -89,12 +97,17 @@ async fn cast_reaches_its_handler_over_tcp() {
 
     client.note_sync("there".into()).await.unwrap();
     assert_eq!(within(rx.recv()).await.unwrap(), "sync there");
+
+    // Without the attribute, a method returning nothing is a call.
+    let waited: Result<(), CallError<!>> = client.wait_note("now".into()).await;
+    waited.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), "waited now");
 }
 
-/// A cast gets no response frame: the next frame the server writes answers
-/// the call sent after it.
+/// A fire-and-forget request gets no response frame: the next frame the
+/// server writes answers the call sent after it.
 #[tokio::test]
-async fn cast_gets_no_response_over_tcp() {
+async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
     let mut stream = TcpStream::connect(serve(server).await).await.unwrap();
 
@@ -108,14 +121,14 @@ async fn cast_gets_no_response_over_tcp() {
         postcard::to_allocvec(&frame).unwrap()
     };
     let text = postcard::to_allocvec("hi").unwrap();
-    for cast in [
+    for request in [
         frame(None, "Notes", "note", text),
         // Ones the server cannot route are dropped too.
         frame(None, "Nowhere", "note", Vec::new()),
         frame(None, "Notes", "nothing", Vec::new()),
         frame(None, "Notes", "note", vec![0xff]),
     ] {
-        write_frame(&mut stream, &cast).await.unwrap();
+        write_frame(&mut stream, &request).await.unwrap();
     }
     write_frame(&mut stream, &frame(Some(3), "Notes", "ping", Vec::new()))
         .await
@@ -127,17 +140,21 @@ async fn cast_gets_no_response_over_tcp() {
     assert_eq!(within(rx.recv()).await.unwrap(), "hi");
 }
 
-/// A cast to an unknown service is dropped in memory too.
+/// One to an unknown service is dropped in memory too.
 #[tokio::test]
 async fn unroutable_cast_is_dropped_in_memory() {
     let transport = InMemoryTransport::builder().build();
-    transport.cast("Nowhere", "note", Vec::new()).await.unwrap();
+    transport
+        .fire_and_forget("Nowhere", "note", Vec::new())
+        .await
+        .unwrap();
 }
 
-/// A client that thinks a cast is a call gets a protocol error, not a hang.
+/// A client that thinks a fire-and-forget method is a call gets a protocol
+/// error, not a hang.
 #[tokio::test]
-async fn calling_a_cast_is_a_protocol_error() {
-    let expected = "Notes.note is a cast, which sends no reply";
+async fn calling_a_fire_and_forget_method_is_a_protocol_error() {
+    let expected = "Notes.note is fire-and-forget, which sends no reply";
     let payload = postcard::to_allocvec("x").unwrap();
 
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -159,10 +176,10 @@ async fn calling_a_cast_is_a_protocol_error() {
     );
 }
 
-/// Once the connection has closed, a cast fails at once rather than being
-/// sent into nothing.
+/// Once the connection has closed, a fire-and-forget call fails at once
+/// rather than being sent into nothing.
 #[tokio::test]
-async fn cast_after_the_connection_closes_fails() {
+async fn fails_after_the_connection_closes() {
     let (server, _rx) = notes_server();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -199,6 +216,7 @@ async fn cast_after_the_connection_closes_fails() {
 
 #[rpc]
 pub trait Inbox {
+    #[fire_and_forget]
     async fn tell(&self, n: u32);
     /// Returns how many messages the worker has handled, this one included.
     async fn ask(&self, n: u32) -> u32;
@@ -292,7 +310,7 @@ enum Via {
 
 /// Sends `ops` in order from one client, then checks the worker saw them in
 /// that order. Each `ask` also checks that every message sent before it,
-/// casts included, was handled first.
+/// fire-and-forget ones included, was handled first.
 async fn run_in_order<T: Transport>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32> {
     for (i, op) in ops.iter().enumerate() {
         match *op {
@@ -340,21 +358,22 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
     assert_eq!(*seen.lock().unwrap(), sent);
 }
 
-/// Casts and calls interleaved on one connection reach a dispatcher that
+/// Fire-and-forget calls and calls interleaved on one connection reach a
+/// dispatcher that
 /// queues while admitting in the order they were sent, whichever way the
 /// connection is served. Multithreaded, so requests the server does not keep
 /// in order can overtake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[hegel::test]
-async fn casts_and_calls_keep_their_order(tc: TestCase) {
+async fn interleaved_with_calls_keeps_order(tc: TestCase) {
     let via = tc.draw(gs::default::<Via>());
     let ops = tc.draw(gs::vecs(gs::default::<Op>()).max_size(32));
     check_in_order(via, ops).await;
 }
 
-/// Many casts in a row keep their order over TCP.
+/// Many fire-and-forget calls in a row keep their order over TCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn many_casts_keep_their_order() {
+async fn many_in_a_row_keep_their_order() {
     let ops: Vec<Op> = (0..1000).map(Op::Tell).collect();
     check_in_order(Via::Serve, ops.clone()).await;
     check_in_order(Via::ServeConnection, ops).await;

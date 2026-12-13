@@ -5,7 +5,7 @@ use crate::{
 };
 use std::future::Future;
 
-/// Sends RPC calls and casts.
+/// Sends RPC calls, with or without a reply.
 ///
 /// Implementations are responsible for framing, routing, and (for TCP)
 /// multiplexing concurrent in-flight requests.
@@ -18,9 +18,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send + '_;
 
-    /// Sends a one-way call that gets no reply. `Ok` means it was sent, not
-    /// that it ran: the server drops a cast it cannot route.
-    fn cast(
+    /// Sends a fire-and-forget call, which gets no reply. `Ok` means it was
+    /// sent, not that it ran: the server drops one it cannot route.
+    fn fire_and_forget(
         &self,
         service: &'static str,
         method: &'static str,
@@ -58,7 +58,7 @@ pub trait RpcSource: Send + 'static {
 }
 
 /// Runs a request to completion. Its output is the response to send, or
-/// `None` if the method is one-way and sends none.
+/// `None` if the method is fire-and-forget and sends none.
 pub type Reply = BoxFuture<'static, Option<WireResponse>>;
 
 /// Routes an incoming request to the correct method on a concrete handler.
@@ -78,7 +78,8 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     /// single worker, enqueues them while admitting. One that doesn't can
     /// return its `Reply` at once.
     ///
-    /// The server sends a call the reply's response, and discards it for a
-    /// cast. A reply of `None` to a call is answered with a protocol error.
+    /// The server sends the reply's response to a call, and discards it for
+    /// a fire-and-forget request. A reply of `None` to a call is answered
+    /// with a protocol error.
     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply>;
 }

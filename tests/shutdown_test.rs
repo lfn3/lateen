@@ -24,7 +24,7 @@ pub trait Job {
     async fn run(&self) -> u32;
     fn ping(&self) -> u32;
     /// Takes `ms` milliseconds.
-    async fn sleep(&self, ms: u64) -> ();
+    async fn sleep(&self, ms: u64);
 }
 
 /// Counts handler runs, and holds `run` until the gate opens.

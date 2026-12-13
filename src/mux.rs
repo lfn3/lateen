@@ -146,7 +146,7 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
 
     /// Fails at once if no reply could arrive, as a call would: the
     /// connection is closed, or the server is going away.
-    async fn cast(
+    async fn fire_and_forget(
         &self,
         service: &'static str,
         method: &'static str,

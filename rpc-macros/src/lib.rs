@@ -2,8 +2,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    FnArg, GenericArgument, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
-    TraitItemFn, Type, parse_macro_input,
+    Attribute, FnArg, GenericArgument, ItemTrait, Meta, PathArguments, PathSegment, ReturnType,
+    TraitItem, TraitItemFn, Type, parse_macro_input,
 };
 
 /// Derives an RPC client and server dispatcher from a trait definition.
@@ -20,9 +20,12 @@ use syn::{
 ///   `CallError::Service(E)`.
 /// - `Result<T, !>` or `Result<T, Infallible>`: the handler cannot fail, so
 ///   the client returns `Result<T, CallError<!>>`.
-/// - Any other type `T`, including `()`: treated like `Result<T, !>`.
-/// - No return type at all: the method is a cast, sent one way with no reply.
-///   The client returns `Result<(), TransportError>` once it is sent.
+/// - Any other type `T`, including `()` or no return type at all: treated like
+///   `Result<T, !>`.
+///
+/// A method marked `#[fire_and_forget]` gets no reply: the client returns
+/// `Result<(), TransportError>` once the request is sent, and the server runs
+/// the handler and sends nothing back. It must return nothing (or `()`).
 ///
 /// The request argument, `T` and `E` must implement
 /// `serde::Serialize + serde::de::DeserializeOwned`.
@@ -39,6 +42,8 @@ use syn::{
 /// #[rpc]
 /// pub trait PingService {
 ///     async fn ping(&self, req: PingMessage) -> Result<PingResponse, PingError>;
+///     #[fire_and_forget]
+///     async fn log(&self, line: String);
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -64,20 +69,20 @@ enum Returns<'a> {
     /// `Result<T, !>` or `Result<T, Infallible>`: written as a `Result`, but
     /// the handler cannot fail. `ret` is the type as the user wrote it.
     InfallibleResult { ok: &'a Type, ret: &'a Type },
-    /// Any other `T`, including `()`. The handler cannot fail.
-    Plain { ok: &'a Type },
-    /// No return type: a cast, which gets no reply.
-    Cast,
+    /// Any other `T`, including `()` or no return type. The handler cannot
+    /// fail.
+    Plain { ok: TokenStream2 },
+    /// `#[fire_and_forget]`: the handler gets no reply.
+    FireAndForget,
 }
 
 impl Returns<'_> {
     /// The type the client decodes a successful reply as.
     fn ok_type(&self) -> TokenStream2 {
         match self {
-            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } | Self::Plain { ok } => {
-                quote! { #ok }
-            }
-            Self::Cast => quote! { () },
+            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } => quote! { #ok },
+            Self::Plain { ok } => ok.clone(),
+            Self::FireAndForget => quote! { () },
         }
     }
 
@@ -85,7 +90,9 @@ impl Returns<'_> {
     fn err_type(&self) -> TokenStream2 {
         match self {
             Self::Fallible { err, .. } => quote! { #err },
-            Self::InfallibleResult { .. } | Self::Plain { .. } | Self::Cast => quote! { ! },
+            Self::InfallibleResult { .. } | Self::Plain { .. } | Self::FireAndForget => {
+                quote! { ! }
+            }
         }
     }
 }
@@ -100,9 +107,12 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             FnArg::Receiver(_) => None,
         });
 
-        let returns = match &func.sig.output {
-            ReturnType::Type(_, ty) => classify_return_type(ty)?,
-            ReturnType::Default => Returns::Cast,
+        let returns = match fire_and_forget_attr(func) {
+            Some(attr) => check_fire_and_forget(attr, &func.sig.output)?,
+            None => match &func.sig.output {
+                ReturnType::Type(_, ty) => classify_return_type(ty)?,
+                ReturnType::Default => Returns::Plain { ok: quote! { () } },
+            },
         };
 
         methods.push(MethodInfo {
@@ -115,15 +125,45 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
     Ok(methods)
 }
 
+fn fire_and_forget_attr(func: &TraitItemFn) -> Option<&Attribute> {
+    func.attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("fire_and_forget"))
+}
+
+/// A fire-and-forget method's value would be thrown away, so it may only
+/// return `()`.
+fn check_fire_and_forget<'a>(attr: &Attribute, output: &ReturnType) -> syn::Result<Returns<'a>> {
+    if !matches!(attr.meta, Meta::Path(_)) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "#[fire_and_forget] takes no arguments",
+        ));
+    }
+    match output {
+        ReturnType::Default => Ok(Returns::FireAndForget),
+        ReturnType::Type(_, ty) if matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()) => {
+            Ok(Returns::FireAndForget)
+        }
+        ReturnType::Type(_, ty) => Err(syn::Error::new_spanned(
+            ty,
+            "a #[fire_and_forget] method gets no reply, so it must not return a value",
+        )),
+    }
+}
+
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
 // Plain (non-async) methods are kept as written; the dispatcher calls them
-// without awaiting.
+// without awaiting. `#[fire_and_forget]` is ours, so it is removed.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
     };
+    let mut func = func.clone();
+    func.attrs
+        .retain(|attr| !attr.path().is_ident("fire_and_forget"));
     if func.sig.asyncness.is_none() {
         return quote! { #func };
     }
@@ -251,13 +291,15 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
         Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
             quote! { ::rpc::codec::call_infallible }
         }
-        Returns::Cast => {
+        Returns::FireAndForget => {
             return quote! {
                 pub async fn #method_ident(
                     &self,
                     #param
                 ) -> ::std::result::Result<(), ::rpc::TransportError> {
-                    ::rpc::codec::cast(&self.transport, #service_name, #method_lit, #req).await
+                    ::rpc::codec::fire_and_forget(
+                        &self.transport, #service_name, #method_lit, #req
+                    ).await
                 }
             };
         }
@@ -310,7 +352,7 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream
             let resp: #ok_ty = #call;
             ::std::option::Option::Some(::rpc::codec::respond_ok(&resp))
         },
-        Returns::Cast => quote! {
+        Returns::FireAndForget => quote! {
             let () = #call;
             ::std::option::Option::None
         },
@@ -329,7 +371,7 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream
 
 fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
     let Some(seg) = result_segment(ty) else {
-        return Ok(Returns::Plain { ok: ty });
+        return Ok(Returns::Plain { ok: quote! { #ty } });
     };
 
     let PathArguments::AngleBracketed(ab) = &seg.arguments else {
