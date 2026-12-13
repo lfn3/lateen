@@ -123,7 +123,8 @@
 //! ## Running over TCP
 //!
 //! On the server, register dispatchers with a `Server` and call `serve`. It
-//! accepts connections until it hits an I/O error.
+//! serves until it is dropped: an error accepting a connection does not stop
+//! it.
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
@@ -213,8 +214,7 @@
 //! A client that does not hang up, for example because nothing polls its
 //! driver, holds its connection open for at most the grace period. The server
 //! then drops the connection and cancels its handlers, and their callers fail
-//! with `TransportError::ConnectionClosed`. If accepting a connection fails,
-//! `serve_until` shuts down the same way and returns the error.
+//! with `TransportError::ConnectionClosed`.
 //!
 //! `serve_listener_until` does the same on a listener you have bound, and
 //! `serve_connection_until` on a single connection, without spawning.
@@ -376,8 +376,8 @@
 //! | Variant | When you get it |
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
-//! | `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or (in memory only) no dispatcher is registered under that service name. |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
+//! | `Transport(TransportError)` | The connection failed or closed, or the server is shutting down (`ShuttingDown`, and the call did not run). |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
 //! | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with

@@ -60,7 +60,7 @@ struct Serving {
     state: Arc<Gated>,
     addr: std::net::SocketAddr,
     stop: oneshot::Sender<()>,
-    serve: JoinHandle<std::io::Result<()>>,
+    serve: JoinHandle<()>,
 }
 
 async fn serve(grace: Duration) -> Serving {
@@ -153,7 +153,7 @@ async fn running_calls_finish_and_later_calls_are_refused() {
     assert_eq!(within(run).await.unwrap().unwrap(), 1);
     // The client closes its side once `run` is answered, so the server is
     // done well before the grace period, though the client is still alive.
-    within(s.serve).await.unwrap().unwrap();
+    within(s.serve).await.unwrap();
     assert_eq!(s.state.started.load(SeqCst), 1);
     assert_eq!(s.state.finished.load(SeqCst), 1);
 }
@@ -167,7 +167,7 @@ async fn idle_connections_close_without_waiting_for_the_grace_period() {
     }
 
     s.stop.send(()).unwrap();
-    within(s.serve).await.unwrap().unwrap();
+    within(s.serve).await.unwrap();
     for client in &clients {
         assert!(is_shutting_down(&client.ping().await));
     }
@@ -202,7 +202,7 @@ async fn requests_read_after_shutdown_are_refused_unrun() {
     assert!(matches!(answered.payload, rpc::WireResponse::Ok(_)));
 
     stream.shutdown().await.unwrap();
-    within(s.serve).await.unwrap().unwrap();
+    within(s.serve).await.unwrap();
     assert!(
         read_frame(&mut stream).await.is_err(),
         "connection still open"
@@ -220,7 +220,7 @@ async fn the_grace_period_drops_connections_a_client_holds_open() {
     until(|| s.state.started.load(SeqCst) == 1).await;
 
     s.stop.send(()).unwrap();
-    within(s.serve).await.unwrap().unwrap();
+    within(s.serve).await.unwrap();
 
     let going_away = read_response(&mut stream).await;
     assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
@@ -260,7 +260,7 @@ async fn calls_racing_a_shutdown_either_run_or_are_refused() {
         while let Some(caller) = within(callers.join_next()).await {
             answered += caller.unwrap();
         }
-        within(s.serve).await.unwrap().unwrap();
+        within(s.serve).await.unwrap();
         assert_eq!(answered, s.state.pings.load(SeqCst));
     }
 }

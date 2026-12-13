@@ -1,14 +1,14 @@
 use crate::{
     WireResponse,
     frame::{RequestFrame, ResponseFrame},
-    framing::{read_frame, write_frame},
+    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
     transport::ServiceDispatcher,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     any::Any,
     collections::HashMap,
-    io,
+    io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
     pin::{Pin, pin},
     sync::{
@@ -87,7 +87,8 @@ impl Server {
         self
     }
 
-    /// Binds `addr` and serves connections on it until accepting fails.
+    /// Binds `addr` and serves connections on it. Only binding can fail:
+    /// accept errors never stop the server.
     ///
     /// Spawns a task per connection and per in-flight request onto the
     /// current tokio runtime. Dropping the returned future stops accepting
@@ -106,18 +107,13 @@ impl Server {
         let dispatchers = Arc::new(self.dispatchers);
 
         loop {
-            match listener.accept().await {
-                Ok((stream, _peer)) => {
-                    let connection = serve_spawning(
-                        stream,
-                        Arc::clone(&dispatchers),
-                        std::future::pending::<()>(),
-                    );
-                    tokio::spawn(connection);
-                }
-                Err(e) if is_per_connection(&e) => {}
-                Err(e) => return Err(e),
-            }
+            let stream = accept(&listener).await;
+            let connection = serve_spawning(
+                stream,
+                Arc::clone(&dispatchers),
+                std::future::pending::<()>(),
+            );
+            tokio::spawn(connection);
         }
     }
 
@@ -131,7 +127,8 @@ impl Server {
         grace: Duration,
     ) -> io::Result<()> {
         let listener = TcpListener::bind(addr).await?;
-        self.serve_listener_until(listener, shutdown, grace).await
+        self.serve_listener_until(listener, shutdown, grace).await;
+        Ok(())
     }
 
     /// Serves connections on `listener` until `shutdown` completes, then shuts
@@ -144,38 +141,34 @@ impl Server {
     /// A client of this crate closes its connection as soon as the calls it
     /// sent are answered, so `grace` only needs to cover the longest call.
     ///
-    /// If accepting fails, it shuts down the same way, then returns the
-    /// error. Dropping the returned future drops every connection at once, as
-    /// when `grace` runs out.
+    /// Accept errors do not stop it, as with [`serve`](Self::serve).
+    /// Dropping the returned future drops every connection at once, as when
+    /// `grace` runs out.
     pub async fn serve_listener_until(
         self,
         listener: TcpListener,
         shutdown: impl Future,
         grace: Duration,
-    ) -> io::Result<()> {
+    ) {
         let dispatchers = Arc::new(self.dispatchers);
         let (stop, stopping) = watch::channel(false);
         let mut connections = JoinSet::new();
         let mut shutdown = pin!(shutdown);
 
-        let result = loop {
+        loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _peer)) => {
-                        let mut stopping = stopping.clone();
-                        let stopped = async move {
-                            let _ = stopping.wait_for(|&stop| stop).await;
-                        };
-                        connections.spawn(serve_spawning(stream, Arc::clone(&dispatchers), stopped));
-                    }
-                    Err(e) if is_per_connection(&e) => {}
-                    Err(e) => break Err(e),
-                },
+                stream = accept(&listener) => {
+                    let mut stopping = stopping.clone();
+                    let stopped = async move {
+                        let _ = stopping.wait_for(|&stop| stop).await;
+                    };
+                    connections.spawn(serve_spawning(stream, Arc::clone(&dispatchers), stopped));
+                }
                 // Reap connections whose clients have hung up.
                 Some(_) = connections.join_next() => {}
-                _ = &mut shutdown => break Ok(()),
+                _ = &mut shutdown => break,
             }
-        };
+        }
 
         drop(listener);
         stop.send_replace(true);
@@ -185,7 +178,6 @@ impl Server {
         if closed.await.is_err() {
             connections.shutdown().await;
         }
-        result
     }
 
     /// Serves a single connection on the current task, without spawning.
@@ -233,14 +225,28 @@ impl Server {
     }
 }
 
-/// Whether an accept error is about one connection only, so the listener can
-/// carry on.
-fn is_per_connection(e: &io::Error) -> bool {
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Accepts the next connection. Accept errors never stop the server.
+async fn accept(listener: &TcpListener) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => return stream,
+            Err(e) if is_connection_error(&e) => {}
+            // e.g. EMFILE: likely to persist, so don't spin on it.
+            Err(_) => tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await,
+        }
+    }
+}
+
+/// Errors that affect only the one incoming connection.
+fn is_connection_error(e: &io::Error) -> bool {
     matches!(
         e.kind(),
-        io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::Interrupted
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
     )
 }
 
@@ -275,7 +281,9 @@ async fn serve_spawning(stream: TcpStream, dispatchers: Arc<Dispatchers>, shutdo
 }
 
 /// Reads request frames until the connection closes or fails, passing each
-/// to `on_request`. Frames that do not decode are skipped.
+/// to `on_request`. A frame that does not decode is answered with a protocol
+/// error if its id is readable, so its caller doesn't hang, and skipped
+/// otherwise.
 ///
 /// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
 /// refuses every request it reads from then on.
@@ -288,17 +296,27 @@ async fn read_requests(
     let shutting_down = AtomicBool::new(false);
     let mut read = pin!(async {
         while let Ok(raw) = read_frame(&mut reader).await {
-            let Ok(frame) = postcard::from_bytes::<RequestFrame>(&raw) else {
-                continue;
-            };
-            if shutting_down.load(Ordering::Relaxed) {
-                let refusal = ResponseFrame {
-                    id: frame.id,
-                    payload: WireResponse::ShuttingDown,
-                };
-                send_response(&responses, postcard::to_allocvec(&refusal).ok());
-            } else {
-                on_request(frame);
+            match postcard::from_bytes::<RequestFrame>(&raw) {
+                Ok(frame) if shutting_down.load(Ordering::Relaxed) => {
+                    let refusal = ResponseFrame {
+                        id: frame.id,
+                        payload: WireResponse::ShuttingDown,
+                    };
+                    send_response(&responses, postcard::to_allocvec(&refusal).ok());
+                }
+                Ok(frame) => on_request(frame),
+                Err(e) => {
+                    // The id is the frame's first field.
+                    if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
+                        let response = ResponseFrame {
+                            id,
+                            payload: WireResponse::ProtocolError(format!(
+                                "could not decode request frame: {e}"
+                            )),
+                        };
+                        send_response(&responses, postcard::to_allocvec(&response).ok());
+                    }
+                }
             }
         }
     });
@@ -372,7 +390,7 @@ async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u
         id: frame.id,
         payload,
     };
-    postcard::to_allocvec(&response).ok()
+    encode_response(&response)
 }
 
 /// Routes one request frame to its service's dispatcher, turning a panic in
@@ -433,4 +451,21 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
         Poll::Ready(output)
     }
+}
+
+/// Encodes a response frame, replacing one over [`DEFAULT_MAX_FRAME_SIZE`]
+/// with a protocol error: `write_frame` would refuse it and stop the writer.
+fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
+    let bytes = postcard::to_allocvec(frame).ok()?;
+    if bytes.len() <= DEFAULT_MAX_FRAME_SIZE {
+        return Some(bytes);
+    }
+    let too_large = ResponseFrame {
+        id: frame.id,
+        payload: WireResponse::ProtocolError(format!(
+            "response too large: {} bytes, limit {DEFAULT_MAX_FRAME_SIZE}",
+            bytes.len()
+        )),
+    };
+    postcard::to_allocvec(&too_large).ok()
 }

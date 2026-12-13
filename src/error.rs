@@ -1,10 +1,14 @@
 use thiserror::Error;
 
+// Variants that wrap another error leave its message out of their own
+// `Display` and expose it through `source()` instead, so reporters that walk
+// the chain (such as anyhow's `{:#}`) print each message once.
+
 #[derive(Debug, Error)]
 pub enum TransportError {
-    #[error("IO error: {0}")]
+    #[error("IO error")]
     Io(#[from] std::io::Error),
-    #[error("serialization error: {0}")]
+    #[error("serialization error")]
     Serialization(#[from] postcard::Error),
     #[error("connection closed")]
     ConnectionClosed,
@@ -12,8 +16,6 @@ pub enum TransportError {
     /// new connection is safe.
     #[error("server shutting down; the call was not run")]
     ShuttingDown,
-    #[error("unknown service: {0}")]
-    UnknownService(String),
     #[error("channel send error")]
     SendError,
     /// A thread panicked while holding an internal lock, so the transport's
@@ -40,8 +42,9 @@ pub enum CallError<E> {
 impl<E: std::fmt::Display> std::fmt::Display for CallError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) => write!(f, "transport error: {e}"),
-            Self::Serialization(e) => write!(f, "serialization error: {e}"),
+            // The wrapped error is the `source()`, so it is not repeated here.
+            Self::Transport(_) => f.write_str("transport error"),
+            Self::Serialization(_) => f.write_str("serialization error"),
             Self::Service(e) => write!(f, "service error: {e}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
         }
@@ -75,23 +78,85 @@ mod tests {
         postcard::from_bytes::<String>(&[]).unwrap_err()
     }
 
-    /// Display names the kind of failure before the wrapped message.
+    fn io_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected end of file")
+    }
+
+    /// Display names the kind of failure. Variants that wrap another error
+    /// leave its message to `source()`; the others include their own detail.
     #[test]
     fn display_prefixes_each_variant() {
         let transport: E = CallError::Transport(TransportError::ConnectionClosed);
-        assert_eq!(transport.to_string(), "transport error: connection closed");
+        assert_eq!(transport.to_string(), "transport error");
+
+        let ser: E = CallError::Serialization(postcard_error());
+        assert_eq!(ser.to_string(), "serialization error");
 
         let service: E = CallError::Service("nope".into());
         assert_eq!(service.to_string(), "service error: nope");
 
         let protocol: E = CallError::Protocol("unknown method: x".into());
         assert_eq!(protocol.to_string(), "protocol error: unknown method: x");
+    }
 
-        let ser: E = CallError::Serialization(postcard_error());
-        assert!(
-            ser.to_string().starts_with("serialization error: "),
-            "got {ser}"
+    /// TransportError variants that wrap another error do not repeat it.
+    #[test]
+    fn transport_error_display_omits_wrapped_message() {
+        assert_eq!(TransportError::Io(io_error()).to_string(), "IO error");
+        assert_eq!(
+            TransportError::Serialization(postcard_error()).to_string(),
+            "serialization error"
         );
+        assert_eq!(
+            TransportError::ConnectionClosed.to_string(),
+            "connection closed"
+        );
+        assert_eq!(TransportError::SendError.to_string(), "channel send error");
+    }
+
+    /// Collects each error's own message, following `source()` to the end.
+    fn chain(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+        std::iter::successors(Some(err), |&e| e.source())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Walking the source chain gives each message once: no error's message
+    /// contains the message of anything below it.
+    #[test]
+    fn source_chain_does_not_repeat_messages() {
+        let postcard_msg = postcard_error().to_string();
+        let cases: Vec<(E, Vec<&str>)> = vec![
+            (
+                CallError::Transport(TransportError::Io(io_error())),
+                vec!["transport error", "IO error", "unexpected end of file"],
+            ),
+            (
+                CallError::Transport(TransportError::Serialization(postcard_error())),
+                vec!["transport error", "serialization error", &postcard_msg],
+            ),
+            (
+                CallError::Transport(TransportError::ConnectionClosed),
+                vec!["transport error", "connection closed"],
+            ),
+            (
+                CallError::Serialization(postcard_error()),
+                vec!["serialization error", &postcard_msg],
+            ),
+        ];
+
+        for (err, expected) in &cases {
+            let messages = chain(err);
+            assert_eq!(messages, *expected);
+            for (i, outer) in messages.iter().enumerate() {
+                for inner in &messages[i + 1..] {
+                    assert!(
+                        !outer.contains(inner.as_str()),
+                        "{outer:?} repeats {inner:?} from further down the chain"
+                    );
+                }
+            }
+        }
     }
 
     /// Only variants that wrap another error expose it as the source.
