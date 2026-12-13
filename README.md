@@ -1,6 +1,7 @@
 # rpc
 
-<!-- Generated from the crate docs in src/lib.rs: edit them there. -->
+<!-- Generated from the crate docs in src/lib.rs by cargo-rdme: edit them there. -->
+<!-- cargo-rdme start -->
 
 A small, typed RPC library for async Rust. You describe a service as a trait,
 put `#[rpc]` on it, and get a client and a server-side dispatcher generated for
@@ -384,7 +385,7 @@ bytes of postcard.
   `id` matches the request and `WireResponse` is `Ok(bytes)`,
   `ServiceError(bytes)` or `ProtocolError(String)`.
 
-<!-- End of generated section. -->
+<!-- cargo-rdme end -->
 
 ## Development
 
@@ -394,12 +395,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-The section above is generated from the crate docs in `src/lib.rs`, and its
-examples run as doctests. After editing those docs, regenerate this file:
+The section above is generated from the crate docs in `src/lib.rs` by
+[cargo-rdme](https://github.com/orium/cargo-rdme), and its examples run as
+doctests. After editing those docs, regenerate this file:
 
 ```sh
-UPDATE_README=1 cargo test --test readme
+cargo install cargo-rdme --locked
+cargo rdme
 ```
 
-Without `UPDATE_README`, that test fails whenever the two differ, so CI
+CI runs `cargo rdme --check`, which fails whenever the two differ, so it
 catches a README that has fallen behind.
