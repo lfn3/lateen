@@ -367,6 +367,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "hegeltest",
+ "libc",
  "postcard",
  "rpc-macros",
  "serde",

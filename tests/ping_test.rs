@@ -325,6 +325,63 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
     );
 }
 
+/// Yields the connections sent on its channel, then fails.
+struct ChannelListener(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
+
+impl rpc::Listener for ChannelListener {
+    type Io = tokio::io::DuplexStream;
+
+    async fn accept(&mut self) -> std::io::Result<Self::Io> {
+        self.0
+            .recv()
+            .await
+            .ok_or_else(|| std::io::Error::other("listener closed"))
+    }
+}
+
+#[tokio::test]
+async fn serve_listener_serves_a_custom_listener_until_it_fails() {
+    use rpc::frame::{RequestFrame, ResponseFrame};
+    use rpc::framing::{read_frame, write_frame};
+
+    let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(
+        Server::new()
+            .register(PingServiceDispatcher::new(EchoHandler))
+            .serve_listener(ChannelListener(conn_rx)),
+    );
+
+    let (mut client, server_end) = tokio::io::duplex(1024);
+    conn_tx.send(server_end).unwrap();
+    let request = RequestFrame {
+        id: 1,
+        service: "PingService".into(),
+        method: "ping".into(),
+        payload: postcard::to_allocvec(&PingRequest {
+            text: "duplex".into(),
+        })
+        .unwrap(),
+    };
+    write_frame(&mut client, &postcard::to_allocvec(&request).unwrap())
+        .await
+        .unwrap();
+    let raw = read_frame(&mut client).await.unwrap();
+    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    let rpc::WireResponse::Ok(bytes) = response.payload else {
+        panic!("expected WireResponse::Ok, got {:?}", response.payload);
+    };
+    let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(resp.echo, "pong: duplex");
+
+    drop(conn_tx);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("serve_listener kept running after accept failed")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.to_string(), "listener closed");
+}
+
 #[tokio::test]
 async fn tcp_pending_call_fails_when_server_disconnects() {
     // A "server" that reads one request and then closes the connection

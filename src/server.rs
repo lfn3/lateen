@@ -8,7 +8,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     any::Any,
     collections::HashMap,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
     pin::Pin,
     sync::Arc,
@@ -32,8 +32,9 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// There are two ways to run it:
 ///
 /// - [`serve`](Self::serve) and [`serve_listener`](Self::serve_listener)
-///   accept TCP connections and spawn tasks onto the current tokio runtime:
-///   one per connection and one per in-flight request.
+///   accept connections, from TCP or any [`Listener`], and spawn tasks onto
+///   the current tokio runtime: one per connection and one per in-flight
+///   request.
 /// - [`serve_connection`](Self::serve_connection) serves a single
 ///   connection without spawning anything, so the caller decides where and
 ///   how it runs.
@@ -68,36 +69,28 @@ impl Server {
         self
     }
 
-    /// Binds `addr` and serves connections on it. Only binding can fail:
-    /// accept errors never stop the server.
+    /// Binds `addr` and serves connections on it, handling accept errors as
+    /// the [`TcpListener`] implementation of [`Listener`] does.
     ///
     /// Spawns a task per connection and per in-flight request onto the
     /// current tokio runtime. Dropping the returned future stops accepting
     /// connections; the ones already accepted keep being served by their
     /// tasks.
-    pub async fn serve(self, addr: impl ToSocketAddrs) -> std::io::Result<()> {
+    pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
 
-    /// Serves connections on a listener that is already bound.
+    /// Serves connections from `listener` until its `accept` returns an
+    /// error, which is returned.
     ///
-    /// Useful when the caller needs the address before the server starts, for
-    /// example after binding port 0 to get a free port from the OS. Spawns
-    /// tasks, and behaves when dropped, as [`serve`](Self::serve) does.
-    pub async fn serve_listener(self, listener: TcpListener) -> std::io::Result<()> {
+    /// Spawns tasks, and behaves when dropped, as [`serve`](Self::serve)
+    /// does.
+    pub async fn serve_listener(self, mut listener: impl Listener) -> io::Result<()> {
         let dispatchers = Arc::new(self.dispatchers);
 
         loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _peer)) => stream,
-                Err(e) if is_connection_error(&e) => continue,
-                // e.g. EMFILE: likely to persist, so don't spin on it.
-                Err(_) => {
-                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                    continue;
-                }
-            };
-            tokio::spawn(serve_spawning(stream, Arc::clone(&dispatchers)));
+            let io = listener.accept().await?;
+            tokio::spawn(serve_spawning(io, Arc::clone(&dispatchers)));
         }
     }
 
@@ -131,23 +124,103 @@ impl Server {
     }
 }
 
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// A source of connections for [`Server::serve_listener`].
+///
+/// The error policy lives here: `accept` retries whatever it can recover
+/// from, and an error it returns stops the server. To log accept errors, use
+/// a different policy, or accept from something other than TCP, implement
+/// this, for example as a wrapper around a [`TcpListener`].
+pub trait Listener {
+    type Io: AsyncRead + AsyncWrite + Send + 'static;
 
-/// Errors that affect only the one incoming connection.
-fn is_connection_error(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
+    fn accept(&mut self) -> impl Future<Output = io::Result<Self::Io>> + Send;
+}
+
+/// Skips errors that concern only the incoming connection, backs off
+/// (5 ms doubling to 1 s) while out of file descriptors, buffers or memory,
+/// and returns any other error.
+impl Listener for TcpListener {
+    type Io = TcpStream;
+
+    async fn accept(&mut self) -> io::Result<TcpStream> {
+        let mut backoff = MIN_ACCEPT_BACKOFF;
+        loop {
+            match TcpListener::accept(self).await {
+                Ok((stream, _peer)) => return Ok(stream),
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptError::Connection => {}
+                    AcceptError::Resources => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
+                    }
+                    AcceptError::Fatal => return Err(e),
+                },
+            }
+        }
+    }
+}
+
+const MIN_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
+#[derive(Debug, PartialEq)]
+enum AcceptError {
+    /// Only the incoming connection failed: accept the next one.
+    Connection,
+    /// The process or system is out of something; it may free up.
+    Resources,
+    Fatal,
+}
+
+fn classify_accept_error(e: &io::Error) -> AcceptError {
+    match e.kind() {
         ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionRefused
-            | ErrorKind::Interrupted
-    )
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::Interrupted
+        | ErrorKind::NetworkDown
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable => return AcceptError::Connection,
+        ErrorKind::OutOfMemory => return AcceptError::Resources,
+        _ => {}
+    }
+    // Errors with no stable `ErrorKind` (TooManyOpenFiles is unstable).
+    let Some(code) = e.raw_os_error() else {
+        return AcceptError::Fatal;
+    };
+    #[cfg(unix)]
+    {
+        if matches!(code, libc::EMFILE | libc::ENFILE | libc::ENOBUFS) {
+            return AcceptError::Resources;
+        }
+        // accept(2) on Linux passes on pending network errors of the new
+        // connection, and says to treat them like EAGAIN.
+        #[cfg(target_os = "linux")]
+        if matches!(
+            code,
+            libc::EPROTO | libc::ENOPROTOOPT | libc::EHOSTDOWN | libc::ENONET | libc::EOPNOTSUPP
+        ) {
+            return AcceptError::Connection;
+        }
+    }
+    #[cfg(windows)]
+    {
+        const WSAEMFILE: i32 = 10024;
+        const WSAENOBUFS: i32 = 10055;
+        if matches!(code, WSAEMFILE | WSAENOBUFS) {
+            return AcceptError::Resources;
+        }
+    }
+    AcceptError::Fatal
 }
 
 /// Serves one connection, spawning a task per request so that requests on
 /// one connection can run in parallel on a multithreaded runtime.
-async fn serve_spawning(stream: TcpStream, dispatchers: Arc<Dispatchers>) {
-    let (reader, writer) = stream.into_split();
+async fn serve_spawning<IO>(io: IO, dispatchers: Arc<Dispatchers>)
+where
+    IO: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (reader, writer) = tokio::io::split(io);
     let (resp_tx, resp_rx) = mpsc::unbounded_channel();
     let error_tx = resp_tx.clone();
 
@@ -309,5 +382,40 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         // The panic hook has already reported a destructor's panic.
         let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
         Poll::Ready(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_accept_errors() {
+        let classify = |e: io::Error| classify_accept_error(&e);
+        assert_eq!(
+            classify(ErrorKind::ConnectionReset.into()),
+            AcceptError::Connection
+        );
+        assert_eq!(
+            classify(ErrorKind::OutOfMemory.into()),
+            AcceptError::Resources
+        );
+        assert_eq!(classify(ErrorKind::InvalidInput.into()), AcceptError::Fatal);
+        assert_eq!(classify(io::Error::other("custom")), AcceptError::Fatal);
+
+        #[cfg(unix)]
+        let emfile = libc::EMFILE;
+        #[cfg(windows)]
+        let emfile = 10024;
+        assert_eq!(
+            classify(io::Error::from_raw_os_error(emfile)),
+            AcceptError::Resources
+        );
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            classify(io::Error::from_raw_os_error(libc::EPROTO)),
+            AcceptError::Connection
+        );
     }
 }
