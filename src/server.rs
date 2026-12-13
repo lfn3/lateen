@@ -2,7 +2,7 @@ use crate::{
     WireResponse,
     frame::{RequestFrame, ResponseFrame},
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::ServiceDispatcher,
+    transport::{ErasedDispatcher, ServiceDispatcher, ServiceRequest},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
@@ -28,7 +28,7 @@ use tokio::{
     task::JoinSet,
 };
 
-type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
+type Dispatchers = HashMap<String, Box<dyn ErasedDispatcher>>;
 
 /// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
 ///
@@ -101,7 +101,7 @@ impl Server {
 
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
         self.dispatchers
-            .insert(dispatcher.service_name().to_string(), Box::new(dispatcher));
+            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
         self
     }
 
@@ -668,9 +668,7 @@ async fn write_responses(
 /// waits forever. Under [`Server::serve_connection`] the panic would also
 /// unwind through the whole connection, and every request on it.
 async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u8>> {
-    let payload = dispatch_frame(dispatchers, &frame)
-        .await
-        .into_handler_reply(&frame.service, &frame.method);
+    let payload = dispatch_frame(dispatchers, &frame).await;
     let response = ResponseFrame {
         id: frame.id,
         payload,
@@ -684,24 +682,26 @@ async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> Wire
     let Some(dispatcher) = dispatchers.get(frame.service.as_str()) else {
         return WireResponse::ProtocolError(format!("unknown service: {}", frame.service));
     };
-    let panicked = || {
-        WireResponse::ProtocolError(format!(
-            "handler panicked: {}.{}",
-            frame.service, frame.method
-        ))
+    let panicked = |method: Option<&str>| {
+        let service = &frame.service;
+        WireResponse::ProtocolError(match method {
+            Some(method) => format!("handler panicked: {service}.{method}"),
+            None => format!("handler panicked: {service}"),
+        })
     };
 
     // The dispatcher's future goes straight into `CatchUnwind`, not behind an
     // `.await` in this function: if it were awaited here, a panic in its
     // `poll` would drop it while unwinding, and a second panic from its
     // destructor would abort the process.
-    match panic::catch_unwind(AssertUnwindSafe(|| {
-        dispatcher.dispatch(&frame.method, &frame.payload)
-    })) {
-        Ok(future) => CatchUnwind(Some(future))
+    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(&frame.payload))) {
+        Ok(Ok(call)) => CatchUnwind(Some(call.reply))
             .await
-            .unwrap_or_else(|_panic| panicked()),
-        Err(_panic) => panicked(),
+            .unwrap_or_else(|_panic| panicked(Some(call.method))),
+        Ok(Err(refusal)) => refusal,
+        // Only a request type's own `Deserialize` runs before the method is
+        // known.
+        Err(_panic) => panicked(None),
     }
 }
 

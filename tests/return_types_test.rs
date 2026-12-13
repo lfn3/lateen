@@ -141,7 +141,8 @@ mod infallible {
 }
 
 /// A client for a method that cannot fail reports a service error from a
-/// server built against a fallible version of the trait as a protocol error.
+/// server built against a fallible version of the trait as a protocol error,
+/// rather than misreading it as a value.
 #[tokio::test]
 async fn service_error_for_infallible_method_is_a_protocol_error() {
     let transport = InMemoryTransport::builder()
@@ -150,7 +151,7 @@ async fn service_error_for_infallible_method_is_a_protocol_error() {
     let client = infallible::MismatchClient::new(transport);
 
     match client.go().await {
-        Err(CallError::Protocol(msg)) => assert!(msg.contains("cannot fail"), "got {msg}"),
+        Err(CallError::Protocol(msg)) => assert!(msg.contains("disagree"), "got {msg}"),
         other => panic!("expected a protocol error, got {other:?}"),
     }
 }

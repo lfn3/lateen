@@ -44,9 +44,10 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-The client and dispatcher that `#[rpc]` writes are thin wrappers around the
-functions in `rpc::codec`. To write them by hand instead, call those
-functions yourself; the `codec` module docs show how.
+A service's calls are a request enum with one variant per method, and its
+replies a matching response enum. `#[rpc]` generates both, with a client
+and dispatcher around them. To write them by hand instead, see the
+`ServiceRequest` docs.
 
 For complete programs to copy from, see the
 [`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
@@ -56,8 +57,8 @@ the dependencies above:
 - [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
   the key-value store from this guide, served and called over TCP.
 - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
-  a service whose client and dispatcher are written with `rpc::codec`
-  instead of `#[rpc]`.
+  a service whose messages, client and dispatcher are written by hand
+  instead of with `#[rpc]`.
 - [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
   a single-threaded server shut down gracefully, with a grace period for a
   call that runs too long.
@@ -153,13 +154,18 @@ impl KvStore for MemoryKv {
 }
 ```
 
-`#[rpc]` keeps the trait and generates two more types next to it:
+`#[rpc]` keeps the trait and generates four more types next to it:
 
 | Generated type | Used on | What it does |
 | --- | --- | --- |
 | `KvStore` (the trait itself) | server | Implement it to handle calls. |
 | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
 | `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
+| `KvStoreRequest` | both | A call: one variant per method, such as `Put(Put)` or `Count`. |
+| `KvStoreResponse` | both | The reply to a call, in the variant of the same name. |
+
+The client and dispatcher are all most code needs. The two enums are what
+a transport carries.
 
 Handler futures must be `Send`, because the server runs them on a
 multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
@@ -527,22 +533,18 @@ way.
 logging, timing or retries is a matter of wrapping another transport:
 
 ```rust
-use rpc::{Transport, TransportError, WireResponse};
+use rpc::{CallError, ServiceRequest, Transport};
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Timed<T>(pub T);
 
 impl<T: Transport> Transport for Timed<T> {
-    async fn call(
-        &self,
-        service: &'static str,
-        method: &'static str,
-        payload: Vec<u8>,
-    ) -> Result<WireResponse, TransportError> {
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let method = req.method();
         let start = Instant::now();
-        let result = self.0.call(service, method, payload).await;
-        println!("{service}.{method} took {:?}", start.elapsed());
+        let result = self.0.call(req).await;
+        println!("{}.{method} took {:?}", R::SERVICE, start.elapsed());
         result
     }
 }
@@ -574,9 +576,13 @@ spawning, returning the driver for you to run. `TcpTransport` is
 - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
   or later.
 - Implementations must be `Send + Sync + 'static`, and their futures `Send`.
-- The trait name is the service name on the wire, and method names are sent as
-  written. Renaming either is a breaking change for clients built against the
-  old name.
+- The trait name is the service name on the wire, and renaming it is a
+  breaking change. Methods are sent by their position in the trait, not their
+  name: renaming one is safe, as is adding one at the end, but reordering
+  methods or inserting one before others breaks clients built against the
+  old order.
+- Each method's variant is its name in UpperCamelCase, so `#[rpc]` rejects
+  two methods that would share one, such as `get_all` and `getAll`.
 
 <!-- generated from src/lib.rs: end -->
 

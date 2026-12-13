@@ -1,8 +1,8 @@
 use crate::{
-    WireResponse,
+    CallError, WireResponse, codec,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    transport::{RpcSink, RpcSource, Transport},
+    transport::{RpcSink, RpcSource, ServiceRequest, Transport},
 };
 use std::{
     collections::HashMap,
@@ -123,10 +123,20 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
 }
 
 impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    async fn call(
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let payload = codec::encode_request(&req)?;
+        let wire = self.call_encoded(R::SERVICE, payload).await?;
+        codec::decode_reply(wire)
+    }
+}
+
+impl<Si: RpcSink> MultiplexedTransport<Si> {
+    /// Sends a request already encoded with
+    /// [`codec::encode_request`] and returns the server's reply, still
+    /// encoded.
+    pub async fn call_encoded(
         &self,
-        service: &'static str,
-        method: &'static str,
+        service: &str,
         payload: Vec<u8>,
     ) -> Result<WireResponse, TransportError> {
         let id = self.inner.next_call_id();
@@ -146,7 +156,6 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         let frame = RequestFrame {
             id,
             service: service.to_string(),
-            method: method.to_string(),
             payload,
         };
 
@@ -314,7 +323,7 @@ mod tests {
         let (t, _requests, _responses) = transport();
         poison(&t.inner.pending);
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::LockPoisoned), "got {err:?}");
     }
 
@@ -325,7 +334,7 @@ mod tests {
         let (t, mut requests, responses) = transport();
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
 
@@ -351,7 +360,7 @@ mod tests {
 
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
         drop(driver);
@@ -366,7 +375,7 @@ mod tests {
             "got {err:?}"
         );
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -398,7 +407,7 @@ mod tests {
         );
         *slot.lock().unwrap() = Some(Box::pin(driver));
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -455,13 +464,13 @@ mod tests {
 
         let sending = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         until(|| pending.lock().unwrap().sending == 1).await;
         responses.send(ResponseFrame::GOING_AWAY).unwrap();
         until(|| pending.lock().unwrap().going_away).await;
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
         assert!(events.lock().unwrap().is_empty());
 
