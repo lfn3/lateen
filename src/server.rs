@@ -46,24 +46,13 @@ impl Server {
         self
     }
 
-    /// Binds `addr` and serves connections on it.
-    ///
-    /// Only binding can fail; once listening, this runs until the future is
-    /// dropped. See [`Server::serve_listener`].
+    /// Only binding can fail; see [`Server::serve_listener`].
     pub async fn serve(self, addr: impl ToSocketAddrs) -> std::io::Result<()> {
         let listener = TcpListener::bind(addr).await?;
         self.serve_listener(listener).await
     }
 
-    /// Serves connections on an already-bound listener.
-    ///
-    /// Useful when the caller needs the bound address first, e.g. after
-    /// binding port 0. Runs until the future is dropped: an error accepting
-    /// one connection does not stop the server. Errors that concern only the
-    /// incoming connection (it was aborted or reset before being accepted)
-    /// are ignored; after any other error, such as running out of file
-    /// descriptors, the server pauses briefly so the loop does not spin
-    /// while the condition lasts.
+    /// Runs until dropped: accept errors never stop the server.
     pub async fn serve_listener(self, listener: TcpListener) -> std::io::Result<()> {
         let dispatchers: Dispatchers = Arc::new(self.dispatchers);
 
@@ -71,6 +60,7 @@ impl Server {
             let stream = match listener.accept().await {
                 Ok((stream, _peer)) => stream,
                 Err(e) if is_connection_error(&e) => continue,
+                // e.g. EMFILE: likely to persist, so don't spin on it.
                 Err(_) => {
                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
@@ -82,12 +72,9 @@ impl Server {
     }
 }
 
-/// How long to pause after an accept error that is not specific to one
-/// connection (e.g. EMFILE) before trying again.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Whether an accept error concerns only the connection being accepted, so
-/// the next accept can be tried right away.
+/// Errors that affect only the one incoming connection.
 fn is_connection_error(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -125,10 +112,7 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
         let frame: RequestFrame = match postcard::from_bytes(&raw) {
             Ok(f) => f,
             Err(e) => {
-                // The id is the frame's first field. If it can still be read,
-                // tell the caller its request was undecodable instead of
-                // leaving the call waiting for a reply that never comes. If
-                // not, there is nobody to address a reply to: skip the frame.
+                // Reply if the id (first field) is readable, else the caller hangs.
                 if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
                     let response_frame = ResponseFrame {
                         id,

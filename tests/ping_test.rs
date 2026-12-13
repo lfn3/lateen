@@ -183,8 +183,6 @@ async fn start_server() -> u16 {
 }
 
 async fn start_server_with(server: Server) -> u16 {
-    // Bind to port 0 to get an OS-assigned free port, and hand the bound
-    // listener to the server so nothing else can take the port in between.
     // Connections made before the server task runs wait in the backlog.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -266,9 +264,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .unwrap();
 
-    // A correctly length-prefixed frame whose body is not a RequestFrame, and
-    // whose leading varint overflows a u32, so not even the request id can be
-    // read. With no id to reply to, the server must skip the frame.
+    // The leading varint overflows u32, so there is no id to reply to.
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
@@ -309,8 +305,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .await
         .unwrap();
 
-    // A valid varint id (42), then a service-name length varint that never
-    // terminates: the id is readable but the rest is not a RequestFrame.
+    // Unterminated service-name length.
     let mut body = postcard::to_allocvec(&42u32).unwrap();
     body.extend_from_slice(&[0xFF; 3]);
     write_frame(&mut stream, &body).await.unwrap();
