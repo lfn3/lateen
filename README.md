@@ -1,7 +1,7 @@
 # rpc
 
-<!-- Generated from the crate docs in src/lib.rs by cargo-rdme: edit them there. -->
-<!-- cargo-rdme start -->
+<!-- Generated from the crate docs in src/lib.rs by tests/readme.rs: edit them there. -->
+<!-- generated from src/lib.rs: start -->
 
 A small, typed RPC library for async Rust. You describe a service as a trait,
 put `#[rpc]` on it, and get a client and a server-side dispatcher generated for
@@ -20,7 +20,6 @@ TCP or, for tests, entirely in memory.
 
 - [Setup](#setup)
 - [Defining a service](#defining-a-service)
-- [Implementing the server side](#implementing-the-server-side)
 - [Calling it in memory](#calling-it-in-memory)
 - [Running over TCP](#running-over-tcp)
 - [Handling errors](#handling-errors)
@@ -63,11 +62,24 @@ repository.
 
 ## Defining a service
 
-The examples below build a small key-value store. Start with the message
-types: anything that implements `Serialize` and `Deserialize` can be sent.
+The examples below build a small key-value store. A service has three parts:
+
+- **Message types** for its requests, replies and errors. Anything that
+  implements `Serialize` and `Deserialize` can be sent.
+- **A trait** marked `#[rpc]`, with one `async fn` per method.
+- **A handler:** your own type that implements the trait, which answers calls
+  on the server.
+
+Here is all of it, taken from the
+[`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
+example. The examples after this one use these types without repeating them.
 
 ```rust
+// The key-value store: its messages, the `#[rpc]` trait, and a handler for it.
+
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Put {
@@ -85,8 +97,8 @@ pub enum KvError {
     NotFound(String),
 }
 
-// Not required by #[rpc], but it lets `?` turn a CallError<KvError>
-// into a Box<dyn Error>, as the client examples below do.
+// Not required by #[rpc], but it lets `?` turn a CallError<KvError> into a
+// Box<dyn Error>, as the client examples do.
 impl std::fmt::Display for KvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -96,17 +108,43 @@ impl std::fmt::Display for KvError {
 }
 
 impl std::error::Error for KvError {}
-```
 
-Then describe the service as a trait:
-
-```rust
+// The trait is the contract for both sides. `#[rpc]` also generates
+// `KvStoreClient` and `KvStoreDispatcher` from it.
 #[rpc::rpc]
 pub trait KvStore {
     async fn put(&self, req: Put) -> Result<(), KvError>;
     async fn get(&self, req: Get) -> Result<String, KvError>;
-    // A method can also take no request at all.
-    async fn count(&self) -> Result<usize, KvError>;
+    // A method can take no request, and one that cannot fail can return its
+    // value directly.
+    async fn count(&self) -> usize;
+}
+
+// The dispatcher shares one instance of the handler across all requests, so
+// its state sits behind a Mutex.
+#[derive(Default)]
+pub struct MemoryKv {
+    map: Mutex<HashMap<String, String>>,
+}
+
+impl KvStore for MemoryKv {
+    async fn put(&self, req: Put) -> Result<(), KvError> {
+        self.map.lock().await.insert(req.key, req.value);
+        Ok(())
+    }
+
+    async fn get(&self, req: Get) -> Result<String, KvError> {
+        self.map
+            .lock()
+            .await
+            .get(&req.key)
+            .cloned()
+            .ok_or(KvError::NotFound(req.key))
+    }
+
+    async fn count(&self) -> usize {
+        self.map.lock().await.len()
+    }
 }
 ```
 
@@ -118,45 +156,10 @@ pub trait KvStore {
 | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
 | `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
 
-## Implementing the server side
-
-Implement the trait on your own type. The dispatcher shares one instance of it
-across all requests, so keep state behind something like a `Mutex`.
-
-```rust
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-#[derive(Default)]
-pub struct MemoryKv {
-    map: Mutex<HashMap<String, String>>,
-}
-
-impl KvStore for MemoryKv {
-    async fn put(&self, req: Put) -> Result<(), KvError> {
-        self.map.lock().unwrap().insert(req.key, req.value);
-        Ok(())
-    }
-
-    async fn get(&self, req: Get) -> Result<String, KvError> {
-        self.map
-            .lock()
-            .unwrap()
-            .get(&req.key)
-            .cloned()
-            .ok_or(KvError::NotFound(req.key))
-    }
-
-    async fn count(&self) -> Result<usize, KvError> {
-        Ok(self.map.lock().unwrap().len())
-    }
-}
-```
-
 Handler futures must be `Send`, because the server runs them on a
-multithreaded runtime. In practice that means not holding a
-`std::sync::MutexGuard` across an `.await`; use `tokio::sync::Mutex` if you
-need to.
+multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
+be held across an `.await`. A `std::sync::Mutex` works too, as long as its
+guard is dropped before any `.await`.
 
 ## Calling it in memory
 
@@ -417,7 +420,7 @@ replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
   written. Renaming either is a breaking change for clients built against the
   old name.
 
-<!-- cargo-rdme end -->
+<!-- generated from src/lib.rs: end -->
 
 ## Development
 
@@ -425,16 +428,16 @@ replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo package --workspace --exclude 'example-*'
 ```
 
-The section above is generated from the crate docs in `src/lib.rs` by
-[cargo-rdme](https://github.com/orium/cargo-rdme), and its examples run as
-doctests. After editing those docs, regenerate this file:
+The section above is generated from the crate docs in `src/lib.rs`, including
+the files they pull in with `include_str!`, and its examples run as doctests.
+After editing those docs, regenerate this file:
 
 ```sh
-cargo install cargo-rdme --locked
-cargo rdme
+UPDATE_README=1 cargo test --test readme
 ```
 
-CI runs `cargo rdme --check`, which fails whenever the two differ, so it
-catches a README that has fallen behind.
+Without `UPDATE_README`, that test fails whenever the two differ, so
+`cargo test` catches a README that has fallen behind.

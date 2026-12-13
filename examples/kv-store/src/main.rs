@@ -2,73 +2,18 @@
 //!
 //! This is the service from the crate's README as one program: it starts a
 //! server on a free local port, connects a client to it, and makes a few calls.
-//! Run it with `cargo run -p example-kv-store`.
+//! The service is defined in `kv.rs`; this file runs it. Run it with
+//! `cargo run -p example-kv-store`.
 
+// The crate's README shows kv.rs as it is, and its doc tests build against
+// it (through the docs/kv.rs symlink in the rpc crate), so this example is the
+// one copy of that code. An included file cannot have `//!` comments, so kv.rs
+// uses `//` ones.
+mod kv;
+
+use kv::{Get, KvError, KvStoreClient, KvStoreDispatcher, MemoryKv, Put};
 use rpc::{CallError, Server, TcpTransport};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use tokio::{net::TcpListener, sync::Mutex};
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Put {
-    pub key: String,
-    pub value: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Get {
-    pub key: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum KvError {
-    NotFound(String),
-}
-
-impl std::fmt::Display for KvError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            KvError::NotFound(key) => write!(f, "no value for key {key:?}"),
-        }
-    }
-}
-
-impl std::error::Error for KvError {}
-
-// The trait is the contract for both sides. `#[rpc]` also generates
-// `KvStoreClient` and `KvStoreDispatcher` from it.
-#[rpc::rpc]
-pub trait KvStore {
-    async fn put(&self, req: Put) -> Result<(), KvError>;
-    async fn get(&self, req: Get) -> Result<String, KvError>;
-    // A method that cannot fail can return its value directly.
-    async fn count(&self) -> usize;
-}
-
-#[derive(Default)]
-pub struct MemoryKv {
-    map: Mutex<HashMap<String, String>>,
-}
-
-impl KvStore for MemoryKv {
-    async fn put(&self, req: Put) -> Result<(), KvError> {
-        self.map.lock().await.insert(req.key, req.value);
-        Ok(())
-    }
-
-    async fn get(&self, req: Get) -> Result<String, KvError> {
-        self.map
-            .lock()
-            .await
-            .get(&req.key)
-            .cloned()
-            .ok_or(KvError::NotFound(req.key))
-    }
-
-    async fn count(&self) -> usize {
-        self.map.lock().await.len()
-    }
-}
+use tokio::net::TcpListener;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Port 0 lets the OS pick a free port, so this never clashes with

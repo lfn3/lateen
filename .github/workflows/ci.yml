@@ -102,8 +102,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  readme:
-    name: README
+  package:
+    name: Package
     runs-on: ubuntu-latest
     steps:
       # actions/checkout v7.0.1, released 2026-07-20
@@ -115,11 +115,12 @@ jobs:
         with:
           toolchain: stable
 
-      # taiki-e/install-action v2.91.1, released 2026-12-12. It installs
-      # cargo-rdme's prebuilt release binary rather than building it.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
-        with:
-          tool: cargo-rdme@2.2.3
+      # Swatinem/rust-cache v2.9.3, released 2026-10-20
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
 
-      - name: Check README matches the crate docs
-        run: cargo rdme --check
+      # Builds rpc and rpc-macros from the files that would be published, so it
+      # fails if the crate needs a file its `include` list leaves out (such as
+      # docs/kv.rs). The examples are not published. Until a license is chosen,
+      # cargo warns that the manifests have none.
+      - name: Package the published crates
+        run: cargo package --workspace --exclude 'example-*' --locked
