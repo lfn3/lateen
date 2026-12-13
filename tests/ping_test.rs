@@ -103,7 +103,10 @@ async fn inmemory_unknown_service_error() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, rpc::CallError::Transport(_)));
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "unknown service: PingService");
 }
 
 #[tokio::test]
@@ -248,8 +251,6 @@ async fn tcp_unknown_service_is_protocol_error() {
         .await
         .unwrap_err();
 
-    // Note: the in-memory transport reports this case as
-    // `CallError::Transport(UnknownService)` instead.
     let rpc::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
