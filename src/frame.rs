@@ -1,3 +1,11 @@
+//! The messages exchanged for each call. Over TCP, each is postcard-encoded
+//! and sent as one length-prefixed frame (see [`crate::framing`]).
+//!
+//! - A request is a [`RequestFrame`], where `payload` is the postcard-encoded
+//!   argument (empty for methods without one).
+//! - A response is a [`ResponseFrame`], where `id` matches the request and
+//!   `payload` is a [`WireResponse`].
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -21,6 +29,7 @@ pub enum WireResponse {
     Ok(Vec<u8>),
     /// Handler returned `Err(E)` — bytes are postcard-serialized `E`.
     ServiceError(Vec<u8>),
-    /// Protocol-level failure (unknown service/method, deserialization error).
+    /// Protocol-level failure (unknown service/method, deserialization error,
+    /// handler panic).
     ProtocolError(String),
 }

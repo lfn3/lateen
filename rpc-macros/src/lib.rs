@@ -2,8 +2,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    FnArg, GenericArgument, ItemTrait, PathArguments, ReturnType, TraitItem, TraitItemFn, Type,
-    parse_macro_input,
+    FnArg, GenericArgument, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
+    TraitItemFn, Type, parse_macro_input,
 };
 
 /// Derives an RPC client and server dispatcher from a trait definition.
@@ -14,10 +14,24 @@ use syn::{
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl
 ///
 /// # Method signature requirements
-/// Each method must:
-/// - Take `&self` plus at most one request argument
-/// - Return `Result<Response, Error>` where both types implement
-///   `serde::Serialize + serde::de::DeserializeOwned`
+/// Each method must take `&self` plus at most one request argument, and return
+/// one of:
+/// - `Result<T, E>`: the handler's `Err(E)` reaches the client as
+///   `CallError::Service(E)`.
+/// - `Result<T, !>` or `Result<T, Infallible>`: the handler cannot fail, so
+///   the client returns `Result<T, CallError<!>>`.
+/// - Any other type `T`, including `()` or no return type at all: treated like
+///   `Result<T, !>`.
+///
+/// The request argument, `T` and `E` must implement
+/// `serde::Serialize + serde::de::DeserializeOwned`.
+///
+/// Return types are recognised by how they are written: a `Result` must be
+/// written with both type arguments, and only `!` and `Infallible` (by any
+/// path) count as an error that cannot happen.
+///
+/// Methods may be `async fn` or plain `fn`. A plain `fn` is called
+/// synchronously by the dispatcher; the client method is `async` either way.
 ///
 /// # Example
 /// ```rust,ignore
@@ -39,8 +53,37 @@ struct MethodInfo<'a> {
     func: &'a TraitItemFn,
     name_str: String,
     req_type: Option<&'a Type>,
-    resp_type: &'a Type,
-    err_type: &'a Type,
+    returns: Returns<'a>,
+}
+
+/// What a method's declared return type means on the wire.
+enum Returns<'a> {
+    /// `Result<T, E>`: the handler can fail with `E`.
+    Fallible { ok: &'a Type, err: &'a Type },
+    /// `Result<T, !>` or `Result<T, Infallible>`: written as a `Result`, but
+    /// the handler cannot fail. `ret` is the type as the user wrote it.
+    InfallibleResult { ok: &'a Type, ret: &'a Type },
+    /// Any other `T`, including `()` or no return type. The handler cannot
+    /// fail.
+    Plain { ok: TokenStream2 },
+}
+
+impl Returns<'_> {
+    /// The type the client decodes a successful reply as.
+    fn ok_type(&self) -> TokenStream2 {
+        match self {
+            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } => quote! { #ok },
+            Self::Plain { ok } => ok.clone(),
+        }
+    }
+
+    /// The `E` in the client's `CallError<E>`.
+    fn err_type(&self) -> TokenStream2 {
+        match self {
+            Self::Fallible { err, .. } => quote! { #err },
+            Self::InfallibleResult { .. } | Self::Plain { .. } => quote! { ! },
+        }
+    }
 }
 
 fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
@@ -53,23 +96,16 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             FnArg::Receiver(_) => None,
         });
 
-        let ret_ty = match &func.sig.output {
-            ReturnType::Type(_, ty) => ty.as_ref(),
-            ReturnType::Default => {
-                return Err(syn::Error::new_spanned(
-                    &func.sig,
-                    "#[rpc] methods must return Result<T, E>",
-                ));
-            }
+        let returns = match &func.sig.output {
+            ReturnType::Type(_, ty) => classify_return_type(ty)?,
+            ReturnType::Default => Returns::Plain { ok: quote! { () } },
         };
 
-        let (resp_type, err_type) = extract_result_types(ret_ty)?;
         methods.push(MethodInfo {
             func,
             name_str: func.sig.ident.to_string(),
             req_type,
-            resp_type,
-            err_type,
+            returns,
         });
     }
     Ok(methods)
@@ -78,6 +114,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
+// Plain (non-async) methods are kept as written; the dispatcher calls them
+// without awaiting.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
@@ -127,7 +165,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
     let client_methods = methods
         .iter()
         .map(|m| gen_client_method(m, &service_name_lit));
-    let dispatch_arms = methods.iter().map(gen_dispatch_arm);
+    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, trait_ident));
 
     Ok(quote! {
         // Handler trait — user implements this for the server side.
@@ -197,18 +235,21 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
 fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
-    let resp_ty = m.resp_type;
-    let err_ty = m.err_type;
+    let resp_ty = m.returns.ok_type();
+    let err_ty = m.returns.err_type();
 
-    let (param, serialize) = match m.req_type {
-        Some(req_ty) => (
-            quote! { req: #req_ty },
-            quote! {
-                let payload = ::postcard::to_allocvec(&req)
-                    .map_err(::rpc::CallError::Serialization)?;
-            },
-        ),
-        None => (quote! {}, quote! { let payload = ::std::vec::Vec::new(); }),
+    // A method without an argument sends `()`, which encodes to an empty
+    // payload.
+    let (param, req) = match m.req_type {
+        Some(req_ty) => (quote! { req: #req_ty }, quote! { req }),
+        None => (quote! {}, quote! { () }),
+    };
+
+    let call = match m.returns {
+        Returns::Fallible { .. } => quote! { ::rpc::codec::call },
+        Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
+            quote! { ::rpc::codec::call_infallible }
+        }
     };
 
     quote! {
@@ -216,85 +257,63 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
             &self,
             #param
         ) -> ::std::result::Result<#resp_ty, ::rpc::CallError<#err_ty>> {
-            #serialize
-            let wire = self.transport.call(
-                #service_name,
-                #method_lit,
-                payload,
-            ).await.map_err(::rpc::CallError::Transport)?;
-            match wire {
-                ::rpc::WireResponse::Ok(bytes) => {
-                    ::postcard::from_bytes::<#resp_ty>(&bytes)
-                        .map_err(::rpc::CallError::Serialization)
-                }
-                ::rpc::WireResponse::ServiceError(bytes) => {
-                    let err: #err_ty = ::postcard::from_bytes(&bytes)
-                        .map_err(::rpc::CallError::Serialization)?;
-                    ::std::result::Result::Err(::rpc::CallError::Service(err))
-                }
-                ::rpc::WireResponse::ProtocolError(msg) => {
-                    ::std::result::Result::Err(::rpc::CallError::Protocol(msg))
-                }
-            }
+            #call(&self.transport, #service_name, #method_lit, #req).await
         }
     }
 }
 
-fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
+fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
-    let resp_ty = m.resp_type;
-    let err_ty = m.err_type;
+    // Synchronous handler methods return their value directly; only async
+    // ones produce a future to await.
+    let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
+    // Call through the handler trait rather than with method syntax on the
+    // `Arc<H>`: method syntax would pick any same-named method that `Arc`
+    // itself has (`clone`, `as_ref`) or that a trait in scope at the
+    // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
+    let method_path = quote! { <H as #trait_ident>::#method_ident };
 
     let (deserialize, call) = match m.req_type {
         Some(req_ty) => (
             quote! {
-                let req: #req_ty = match ::postcard::from_bytes(&payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return ::rpc::WireResponse::ProtocolError(e.to_string());
-                    }
+                let req: #req_ty = match ::rpc::codec::decode_request(&payload) {
+                    ::std::result::Result::Ok(req) => req,
+                    ::std::result::Result::Err(response) => return response,
                 };
             },
-            quote! { handler.#method_ident(req).await },
+            quote! { #method_path(&*handler, req) #await_ },
         ),
-        None => (quote! {}, quote! { handler.#method_ident().await }),
+        None => (quote! {}, quote! { #method_path(&*handler) #await_ }),
+    };
+
+    let respond = match &m.returns {
+        Returns::Fallible { ok: ok_ty, err } => quote! {
+            let result: ::std::result::Result<#ok_ty, #err> = #call;
+            ::rpc::codec::respond(&result)
+        },
+        Returns::InfallibleResult { ret, .. } => quote! {
+            let ::std::result::Result::Ok(resp): #ret = #call;
+            ::rpc::codec::respond_ok(&resp)
+        },
+        Returns::Plain { ok: ok_ty } => quote! {
+            let resp: #ok_ty = #call;
+            ::rpc::codec::respond_ok(&resp)
+        },
     };
 
     quote! {
         #method_lit => {
             #deserialize
-            let result: ::std::result::Result<#resp_ty, #err_ty> = #call;
-            match result {
-                ::std::result::Result::Ok(resp) => {
-                    ::rpc::WireResponse::Ok(
-                        ::postcard::to_allocvec(&resp).unwrap_or_default()
-                    )
-                }
-                ::std::result::Result::Err(err) => {
-                    ::rpc::WireResponse::ServiceError(
-                        ::postcard::to_allocvec(&err).unwrap_or_default()
-                    )
-                }
-            }
+            #respond
         }
     }
 }
 
-fn extract_result_types(ty: &Type) -> syn::Result<(&Type, &Type)> {
-    let Type::Path(tp) = ty else {
-        return Err(syn::Error::new_spanned(
-            ty,
-            "#[rpc] methods must return Result<T, E>",
-        ));
+fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
+    let Some(seg) = result_segment(ty) else {
+        return Ok(Returns::Plain { ok: quote! { #ty } });
     };
-
-    let seg = tp
-        .path
-        .segments
-        .last()
-        .filter(|s| s.ident == "Result")
-        .ok_or_else(|| syn::Error::new_spanned(ty, "#[rpc] methods must return Result<T, E>"))?;
 
     let PathArguments::AngleBracketed(ab) = &seg.arguments else {
         return Err(syn::Error::new_spanned(
@@ -313,10 +332,39 @@ fn extract_result_types(ty: &Type) -> syn::Result<(&Type, &Type)> {
         .collect();
 
     match type_args.as_slice() {
-        [ok, err] => Ok((ok, err)),
+        [ok, err] if is_uninhabited(err) => Ok(Returns::InfallibleResult { ok, ret: ty }),
+        [ok, err] => Ok(Returns::Fallible { ok, err }),
         _ => Err(syn::Error::new_spanned(
             ty,
-            "Result must have exactly two type arguments",
+            "#[rpc] needs both type arguments of Result written out, as \
+             Result<T, E>, to tell what the method can return",
         )),
+    }
+}
+
+/// The last path segment of `ty` if it is named `Result`.
+fn result_segment(ty: &Type) -> Option<&PathSegment> {
+    let Type::Path(tp) = ty else { return None };
+    if tp.qself.is_some() {
+        return None;
+    }
+    tp.path.segments.last().filter(|s| s.ident == "Result")
+}
+
+/// Whether `ty` is written as a type with no values: `!` or `Infallible`.
+fn is_uninhabited(ty: &Type) -> bool {
+    match ty {
+        Type::Never(_) => true,
+        Type::Paren(p) => is_uninhabited(&p.elem),
+        Type::Group(g) => is_uninhabited(&g.elem),
+        Type::Path(tp) => {
+            tp.qself.is_none()
+                && tp
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "Infallible" && s.arguments.is_none())
+        }
+        _ => false,
     }
 }

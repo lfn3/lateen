@@ -12,6 +12,10 @@ pub enum TransportError {
     UnknownService(String),
     #[error("channel send error")]
     SendError,
+    /// A thread panicked while holding an internal lock, so the transport's
+    /// state can no longer be trusted.
+    #[error("internal lock poisoned")]
+    LockPoisoned,
 }
 
 /// Error returned by generated client methods.
