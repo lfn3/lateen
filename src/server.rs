@@ -1,7 +1,7 @@
 use crate::{
     WireResponse,
     frame::{RequestFrame, ResponseFrame},
-    framing::{read_frame, write_frame},
+    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
     transport::ServiceDispatcher,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -249,7 +249,7 @@ async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u
         id: frame.id,
         payload,
     };
-    postcard::to_allocvec(&response).ok()
+    encode_response(&response)
 }
 
 /// Routes one request frame to its service's dispatcher, turning a panic in
@@ -310,4 +310,21 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
         Poll::Ready(output)
     }
+}
+
+/// Encodes a response frame, replacing one over [`DEFAULT_MAX_FRAME_SIZE`]
+/// with a protocol error: `write_frame` would refuse it and stop the writer.
+fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
+    let bytes = postcard::to_allocvec(frame).ok()?;
+    if bytes.len() <= DEFAULT_MAX_FRAME_SIZE {
+        return Some(bytes);
+    }
+    let too_large = ResponseFrame {
+        id: frame.id,
+        payload: WireResponse::ProtocolError(format!(
+            "response too large: {} bytes, limit {DEFAULT_MAX_FRAME_SIZE}",
+            bytes.len()
+        )),
+    };
+    postcard::to_allocvec(&too_large).ok()
 }
