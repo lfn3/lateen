@@ -22,6 +22,7 @@ TCP or, for tests, entirely in memory.
 - [Defining a service](#defining-a-service)
 - [Calling it in memory](#calling-it-in-memory)
 - [Running over TCP](#running-over-tcp)
+- [Shutting down](#shutting-down)
 - [Choosing where it runs](#choosing-where-it-runs)
 - [Handling errors](#handling-errors)
 - [Making concurrent calls](#making-concurrent-calls)
@@ -58,8 +59,8 @@ the dependencies above:
   a service whose client and dispatcher are written with `rpc::codec`
   instead of `#[rpc]`.
 - [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
-  a server and clients on one thread, shut down in an order that loses no
-  work, with a grace period for a client that does not hang up.
+  a single-threaded server shut down gracefully, with a grace period for a
+  call that runs too long.
 
 To run one, use `cargo run -p example-kv-store` from a clone of this
 repository.
@@ -248,6 +249,39 @@ async fn copy_key<T: Transport>(
 }
 ```
 
+## Shutting down
+
+`serve_until` serves until a future completes, then shuts down without
+leaving any caller unsure whether its call ran. It stops accepting, tells
+each client it is going away, and finishes the calls it is running.
+Clients fail later calls with `TransportError::ShuttingDown` without
+sending them, and hang up once their calls are answered. So every call
+either runs and gets its reply, or fails with `ShuttingDown` and does not
+run, which makes it safe to retry elsewhere.
+
+```rust
+use rpc::Server;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let grace = Duration::from_secs(30);
+    Server::new()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .serve_until("127.0.0.1:9000", tokio::signal::ctrl_c(), grace)
+        .await
+}
+```
+
+A client that does not hang up, for example because nothing polls its
+driver, holds its connection open for at most the grace period. The server
+then drops the connection and cancels its handlers, and their callers fail
+with `TransportError::ConnectionClosed`. If accepting a connection fails,
+`serve_until` shuts down the same way and returns the error.
+
+`serve_listener_until` does the same on a listener you have bound, and
+`serve_connection_until` on a single connection, without spawning.
+
 ## Choosing where it runs
 
 `Server::serve` and `TcpTransport::connect` spawn tasks onto the current
@@ -265,23 +299,33 @@ This server runs on a single thread, with one local task per connection:
 
 ```rust
 use rpc::Server;
-use std::rc::Rc;
+use std::{io, rc::Rc};
 use tokio::{net::TcpListener, runtime, task};
 
-fn main() -> std::io::Result<()> {
+fn main() -> io::Result<()> {
     // Pin this thread to a core here if you need to.
     let runtime = runtime::Builder::new_current_thread().enable_all().build()?;
-    task::LocalSet::new().block_on(&runtime, async {
+    let connections = task::LocalSet::new();
+    let accepting = connections.block_on(&runtime, async {
         let server = Rc::new(
             Server::new().register(KvStoreDispatcher::new(MemoryKv::default())),
         );
         let listener = TcpListener::bind("127.0.0.1:9000").await?;
         loop {
-            let (stream, _) = listener.accept().await?;
-            let server = Rc::clone(&server);
-            task::spawn_local(async move { server.serve_connection(stream).await });
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let server = Rc::clone(&server);
+                    task::spawn_local(async move { server.serve_connection(stream).await });
+                }
+                // Only that connection failed.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                Err(e) => return Err(e),
+            }
         }
-    })
+    });
+    // Accepting failed, but the open connections still finish their calls.
+    runtime.block_on(connections);
+    accepting
 }
 ```
 
@@ -306,14 +350,18 @@ async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
 }
 ```
 
-### Shutting down
+### Shutting down without spawning
 
-To close a connection without losing work, let the client's calls finish,
-drop every clone of its client and transport, then await the driver. The
-driver sends what is queued, closes its side, and completes once the server
-has answered every request it received and closed the connection. On the
-server, stop accepting and await each `serve_connection` future: it
-completes once its client has done this.
+`Server::serve_connection_until` shuts one connection down as `serve_until`
+does, within the future it returns. It completes once the client has hung
+up; to bound how long that takes, drop it after a grace period. The
+`clean-shutdown` example runs a single-threaded server this way.
+
+A client can also close its connection without losing work: let its calls
+finish, drop every clone of its client and transport, then await the
+driver. The driver sends what is queued, closes its side, and completes
+once the server has answered every request it received and closed the
+connection.
 
 Dropping anything out of turn fails the calls waiting on it with
 `TransportError::ConnectionClosed`:
@@ -325,10 +373,8 @@ Dropping anything out of turn fails the calls waiting on it with
 - Dropping a call's future only stops the caller waiting. The request has
   been sent, and the server still runs it.
 - Dropping `Server::serve` stops new connections, but the ones it accepted
-  keep being served.
-
-The `clean-shutdown` example puts this together, with a grace period for
-clients that never hang up.
+  keep being served. Dropping `Server::serve_until` drops them too, as when
+  its grace period runs out.
 
 ## Handling errors
 
@@ -373,13 +419,14 @@ async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
 | Variant | When you get it |
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
-| `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
+| `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or (in memory only) no dispatcher is registered under that service name. |
 | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
 | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 
 If a TCP connection drops, every call waiting on it fails with
 `CallError::Transport`, and so does every later call on that transport.
-Reconnect by calling `TcpTransport::connect` again.
+Once its server starts shutting down, calls on it fail the same way. In
+either case, reconnect by calling `TcpTransport::connect` again.
 
 ## Making concurrent calls
 

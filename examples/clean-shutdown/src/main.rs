@@ -1,41 +1,39 @@
-//! Shutting a server and its clients down without losing work.
+//! Shutting a single-threaded server down gracefully.
 //!
-//! This uses the APIs that spawn nothing, `Server::serve_connection` and
-//! `TcpTransport::from_stream`, so the program decides when each piece stops.
-//! The order that loses nothing is:
+//! The server is built from `Server::serve_connection_until`, which spawns
+//! nothing, so this program decides where each connection runs and when it
+//! stops. `Server::serve_until` does the same on a multithreaded runtime in
+//! one call. On shutdown the server:
 //!
-//! 1. Client: let its calls finish. A call whose future is dropped has still
-//!    been sent, and the server still runs it.
-//! 2. Client: drop every client and transport clone. The driver sends what is
-//!    already queued, then closes its side of the connection.
-//! 3. Client: await the driver. It completes once the server has answered
-//!    every request it received and closed the connection.
-//! 4. Server: stop accepting, then await each connection. A connection ends
-//!    once its client has done steps 1 to 3.
+//! 1. Stops accepting connections.
+//! 2. Tells every connection to shut down. Each finishes the calls it is
+//!    running and runs no new ones: a client fails later calls with
+//!    `TransportError::ShuttingDown` without sending them, and hangs up once
+//!    its calls are answered.
+//! 3. Waits for the connections to close, for at most a grace period, then
+//!    drops those still open. That cancels their handlers, and their callers
+//!    get `ConnectionClosed`.
 //!
-//! Anything dropped out of turn fails the calls waiting on it with
-//! `ConnectionClosed`. Dropping the client's driver early closes the
-//! connection, but the server still finishes those requests: the error does
-//! not mean the call did not run. Dropping a server connection early cancels
-//! the handlers it was running.
-//!
-//! A client may never do its part, so this server gives open connections a
-//! grace period after it stops accepting and drops whatever is left. One of
-//! the clients below is still waiting on a call when that happens.
-//! `tests/shutdown_test.rs` in the repository checks each of these effects.
+//! Three clients show the outcomes: one call finishes during shutdown, one
+//! made after it is refused, and one runs past the grace period.
+//! `tests/graceful_shutdown_test.rs` in the repository checks each of these.
 //!
 //! Run it with `cargo run -p example-clean-shutdown`.
 
 use rpc::{CallError, Server, TcpTransport, TransportError};
 use std::{
     io,
+    net::SocketAddr,
     rc::Rc,
-    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::{self, JoinSet, LocalSet},
     time,
 };
@@ -46,20 +44,22 @@ pub trait Worker {
     async fn work(&self, ms: u64) -> u32;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sleeper {
-    finished: AtomicU32,
+    started: Arc<AtomicU32>,
+    finished: Arc<AtomicU32>,
 }
 
 impl Worker for Sleeper {
     async fn work(&self, ms: u64) -> u32 {
+        self.started.fetch_add(1, SeqCst);
         time::sleep(Duration::from_millis(ms)).await;
         self.finished.fetch_add(1, SeqCst) + 1
     }
 }
 
-/// Serves connections until `stop` fires, then waits up to `grace` for the
-/// open ones to be closed by their clients before dropping the rest.
+/// Serves connections until `stop` fires or accepting fails, then shuts down
+/// as described above.
 async fn serve(
     server: Server,
     listener: TcpListener,
@@ -67,31 +67,41 @@ async fn serve(
     grace: Duration,
 ) -> io::Result<()> {
     let server = Rc::new(server);
+    let (shut_down, shutting_down) = watch::channel(false);
     let mut connections = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let server = Rc::clone(&server);
-                connections.spawn_local(async move { server.serve_connection(stream).await });
-            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let server = Rc::clone(&server);
+                    let mut shutting_down = shutting_down.clone();
+                    let shutdown = async move {
+                        let _ = shutting_down.wait_for(|&yes| yes).await;
+                    };
+                    connections.spawn_local(async move {
+                        server.serve_connection_until(stream, shutdown).await;
+                    });
+                }
+                // Only that connection failed.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                // Shut down rather than return at once, which would drop
+                // every connection without a grace period.
+                Err(e) => break Err(e),
+            },
             // Clear away connections whose clients have hung up.
             Some(_) = connections.join_next() => {}
-            _ = &mut stop => break,
+            _ = &mut stop => break Ok(()),
         }
-    }
+    };
 
-    // Step 4: stop accepting. New connections are refused from here on.
     drop(listener);
-    println!("server: stopped accepting");
+    shut_down.send_replace(true);
+    println!("server: shutting down");
 
-    let drained = time::timeout(grace, async {
+    let closed = time::timeout(grace, async {
         while connections.join_next().await.is_some() {}
-    })
-    .await;
-    if drained.is_err() {
-        // Dropping a connection cancels the handlers it is running, and
-        // their callers get `ConnectionClosed`.
+    });
+    if closed.await.is_err() {
         println!(
             "server: {} connection(s) still open after {grace:?}, dropping them",
             connections.len()
@@ -99,54 +109,50 @@ async fn serve(
         connections.shutdown().await;
     }
     println!("server: shut down");
-    Ok(())
+    result
 }
 
-/// A client that follows steps 1 to 3.
-async fn well_behaved(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport>> {
     let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
-    let driver = task::spawn_local(driver);
-    let client = WorkerClient::new(transport);
-
-    // Step 1: let the calls finish.
-    let (a, b, c) = tokio::join!(client.work(30), client.work(10), client.work(20));
-    println!("client: 3 calls answered ({}, {}, {})", a?, b?, c?);
-
-    // Step 2: drop every client and transport clone.
-    drop(client);
-
-    // Step 3: await the driver.
-    driver.await?;
-    println!("client: connection closed cleanly");
-    Ok(())
+    task::spawn_local(driver);
+    Ok(WorkerClient::new(transport))
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // Everything runs on this thread. `serve_connection` borrows the server,
-    // which `spawn_local` lets an `Rc` share between connections.
+    // Everything runs on this thread. `serve_connection_until` borrows the
+    // server, which `spawn_local` lets an `Rc` share between connections.
     LocalSet::new()
         .run_until(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let (stop, stopped) = oneshot::channel();
-            let server = Server::new().register(WorkerDispatcher::new(Sleeper::default()));
-            let server =
-                task::spawn_local(serve(server, listener, stopped, Duration::from_millis(100)));
+            let sleeper = Sleeper::default();
+            let server = Server::new().register(WorkerDispatcher::new(sleeper.clone()));
+            let grace = Duration::from_millis(200);
+            let server = task::spawn_local(serve(server, listener, stopped, grace));
 
-            // A client that is still waiting on a long call at shutdown.
-            let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
-            task::spawn_local(driver);
-            let slow =
-                task::spawn_local(async move { WorkerClient::new(transport).work(60_000).await });
-
-            well_behaved(addr).await?;
+            let busy = connect(addr).await?;
+            let idle = connect(addr).await?;
+            let slow = connect(addr).await?;
+            let busy = task::spawn_local(async move { busy.work(50).await });
+            let slow = task::spawn_local(async move { slow.work(60_000).await });
+            while sleeper.started.load(SeqCst) < 2 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
 
             let _ = stop.send(());
-            server.await??;
 
+            println!("busy client: call answered ({})", busy.await??);
+            match idle.work(10).await {
+                Err(CallError::Transport(TransportError::ShuttingDown)) => {
+                    println!("idle client: call refused with ShuttingDown, and not run");
+                }
+                other => return Err(format!("expected ShuttingDown, got {other:?}").into()),
+            }
+            server.await??;
             match slow.await? {
                 Err(CallError::Transport(TransportError::ConnectionClosed)) => {
-                    println!("slow client: call failed with ConnectionClosed");
+                    println!("slow client: call cut off with ConnectionClosed");
                 }
                 other => return Err(format!("expected ConnectionClosed, got {other:?}").into()),
             }

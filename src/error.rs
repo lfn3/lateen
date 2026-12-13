@@ -8,6 +8,10 @@ pub enum TransportError {
     Serialization(#[from] postcard::Error),
     #[error("connection closed")]
     ConnectionClosed,
+    /// The server is shutting down, so the call was not run. Retrying it on a
+    /// new connection is safe.
+    #[error("server shutting down; the call was not run")]
+    ShuttingDown,
     #[error("unknown service: {0}")]
     UnknownService(String),
     #[error("channel send error")]

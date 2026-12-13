@@ -1,13 +1,13 @@
 use crate::{
     WireResponse,
     error::TransportError,
-    frame::RequestFrame,
+    frame::{RequestFrame, ResponseFrame},
     transport::{RpcSink, RpcSource, Transport},
 };
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -24,6 +24,21 @@ struct Pending {
     /// Set when the driver finishes or is dropped. Once set, no response will
     /// ever arrive, so new calls fail immediately.
     closed: bool,
+    /// Set when the server says it is going away. New calls fail unsent.
+    going_away: bool,
+    /// Calls registered whose `send` has not returned. The sink closes only
+    /// once this is zero, so no admitted call is cut off.
+    sending: usize,
+    sink_closed: bool,
+}
+
+impl Pending {
+    /// Whether to close the sink now; true at most once.
+    fn take_sink_close(&mut self) -> bool {
+        let close = self.going_away && self.sending == 0 && !self.sink_closed;
+        self.sink_closed |= close;
+        close
+    }
 }
 
 type PendingMap = Arc<Mutex<Pending>>;
@@ -76,21 +91,26 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     /// Once the driver completes or is dropped, every call still waiting
     /// fails with [`TransportError::ConnectionClosed`], and so does every
     /// later call.
+    ///
+    /// When the server says it is shutting down, calls already sent still get
+    /// their answers, but later calls fail with
+    /// [`TransportError::ShuttingDown`] without being sent, and the sink is
+    /// [closed](RpcSink::close) once the calls already sending have sent.
     pub fn with_driver<So: RpcSource>(sink: Si, source: So) -> (Self, impl Future<Output = ()>) {
         let pending: PendingMap = Arc::default();
-        let close = CloseOnDrop(Arc::clone(&pending));
+        let inner = Arc::new(Inner {
+            sink,
+            pending: Arc::clone(&pending),
+            next_id: AtomicU32::new(1),
+        });
+        // Weak, so that dropping every transport still drops the sink.
+        let sink = Arc::downgrade(&inner);
+        let close = CloseOnDrop(pending);
         let driver = async move {
-            read_responses(source, &close.0).await;
+            read_responses(source, &close.0, &sink).await;
             drop(close);
         };
-        let transport = Self {
-            inner: Arc::new(Inner {
-                sink,
-                pending,
-                next_id: AtomicU32::new(1),
-            }),
-        };
-        (transport, driver)
+        (Self { inner }, driver)
     }
 }
 
@@ -109,14 +129,18 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         method: &'static str,
         payload: Vec<u8>,
     ) -> Result<WireResponse, TransportError> {
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.next_call_id();
         let (reply_tx, reply_rx) = oneshot::channel();
         {
             let mut pending = lock(&self.inner.pending)?;
+            if pending.going_away {
+                return Err(TransportError::ShuttingDown);
+            }
             if pending.closed {
                 return Err(TransportError::ConnectionClosed);
             }
             pending.waiters.insert(id, reply_tx);
+            pending.sending += 1;
         }
 
         let frame = RequestFrame {
@@ -126,7 +150,11 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
             payload,
         };
 
-        if let Err(e) = self.inner.sink.send(frame).await {
+        let sent = {
+            let _sending = Sending(&self.inner);
+            self.inner.sink.send(frame).await
+        };
+        if let Err(e) = sent {
             lock(&self.inner.pending)?.waiters.remove(&id);
             return Err(e);
         }
@@ -137,14 +165,62 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
     }
 }
 
+impl<Si: RpcSink> Inner<Si> {
+    fn next_call_id(&self) -> u32 {
+        loop {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if id != ResponseFrame::CONNECTION_ID {
+                return id;
+            }
+        }
+    }
+}
+
+/// Marks a call's `send` as finished, even if the call is dropped mid-send.
+struct Sending<'a, Si: RpcSink>(&'a Inner<Si>);
+
+impl<Si: RpcSink> Drop for Sending<'_, Si> {
+    fn drop(&mut self) {
+        // A poisoned lock fails every call anyway; the sink no longer matters.
+        let Ok(mut pending) = lock(&self.0.pending) else {
+            return;
+        };
+        pending.sending -= 1;
+        let close = pending.take_sink_close();
+        drop(pending);
+        if close {
+            self.0.sink.close();
+        }
+    }
+}
+
 /// Hands each response from `source` to the call waiting for it, until the
 /// source fails or closes.
-async fn read_responses<So: RpcSource>(mut source: So, pending: &Mutex<Pending>) {
+async fn read_responses<Si: RpcSink, So: RpcSource>(
+    mut source: So,
+    pending: &Mutex<Pending>,
+    transport: &Weak<Inner<Si>>,
+) {
     while let Ok(frame) = source.recv().await {
         // A poisoned lock stops the driver; `CloseOnDrop` reports it.
         let Ok(mut guard) = lock(pending) else { break };
+        if frame.id == ResponseFrame::CONNECTION_ID {
+            if matches!(frame.payload, WireResponse::ShuttingDown) {
+                guard.going_away = true;
+                let close = guard.take_sink_close();
+                drop(guard);
+                if let Some(inner) = transport.upgrade().filter(|_| close) {
+                    inner.sink.close();
+                }
+            }
+            continue;
+        }
         if let Some(tx) = guard.waiters.remove(&frame.id) {
-            let _ = tx.send(Ok(frame.payload));
+            let reply = match frame.payload {
+                WireResponse::ShuttingDown => Err(TransportError::ShuttingDown),
+                payload => Ok(payload),
+            };
+            let _ = tx.send(reply);
         }
     }
 }
@@ -290,5 +366,81 @@ mod tests {
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum SinkEvent {
+        Sent(u32),
+        Closed,
+    }
+
+    /// Holds each `send` until the gate opens, and records sends and closes.
+    struct GatedSink {
+        gate: tokio::sync::watch::Receiver<bool>,
+        events: Arc<Mutex<Vec<SinkEvent>>>,
+    }
+
+    impl RpcSink for GatedSink {
+        async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
+            let _ = self.gate.clone().wait_for(|&open| open).await;
+            self.events.lock().unwrap().push(SinkEvent::Sent(frame.id));
+            Ok(())
+        }
+
+        fn close(&self) {
+            self.events.lock().unwrap().push(SinkEvent::Closed);
+        }
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    /// Once the server is going away, new calls fail unsent, and the sink
+    /// closes only after a call that was already sending has sent.
+    #[tokio::test]
+    async fn going_away_closes_the_sink_after_calls_already_sending() {
+        let (gate, gate_rx) = tokio::sync::watch::channel(false);
+        let events = Arc::<Mutex<Vec<SinkEvent>>>::default();
+        let (responses, resp_rx) = mpsc::unbounded_channel();
+        let sink = GatedSink {
+            gate: gate_rx,
+            events: Arc::clone(&events),
+        };
+        let t = MultiplexedTransport::new(sink, ChannelSource(resp_rx));
+        let pending = Arc::clone(&t.inner.pending);
+
+        let sending = tokio::spawn({
+            let t = t.clone();
+            async move { t.call("Svc", "m", vec![]).await }
+        });
+        until(|| pending.lock().unwrap().sending == 1).await;
+        responses.send(ResponseFrame::GOING_AWAY).unwrap();
+        until(|| pending.lock().unwrap().going_away).await;
+
+        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
+        assert!(events.lock().unwrap().is_empty());
+
+        gate.send_replace(true);
+        until(|| events.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            [SinkEvent::Sent(1), SinkEvent::Closed]
+        );
+
+        let refusal = ResponseFrame {
+            id: 1,
+            payload: WireResponse::ShuttingDown,
+        };
+        responses.send(refusal).unwrap();
+        let err = sending.await.unwrap().unwrap_err();
+        assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
     }
 }
