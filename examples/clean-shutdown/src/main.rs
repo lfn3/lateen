@@ -5,11 +5,12 @@
 //! the same on a multithreaded runtime in one call. When its `Shutdown` is
 //! triggered, the server:
 //!
-//! 1. Stops accepting connections (this program's accept loop does that).
+//! 1. Stops accepting connections, after taking those already waiting (this
+//!    program's accept loop does that).
 //! 2. Tells every connection to shut down. Each finishes the calls it is
-//!    running and runs no new ones: a client fails later calls with
-//!    `TransportError::ShuttingDown` without sending them, and hangs up once
-//!    its calls are answered.
+//!    running and runs no new ones: a client stops sending at once, failing
+//!    later calls with `TransportError::ShuttingDown` without sending them,
+//!    so the connection closes once its running calls are answered.
 //! 3. Drops any connection still open after the grace period. That cancels
 //!    its handlers, and their callers get `ConnectionClosed`.
 //!
@@ -62,14 +63,17 @@ impl Worker for Sleeper {
 async fn serve(server: Server, listener: TcpListener, shutdown: Shutdown) {
     let server = Rc::new(server);
     let mut connections = JoinSet::new();
+    let spawn = |connections: &mut JoinSet<()>, stream| {
+        let server = Rc::clone(&server);
+        connections.spawn_local(async move { server.serve_connection(stream).await });
+    };
     let mut triggered = pin!(shutdown.triggered());
     loop {
         tokio::select! {
+            biased;
+            () = &mut triggered => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    let server = Rc::clone(&server);
-                    connections.spawn_local(async move { server.serve_connection(stream).await });
-                }
+                Ok((stream, _)) => spawn(&mut connections, stream),
                 // Only that connection failed.
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
                 // Likely to persist, such as running out of file descriptors,
@@ -79,11 +83,24 @@ async fn serve(server: Server, listener: TcpListener, shutdown: Shutdown) {
             },
             // Clear away connections whose clients have hung up.
             Some(_) = connections.join_next() => {}
-            () = &mut triggered => break,
         }
     }
 
-    drop(listener);
+    // Clients still waiting to be accepted may have sent calls already, and
+    // closing the listener would reset them unanswered. Serving them tells
+    // them the server is going away. Tokio's `accept` would wait for the
+    // reactor, so take what the socket has queued directly.
+    if let Ok(listener) = listener.into_std() {
+        // Stops at the first error: `WouldBlock` once none are left.
+        while let Ok((stream, _)) = listener.accept() {
+            let stream = stream
+                .set_nonblocking(true)
+                .and_then(|()| TcpStream::from_std(stream));
+            if let Ok(stream) = stream {
+                spawn(&mut connections, stream);
+            }
+        }
+    }
     println!("server: shutting down");
     while connections.join_next().await.is_some() {}
     println!("server: shut down");

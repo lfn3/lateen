@@ -28,6 +28,9 @@ pub trait Job {
     /// Waits until the test opens the gate.
     async fn run(&self) -> u32;
     fn ping(&self) -> u32;
+    /// Blocks its thread for `ms` milliseconds, so it cannot be cancelled
+    /// part-way.
+    fn block(&self, ms: u64) -> u32;
 }
 
 #[derive(Default)]
@@ -36,6 +39,7 @@ struct Gated {
     started: AtomicU32,
     finished: AtomicU32,
     pings: AtomicU32,
+    blocked: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -51,6 +55,12 @@ impl Job for GatedJob {
     fn ping(&self) -> u32 {
         self.0.pings.fetch_add(1, SeqCst) + 1
     }
+
+    fn block(&self, ms: u64) -> u32 {
+        self.0.started.fetch_add(1, SeqCst);
+        std::thread::sleep(Duration::from_millis(ms));
+        self.0.blocked.fetch_add(1, SeqCst) + 1
+    }
 }
 
 /// Long enough that a test finishing within `within` did not wait for it.
@@ -64,10 +74,13 @@ struct Serving {
 }
 
 async fn serve(grace: Duration) -> Serving {
-    let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on(listener, Shutdown::new(), grace)
+}
+
+fn serve_on(listener: TcpListener, stop: Shutdown, grace: Duration) -> Serving {
+    let state = Arc::new(Gated::default());
     let addr = listener.local_addr().unwrap();
-    let stop = Shutdown::new();
     let server = Server::new()
         .register(JobDispatcher::new(GatedJob(Arc::clone(&state))))
         .with_graceful_shutdown(&stop)
@@ -124,11 +137,15 @@ async fn until_refused(client: &JobClient<TcpTransport>) {
 
 /// A request frame for `Job.run`, which takes no argument.
 fn run_request(id: u32) -> Vec<u8> {
+    request(id, "run", Vec::new())
+}
+
+fn request(id: u32, method: &str, payload: Vec<u8>) -> Vec<u8> {
     postcard::to_allocvec(&RequestFrame {
         id,
         service: "Job".into(),
-        method: "run".into(),
-        payload: Vec::new(),
+        method: method.into(),
+        payload,
     })
     .unwrap()
 }
@@ -154,8 +171,9 @@ async fn running_calls_finish_and_later_calls_are_refused() {
 
     s.state.gate.send_replace(true);
     assert_eq!(within(run).await.unwrap().unwrap(), 1);
-    // The client closes its side once `run` is answered, so the server is
-    // done well before the grace period, though the client is still alive.
+    // The client stopped sending when it heard the server was going away, so
+    // the server is done once `run` is answered, well before the grace
+    // period, though the client is still alive.
     within(s.serve).await.unwrap().unwrap();
     assert_eq!(s.state.started.load(SeqCst), 1);
     assert_eq!(s.state.finished.load(SeqCst), 1);
@@ -289,7 +307,13 @@ async fn serve_connection_shuts_down_without_spawning() {
             until(|| state.started.load(SeqCst) == 1).await;
             stop.trigger();
             // Refused by the server or, once it has heard, by the client.
-            while !is_shutting_down(&client.ping().await) {}
+            loop {
+                match client.ping().await {
+                    Ok(_) => {}
+                    result if is_shutting_down(&result) => break,
+                    other => panic!("expected an answer or ShuttingDown, got {other:?}"),
+                }
+            }
             state.gate.send_replace(true);
         };
         let (run, ()) = tokio::join!(run, rest);
@@ -367,4 +391,45 @@ async fn dropping_serve_without_triggering_leaves_connections_serving() {
 
     s.stop.trigger();
     until_refused(&client).await;
+}
+
+/// Clients that connected before shutdown but were not yet accepted are
+/// served, so they hear the server is going away instead of being reset.
+#[tokio::test]
+async fn connections_waiting_to_be_accepted_are_told_the_server_is_going_away() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Connected before the server runs, so they wait in the backlog.
+    let clients = [client(addr).await, client(addr).await];
+    let stop = Shutdown::new();
+    stop.trigger();
+    let s = serve_on(listener, stop, NEVER);
+
+    for client in &clients {
+        match within(client.ping()).await {
+            // Read before the connection saw the shutdown, so it ran.
+            Ok(_) => {}
+            result => assert!(is_shutting_down(&result), "got {result:?}"),
+        }
+        until_refused(client).await;
+    }
+    within(s.serve).await.unwrap().unwrap();
+}
+
+/// Past the grace period, `serve` cancels the handlers still running, and
+/// returns only once they have stopped: here, once a handler that cannot be
+/// interrupted has finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_waits_for_cancelled_handlers_to_stop() {
+    let s = serve(Duration::from_millis(50)).await;
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let ms = postcard::to_allocvec(&500u64).unwrap();
+    write_frame(&mut stream, &request(1, "block", ms))
+        .await
+        .unwrap();
+    until(|| s.state.started.load(SeqCst) == 1).await;
+
+    s.stop.trigger();
+    within(s.serve).await.unwrap().unwrap();
+    assert_eq!(s.state.blocked.load(SeqCst), 1);
 }

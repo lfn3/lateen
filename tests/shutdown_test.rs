@@ -1,7 +1,9 @@
 //! What dropping each piece of a connection does, and the order that shuts
 //! one down without losing work.
 
-use rpc::{CallError, Server, TcpTransport, TransportError, rpc};
+use rpc::{
+    CallError, Server, TcpTransport, TransportError, frame::RequestFrame, framing::write_frame, rpc,
+};
 use std::{
     future::Future,
     sync::{
@@ -21,6 +23,8 @@ pub trait Job {
     /// Waits until the test opens the gate.
     async fn run(&self) -> u32;
     fn ping(&self) -> u32;
+    /// Takes `ms` milliseconds.
+    async fn sleep(&self, ms: u64);
 }
 
 /// Counts handler runs, and holds `run` until the gate opens.
@@ -43,6 +47,12 @@ impl Job for GatedJob {
 
     fn ping(&self) -> u32 {
         0
+    }
+
+    async fn sleep(&self, ms: u64) {
+        self.0.started.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        self.0.finished.fetch_add(1, SeqCst);
     }
 }
 
@@ -229,4 +239,44 @@ async fn dropping_serve_shuts_its_connections_down_gracefully() {
 
     state.gate.send_replace(true);
     assert_eq!(within(call).await.unwrap().unwrap(), 1);
+}
+
+/// Under `Server::serve` too, a client that drops its connection does not
+/// cancel the requests it sent, even once writing their replies fails.
+#[tokio::test]
+async fn a_failed_connection_does_not_cancel_requests_under_serve() {
+    let state = Arc::new(Gated::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
+    tokio::spawn(server.serve_listener(listener));
+
+    let request = |id, method: &str, payload| {
+        let frame = RequestFrame {
+            id,
+            service: "Job".into(),
+            method: method.into(),
+            payload,
+        };
+        postcard::to_allocvec(&frame).unwrap()
+    };
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    write_frame(&mut stream, &request(1, "run", Vec::new()))
+        .await
+        .unwrap();
+    let ms = postcard::to_allocvec(&50u64).unwrap();
+    write_frame(&mut stream, &request(2, "sleep", ms))
+        .await
+        .unwrap();
+    until(|| state.started.load(SeqCst) == 2).await;
+
+    // Reset the connection, so that writing the reply to `sleep` fails while
+    // `run` is still waiting.
+    stream.set_zero_linger().unwrap();
+    drop(stream);
+    until(|| state.finished.load(SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    state.gate.send_replace(true);
+    until(|| state.finished.load(SeqCst) == 2).await;
 }

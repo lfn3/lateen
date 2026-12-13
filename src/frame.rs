@@ -40,6 +40,7 @@ impl ResponseFrame {
 
 /// The result of dispatching a single RPC call, carried inside a [`ResponseFrame`].
 #[derive(Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum WireResponse {
     /// Handler returned `Ok(T)` — bytes are postcard-serialized `T`.
     Ok(Vec<u8>),
@@ -48,6 +49,23 @@ pub enum WireResponse {
     /// Protocol-level failure (unknown service/method, deserialization error,
     /// handler panic).
     ProtocolError(String),
-    /// The server is shutting down and did not run the call.
+    /// The server is shutting down and did not run the call. Only the server
+    /// sends this: one returned by a [`ServiceDispatcher`] reaches its caller
+    /// as a `ProtocolError`.
+    ///
+    /// [`ServiceDispatcher`]: crate::ServiceDispatcher
     ShuttingDown,
+}
+
+impl WireResponse {
+    /// Checks a response a dispatcher returned. `ShuttingDown` would tell the
+    /// caller its call did not run, and so was safe to retry, after it had.
+    pub(crate) fn into_handler_reply(self, service: &str, method: &str) -> Self {
+        match self {
+            Self::ShuttingDown => Self::ProtocolError(format!(
+                "{service}.{method} returned ShuttingDown, which only the server may send"
+            )),
+            other => other,
+        }
+    }
 }

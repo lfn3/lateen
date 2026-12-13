@@ -255,11 +255,12 @@ async fn copy_key<T: Transport>(
 Give a `Server` a `Shutdown` with `with_graceful_shutdown`, and trigger it
 to shut down without leaving any caller unsure whether its call ran. The
 server stops accepting, tells each client it is going away, and finishes
-the calls it is running. Clients fail later calls with
-`TransportError::ShuttingDown` without sending them, and hang up once
-their calls are answered. So every call either runs and gets its reply, or
-fails with `ShuttingDown` and does not run, which makes it safe to retry
-elsewhere. `serve` returns once every connection has closed.
+the calls it is running. Clients stop sending at once, failing later calls
+with `TransportError::ShuttingDown` without sending them, so each
+connection closes as soon as its running calls are answered. So every call
+either runs and gets its reply, or fails with `ShuttingDown` and does not
+run, which makes it safe to retry elsewhere. `serve` returns once every
+connection has closed.
 
 ```rust
 use rpc::{Server, Shutdown};
@@ -306,17 +307,21 @@ thread pinned to a core, use the versions that spawn nothing:
 This server runs on a single thread, with one local task per connection:
 
 ```rust
-use rpc::Server;
-use std::{io, rc::Rc};
+use rpc::{Server, Shutdown};
+use std::{io, rc::Rc, time::Duration};
 use tokio::{net::TcpListener, runtime, task};
 
 fn main() -> io::Result<()> {
     // Pin this thread to a core here if you need to.
     let runtime = runtime::Builder::new_current_thread().enable_all().build()?;
+    let shutdown = Shutdown::new();
     let connections = task::LocalSet::new();
     let accepting = connections.block_on(&runtime, async {
         let server = Rc::new(
-            Server::new().register(KvStoreDispatcher::new(MemoryKv::default())),
+            Server::new()
+                .register(KvStoreDispatcher::new(MemoryKv::default()))
+                .with_graceful_shutdown(&shutdown)
+                .grace_period(Duration::from_secs(30)),
         );
         let listener = TcpListener::bind("127.0.0.1:9000").await?;
         loop {
@@ -326,12 +331,18 @@ fn main() -> io::Result<()> {
                     task::spawn_local(async move { server.serve_connection(stream).await });
                 }
                 // Only that connection failed.
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                Err(e) if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                ) => {}
                 Err(e) => return Err(e),
             }
         }
     });
-    // Accepting failed, but the open connections still finish their calls.
+    // Accepting failed: shut the open connections down gracefully.
+    shutdown.trigger();
     runtime.block_on(connections);
     accepting
 }
@@ -363,8 +374,10 @@ async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
 `Server::serve_connection` shuts its connection down the same way, within
 the future it returns, applying the server's grace period itself. Stop
 accepting when the `Shutdown` is triggered (await `Shutdown::triggered`),
-then wait for the connections to close. The `clean-shutdown` example runs a
-single-threaded server this way.
+then wait for the connections to close. Serve the connections still
+waiting to be accepted too: their clients may have sent calls already, and
+closing the listener resets them unanswered. The `clean-shutdown` example
+runs a single-threaded server this way.
 
 A client can also close its connection without losing work: let its calls
 finish, drop every clone of its client and transport, then await the

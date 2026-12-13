@@ -5,6 +5,7 @@ use thiserror::Error;
 // the chain (such as anyhow's `{:#}`) print each message once.
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TransportError {
     #[error("IO error")]
     Io(#[from] std::io::Error),

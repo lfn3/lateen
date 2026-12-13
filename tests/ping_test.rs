@@ -603,3 +603,52 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
         .unwrap();
     assert_eq!(small, vec![0; 16]);
 }
+
+/// A hand-written dispatcher that answers every call with `ShuttingDown`.
+mod claims_shutdown {
+    use rpc::{ServiceDispatcher, WireResponse};
+
+    pub struct Dispatcher;
+
+    impl ServiceDispatcher for Dispatcher {
+        fn service_name(&self) -> &'static str {
+            "ClaimsShutdown"
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            _method: &'a str,
+            _payload: &'a [u8],
+        ) -> rpc::BoxFuture<'a, WireResponse> {
+            Box::pin(async { WireResponse::ShuttingDown })
+        }
+    }
+}
+
+/// Only the server refuses calls. A handler that returns `ShuttingDown` has
+/// run, so its caller gets a protocol error, not one saying the call did not
+/// run and is safe to retry.
+#[tokio::test]
+async fn a_handler_cannot_claim_the_server_is_shutting_down() {
+    use rpc::{Transport, WireResponse};
+
+    let expected = "ClaimsShutdown.m returned ShuttingDown, which only the server may send";
+    let in_memory = InMemoryTransport::builder()
+        .register(claims_shutdown::Dispatcher)
+        .build();
+    let resp = in_memory.call("ClaimsShutdown", "m", Vec::new()).await;
+    assert!(
+        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
+        "got {resp:?}"
+    );
+
+    let port = start_server_with(Server::new().register(claims_shutdown::Dispatcher)).await;
+    let tcp = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let resp = tcp.call("ClaimsShutdown", "m", Vec::new()).await;
+    assert!(
+        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
+        "got {resp:?}"
+    );
+}
