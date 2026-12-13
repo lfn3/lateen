@@ -23,6 +23,7 @@ TCP or, for tests, entirely in memory.
 - [Implementing the server side](#implementing-the-server-side)
 - [Calling it in memory](#calling-it-in-memory)
 - [Running over TCP](#running-over-tcp)
+- [Choosing where it runs](#choosing-where-it-runs)
 - [Handling errors](#handling-errors)
 - [Making concurrent calls](#making-concurrent-calls)
 - [Several services on one server](#several-services-on-one-server)
@@ -223,6 +224,60 @@ async fn copy_key<T: Transport>(
 }
 ```
 
+## Choosing where it runs
+
+`Server::serve` and `TcpTransport::connect` spawn tasks onto the current
+tokio runtime: the server spawns one per connection and one per request,
+and the client one per connection to send requests and read replies. To
+decide yourself where that work runs, for example to keep a server on one
+thread pinned to a core, use the versions that spawn nothing:
+
+- `Server::serve_connection` serves one connection. Every request on it is
+  handled within the future it returns.
+- `TcpTransport::from_stream` returns the transport together with a driver
+  future. Calls only make progress while the driver is being polled.
+
+This server runs on a single thread, with one local task per connection:
+
+```rust
+use rpc::Server;
+use std::rc::Rc;
+use tokio::{net::TcpListener, runtime, task};
+
+fn main() -> std::io::Result<()> {
+    // Pin this thread to a core here if you need to.
+    let runtime = runtime::Builder::new_current_thread().enable_all().build()?;
+    task::LocalSet::new().block_on(&runtime, async {
+        let server = Rc::new(
+            Server::new().register(KvStoreDispatcher::new(MemoryKv::default())),
+        );
+        let listener = TcpListener::bind("127.0.0.1:9000").await?;
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let server = Rc::clone(&server);
+            task::spawn_local(async move { server.serve_connection(stream).await });
+        }
+    })
+}
+```
+
+On the client, poll the driver alongside the calls, or spawn it wherever
+suits you:
+
+```rust
+use rpc::TcpTransport;
+use tokio::net::TcpStream;
+
+async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
+    let client = KvStoreClient::new(transport);
+    tokio::select! {
+        count = client.count() => Ok(count?),
+        () = driver => Err("connection closed".into()),
+    }
+}
+```
+
 ## Handling errors
 
 Every client method returns `Result<T, rpc::CallError<E>>`, where `E` is the
@@ -278,8 +333,9 @@ Reconnect by calling `TcpTransport::connect` again.
 
 Clients are cheap to clone, and clones share their transport. Over TCP that
 means one connection: each call is tagged with an ID, so many calls can be in
-flight at once and replies can come back in any order. The server runs each
-request in its own task, so a slow call does not hold up the others.
+flight at once and replies can come back in any order. The server handles a
+connection's requests concurrently, so a slow call does not hold up the
+others; `Server::serve` also gives each request its own task.
 
 ```rust
 use tokio::task::JoinSet;
@@ -376,7 +432,9 @@ impl<T: Transport> Transport for Timed<T> {
 To carry calls over something other than TCP, implement `RpcSink` (send a
 request frame) and `RpcSource` (receive a response frame) for your channel and
 pass them to `MultiplexedTransport::new`, which handles call IDs and matching
-replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
+replies to callers. `MultiplexedTransport::with_driver` does the same without
+spawning, returning the driver for you to run. `TcpTransport` is
+`MultiplexedTransport<TcpSink>`.
 
 ## Rules for `#[rpc]` traits
 

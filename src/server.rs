@@ -4,17 +4,29 @@ use crate::{
     framing::{read_frame, write_frame},
     transport::ServiceDispatcher,
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{collections::HashMap, sync::Arc};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
 
-type Dispatchers = Arc<HashMap<String, Box<dyn ServiceDispatcher>>>;
+type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 
-/// Listens for TCP connections and dispatches incoming RPC calls to registered
-/// [`ServiceDispatcher`]s.
+/// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
 ///
 /// Multiple services can be registered; they are routed by the service name
-/// embedded in each request frame. Requests on a single connection are handled
-/// concurrently (one task per in-flight request).
+/// embedded in each request frame.
+///
+/// There are two ways to run it:
+///
+/// - [`serve`](Self::serve) and [`serve_listener`](Self::serve_listener)
+///   accept TCP connections and spawn tasks onto the current tokio runtime:
+///   one per connection and one per in-flight request.
+/// - [`serve_connection`](Self::serve_connection) serves a single
+///   connection without spawning anything, so the caller decides where and
+///   how it runs.
 ///
 /// # Example
 /// ```rust,ignore
@@ -24,7 +36,7 @@ type Dispatchers = Arc<HashMap<String, Box<dyn ServiceDispatcher>>>;
 ///     .await?;
 /// ```
 pub struct Server {
-    dispatchers: HashMap<String, Box<dyn ServiceDispatcher>>,
+    dispatchers: Dispatchers,
 }
 
 impl Default for Server {
@@ -47,6 +59,9 @@ impl Server {
     }
 
     /// Binds `addr` and serves connections on it until accepting fails.
+    ///
+    /// Spawns a task per connection and per in-flight request onto the
+    /// current tokio runtime.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> std::io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
@@ -54,65 +69,131 @@ impl Server {
     /// Serves connections on a listener that is already bound.
     ///
     /// Useful when the caller needs the address before the server starts, for
-    /// example after binding port 0 to get a free port from the OS.
+    /// example after binding port 0 to get a free port from the OS. Spawns
+    /// tasks as [`serve`](Self::serve) does.
     pub async fn serve_listener(self, listener: TcpListener) -> std::io::Result<()> {
-        let dispatchers: Dispatchers = Arc::new(self.dispatchers);
+        let dispatchers = Arc::new(self.dispatchers);
 
         loop {
             let (stream, _peer) = listener.accept().await?;
-            let dispatchers = Arc::clone(&dispatchers);
-            tokio::spawn(handle_connection(stream, dispatchers));
+            tokio::spawn(serve_spawning(stream, Arc::clone(&dispatchers)));
+        }
+    }
+
+    /// Serves a single connection on the current task, without spawning.
+    ///
+    /// Requests on the connection are handled concurrently, but all within
+    /// the returned future, so they run on whichever thread polls it. A
+    /// handler that blocks or computes for a long time holds up the other
+    /// requests on the connection.
+    ///
+    /// Completes when the client closes the connection or reading from it
+    /// fails, once the requests already received have been answered.
+    pub async fn serve_connection<IO>(&self, io: IO)
+    where
+        IO: AsyncRead + AsyncWrite,
+    {
+        let (reader, writer) = tokio::io::split(io);
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+
+        tokio::join!(
+            read_requests(reader, move |frame| {
+                let _ = req_tx.send(frame);
+            }),
+            run_requests(&self.dispatchers, req_rx, resp_tx),
+            write_responses(writer, resp_rx),
+        );
+    }
+}
+
+/// Serves one connection, spawning a task per request so that requests on
+/// one connection can run in parallel on a multithreaded runtime.
+async fn serve_spawning(stream: TcpStream, dispatchers: Arc<Dispatchers>) {
+    let (reader, writer) = stream.into_split();
+    let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+
+    let spawn_request = move |frame| {
+        let dispatchers = Arc::clone(&dispatchers);
+        let resp_tx = resp_tx.clone();
+        tokio::spawn(async move {
+            if let Some(bytes) = respond(&dispatchers, frame).await {
+                let _ = resp_tx.send(bytes);
+            }
+        });
+    };
+
+    tokio::join!(
+        read_requests(reader, spawn_request),
+        write_responses(writer, resp_rx),
+    );
+}
+
+/// Reads request frames until the connection closes or fails, passing each
+/// to `on_request`. Frames that do not decode are skipped.
+async fn read_requests(
+    mut reader: impl AsyncRead + Unpin,
+    mut on_request: impl FnMut(RequestFrame),
+) {
+    while let Ok(raw) = read_frame(&mut reader).await {
+        if let Ok(frame) = postcard::from_bytes(&raw) {
+            on_request(frame);
         }
     }
 }
 
-async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
-    let (mut read_half, write_half) = stream.into_split();
-
-    // A channel lets spawned per-request tasks send responses without
-    // coordinating on a shared write lock.
-    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-
-    // Writer task
-    tokio::spawn(async move {
-        let mut wh = write_half;
-        while let Some(bytes) = resp_rx.recv().await {
-            if write_frame(&mut wh, &bytes).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Read loop — spawns one task per in-flight request.
+/// Answers requests as they arrive, polling every in-flight one within this
+/// future, until `requests` closes and all of them are answered.
+async fn run_requests(
+    dispatchers: &Dispatchers,
+    mut requests: UnboundedReceiver<RequestFrame>,
+    responses: UnboundedSender<Vec<u8>>,
+) {
+    let mut in_flight = FuturesUnordered::new();
     loop {
-        let raw = match read_frame(&mut read_half).await {
-            Ok(b) => b,
-            Err(_) => break,
-        };
-
-        let frame: RequestFrame = match postcard::from_bytes(&raw) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-
-        let dispatchers = Arc::clone(&dispatchers);
-        let resp_tx = resp_tx.clone();
-
-        tokio::spawn(async move {
-            let id = frame.id;
-            let wire_response = if let Some(dispatcher) = dispatchers.get(frame.service.as_str()) {
-                dispatcher.dispatch(&frame.method, &frame.payload).await
-            } else {
-                WireResponse::ProtocolError(format!("unknown service: {}", frame.service))
-            };
-
-            let response_frame = ResponseFrame {
-                id,
-                payload: wire_response,
-            };
-            if let Ok(bytes) = postcard::to_allocvec(&response_frame) {
-                let _ = resp_tx.send(bytes);
-            }
-        });
+        tokio::select! {
+            biased;
+            Some(response) = in_flight.next() => send_response(&responses, response),
+            request = requests.recv() => match request {
+                Some(frame) => in_flight.push(respond(dispatchers, frame)),
+                None => break,
+            },
+        }
     }
+    while let Some(response) = in_flight.next().await {
+        send_response(&responses, response);
+    }
+}
+
+fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>) {
+    if let Some(bytes) = response {
+        let _ = responses.send(bytes);
+    }
+}
+
+/// Writes encoded response frames until every sender is gone or writing
+/// fails.
+async fn write_responses(
+    mut writer: impl AsyncWrite + Unpin,
+    mut responses: UnboundedReceiver<Vec<u8>>,
+) {
+    while let Some(bytes) = responses.recv().await {
+        if write_frame(&mut writer, &bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Dispatches one request and encodes the response frame, or returns `None`
+/// if the response cannot be encoded.
+async fn respond(dispatchers: &Dispatchers, frame: RequestFrame) -> Option<Vec<u8>> {
+    let payload = match dispatchers.get(frame.service.as_str()) {
+        Some(dispatcher) => dispatcher.dispatch(&frame.method, &frame.payload).await,
+        None => WireResponse::ProtocolError(format!("unknown service: {}", frame.service)),
+    };
+    let response = ResponseFrame {
+        id: frame.id,
+        payload,
+    };
+    postcard::to_allocvec(&response).ok()
 }
