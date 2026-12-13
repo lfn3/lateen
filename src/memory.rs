@@ -62,6 +62,9 @@ impl Transport for InMemoryTransport {
                 "unknown service: {service}"
             )));
         };
-        Ok(dispatcher.dispatch(method, &payload).await)
+        Ok(dispatcher
+            .dispatch(method, &payload)
+            .await
+            .into_handler_reply(service, method))
     }
 }

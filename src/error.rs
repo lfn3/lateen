@@ -5,6 +5,7 @@ use thiserror::Error;
 // the chain (such as anyhow's `{:#}`) print each message once.
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TransportError {
     #[error("IO error")]
     Io(#[from] std::io::Error),
@@ -12,6 +13,10 @@ pub enum TransportError {
     Serialization(#[from] postcard::Error),
     #[error("connection closed")]
     ConnectionClosed,
+    /// The server is shutting down, so the call was not run. Retrying it on a
+    /// new connection is safe.
+    #[error("server shutting down; the call was not run")]
+    ShuttingDown,
     #[error("channel send error")]
     SendError,
     /// A thread panicked while holding an internal lock, so the transport's
