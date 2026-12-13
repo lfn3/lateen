@@ -132,7 +132,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
     let client_methods = methods
         .iter()
         .map(|m| gen_client_method(m, &service_name_lit));
-    let dispatch_arms = methods.iter().map(gen_dispatch_arm);
+    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, trait_ident));
 
     Ok(quote! {
         // Handler trait — user implements this for the server side.
@@ -245,7 +245,7 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
     }
 }
 
-fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
+fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
     let resp_ty = m.resp_type;
@@ -253,6 +253,11 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
     // Synchronous handler methods return the Result directly; only async
     // ones produce a future to await.
     let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
+    // Call through the handler trait rather than with method syntax on the
+    // `Arc<H>`: method syntax would pick any same-named method that `Arc`
+    // itself has (`clone`, `as_ref`) or that a trait in scope at the
+    // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
+    let method_path = quote! { <H as #trait_ident>::#method_ident };
 
     let (deserialize, call) = match m.req_type {
         Some(req_ty) => (
@@ -264,9 +269,9 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>) -> TokenStream2 {
                     }
                 };
             },
-            quote! { handler.#method_ident(req) #await_ },
+            quote! { #method_path(&*handler, req) #await_ },
         ),
-        None => (quote! {}, quote! { handler.#method_ident() #await_ }),
+        None => (quote! {}, quote! { #method_path(&*handler) #await_ }),
     };
 
     quote! {

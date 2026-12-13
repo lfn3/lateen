@@ -67,18 +67,17 @@ async fn sync_methods_in_memory() {
 
 #[tokio::test]
 async fn sync_methods_over_tcp() {
+    // Keep the listener and hand it to the server, so no other process can
+    // take the port between finding it and serving on it. Connections made
+    // before the server task first runs wait in the listener's backlog.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let addr = listener.local_addr().unwrap();
 
     let server = Server::new().register(CounterDispatcher::new(MemCounter::default()));
     tokio::spawn(async move {
-        server.serve(format!("127.0.0.1:{port}")).await.unwrap();
+        server.serve_listener(listener).await.unwrap();
     });
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
-        .await
-        .unwrap();
+    let transport = TcpTransport::connect(addr).await.unwrap();
     exercise(CounterClient::new(transport)).await;
 }
