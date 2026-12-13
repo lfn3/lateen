@@ -1,6 +1,7 @@
 use rpc::{CallError, Server, TcpTransport, rpc};
 use std::time::Duration;
 use tokio::{
+    io::BufStream,
     net::{TcpListener, TcpStream},
     runtime::Handle,
     sync::watch,
@@ -64,4 +65,31 @@ async fn server_and_client_run_on_one_task() {
     })
     .await
     .expect("calls or shutdown hung");
+}
+
+/// `serve_connection` flushes its writer, so a connection wrapped in a
+/// buffer still gets its responses.
+#[tokio::test(flavor = "current_thread")]
+async fn serve_connection_flushes_a_buffered_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new().register(GateDispatcher::new(WatchGate(watch::Sender::new(0))));
+
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        server.serve_connection(BufStream::new(stream)).await;
+    };
+
+    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+    let calls = async move {
+        let client = GateClient::new(transport);
+        client.open(3).await.unwrap();
+        assert_eq!(client.wait().await.unwrap(), 3);
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, driver, calls);
+    })
+    .await
+    .expect("responses stayed in the server's buffer");
 }
