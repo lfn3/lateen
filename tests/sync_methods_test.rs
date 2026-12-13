@@ -17,6 +17,45 @@ pub trait Counter {
     async fn add_later(&self, n: u32) -> Result<u32, String>;
 }
 
+/// Plain methods with each kind of return type that cannot fail.
+#[rpc]
+pub trait Gauge {
+    fn set(&self, n: u32);
+    fn get(&self) -> u32;
+    fn checked_get(&self) -> Result<u32, !>;
+}
+
+#[derive(Default)]
+struct MemGauge {
+    value: std::sync::atomic::AtomicU32,
+}
+
+impl Gauge for MemGauge {
+    fn set(&self, n: u32) {
+        self.value.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> u32 {
+        self.value.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn checked_get(&self) -> Result<u32, !> {
+        Ok(self.get())
+    }
+}
+
+#[tokio::test]
+async fn sync_methods_that_cannot_fail() {
+    let transport = InMemoryTransport::builder()
+        .register(GaugeDispatcher::new(MemGauge::default()))
+        .build();
+    let client = GaugeClient::new(transport);
+
+    client.set(7).await.unwrap();
+    assert_eq!(client.get().await.unwrap(), 7);
+    assert_eq!(client.checked_get().await.unwrap(), 7);
+}
+
 #[derive(Default)]
 struct MemCounter {
     total: Mutex<u32>,
