@@ -2,69 +2,13 @@
 // pull this file in through a hidden `include!` line, so the README can show
 // each step on its own while every example still compiles and runs.
 //
-// Keep this in step with the examples in src/lib.rs that define these items.
+// The key-value store itself is the one in examples/kv-store, so the docs and
+// that example cannot drift apart. Only helpers the doc examples need live here.
 
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Put {
-    pub key: String,
-    pub value: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Get {
-    pub key: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum KvError {
-    NotFound(String),
-}
-
-impl std::fmt::Display for KvError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            KvError::NotFound(key) => write!(f, "no value for key {key:?}"),
-        }
-    }
-}
-
-impl std::error::Error for KvError {}
-
-#[rpc::rpc]
-pub trait KvStore {
-    async fn put(&self, req: Put) -> Result<(), KvError>;
-    async fn get(&self, req: Get) -> Result<String, KvError>;
-    async fn count(&self) -> Result<usize, KvError>;
-}
-
-#[derive(Default)]
-pub struct MemoryKv {
-    map: Mutex<HashMap<String, String>>,
-}
-
-impl KvStore for MemoryKv {
-    async fn put(&self, req: Put) -> Result<(), KvError> {
-        self.map.lock().unwrap().insert(req.key, req.value);
-        Ok(())
-    }
-
-    async fn get(&self, req: Get) -> Result<String, KvError> {
-        self.map
-            .lock()
-            .unwrap()
-            .get(&req.key)
-            .cloned()
-            .ok_or(KvError::NotFound(req.key))
-    }
-
-    async fn count(&self) -> Result<usize, KvError> {
-        Ok(self.map.lock().unwrap().len())
-    }
-}
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/kv-store/src/kv.rs"
+));
 
 /// An in-memory transport serving a fresh `MemoryKv`, for examples that need
 /// to run a client without a network.

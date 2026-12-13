@@ -85,8 +85,8 @@ pub enum KvError {
     NotFound(String),
 }
 
-// Not required by #[rpc], but it lets `?` turn a CallError<KvError>
-// into a Box<dyn Error>, as the client examples below do.
+// Not required by #[rpc], but it lets `?` turn a CallError<KvError> into a
+// Box<dyn Error>, as the client examples below do.
 impl std::fmt::Display for KvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -105,8 +105,9 @@ Then describe the service as a trait:
 pub trait KvStore {
     async fn put(&self, req: Put) -> Result<(), KvError>;
     async fn get(&self, req: Get) -> Result<String, KvError>;
-    // A method can also take no request at all.
-    async fn count(&self) -> Result<usize, KvError>;
+    // A method can take no request, and one that cannot fail can return its
+    // value directly.
+    async fn count(&self) -> usize;
 }
 ```
 
@@ -121,11 +122,12 @@ pub trait KvStore {
 ## Implementing the server side
 
 Implement the trait on your own type. The dispatcher shares one instance of it
-across all requests, so keep state behind something like a `Mutex`.
+across all requests, so keep state behind something like a `Mutex`. This one
+is `tokio::sync::Mutex`, whose guard can be held across an `.await`.
 
 ```rust
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub struct MemoryKv {
@@ -134,29 +136,32 @@ pub struct MemoryKv {
 
 impl KvStore for MemoryKv {
     async fn put(&self, req: Put) -> Result<(), KvError> {
-        self.map.lock().unwrap().insert(req.key, req.value);
+        self.map.lock().await.insert(req.key, req.value);
         Ok(())
     }
 
     async fn get(&self, req: Get) -> Result<String, KvError> {
         self.map
             .lock()
-            .unwrap()
+            .await
             .get(&req.key)
             .cloned()
             .ok_or(KvError::NotFound(req.key))
     }
 
-    async fn count(&self) -> Result<usize, KvError> {
-        Ok(self.map.lock().unwrap().len())
+    async fn count(&self) -> usize {
+        self.map.lock().await.len()
     }
 }
 ```
 
 Handler futures must be `Send`, because the server runs them on a
-multithreaded runtime. In practice that means not holding a
-`std::sync::MutexGuard` across an `.await`; use `tokio::sync::Mutex` if you
-need to.
+multithreaded runtime. A `std::sync::Mutex` works too, as long as its guard
+is dropped before any `.await`.
+
+The service built up so far is the one in the
+[`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
+example, which the rest of the examples here also build against.
 
 ## Calling it in memory
 
