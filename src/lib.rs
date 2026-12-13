@@ -26,17 +26,21 @@
 //!
 //! ## Setup
 //!
-//! The crate is not on crates.io yet, so depend on it from git. The code that
-//! `#[rpc]` generates calls `serde` and `postcard` directly, so your crate needs
-//! both as dependencies, and it must keep the dependency named `rpc`.
+//! The crate is not on crates.io yet, so depend on it from git. You also need
+//! `serde` to derive `Serialize` and `Deserialize` for your messages. The code
+//! `#[rpc]` generates refers to this crate as `rpc`, so keep the dependency
+//! named `rpc`.
 //!
 //! ```toml
 //! [dependencies]
 //! rpc = { git = "https://github.com/lfn3/rust-messaging" }
 //! serde = { version = "1", features = ["derive"] }
-//! postcard = { version = "1", features = ["alloc"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
+//!
+//! The client and dispatcher that `#[rpc]` writes are thin wrappers around the
+//! functions in `rpc::codec`. To write them by hand instead, call those
+//! functions yourself; the `codec` module docs show how.
 //!
 //! ## Defining a service
 //!
@@ -304,7 +308,7 @@
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
 //! | `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, or could not decode the request. Usually means client and server were built from different versions of the trait. |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, could not decode the request, or could not encode its reply. Usually means client and server were built from different versions of the trait. |
 //! | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with
@@ -456,6 +460,7 @@
 // regenerate the README by running `cargo rdme`; CI runs `cargo rdme --check`,
 // which fails if the two differ.
 
+pub mod codec;
 pub mod error;
 pub mod frame;
 pub mod framing;
