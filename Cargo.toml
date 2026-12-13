@@ -3,8 +3,6 @@ members = [".", "rpc-macros"]
 resolver = "2"
 
 [workspace.package]
-# The never type (`!`), which #[rpc] puts in the code it generates for methods
-# that cannot fail, was stabilised in 1.100.
 rust-version = "1.100"
 
 # Lints shared by every crate in the workspace. Crates opt in with
