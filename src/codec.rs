@@ -6,10 +6,10 @@
 //! and neither needs to depend on postcard directly.
 //!
 //! - On the client, [`call`] (or [`call_infallible`] for a method that cannot
-//!   fail) encodes the request, sends it over a [`Transport`] and decodes the
-//!   reply. [`encode_request`] and [`decode_response`] are the two halves, for
-//!   a client that sends the payload itself. [`fire_and_forget`] sends a
-//!   request that gets no reply.
+//!   fail) encodes the request as a [`Call`]. Awaiting the `Call` sends it over
+//!   a [`Transport`] and decodes the reply, and [`Call::fire_and_forget`]
+//!   sends it with no reply wanted. [`encode_request`] and [`decode_response`]
+//!   are the two halves, for a client that sends the payload itself.
 //! - On the server, a [`ServiceDispatcher`](crate::ServiceDispatcher) decodes
 //!   the request with [`decode_request`] and turns the handler's result into a
 //!   [`WireResponse`] with [`respond`] or [`respond_ok`]. [`reply_now`] wraps
@@ -34,9 +34,7 @@
 //!     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
 //!         let reply: Reply = match method {
 //!             "greet" => match codec::decode_request::<String>(payload) {
-//!                 Ok(name) => Box::pin(async move {
-//!                     Some(codec::respond_ok(&format!("hello, {name}")))
-//!                 }),
+//!                 Ok(name) => Box::pin(async move { codec::respond_ok(&format!("hello, {name}")) }),
 //!                 Err(response) => codec::reply_now(response),
 //!             },
 //!             other => codec::reply_now(WireResponse::ProtocolError(format!(
@@ -57,71 +55,105 @@
 //! # }
 //! ```
 
-use crate::{CallError, Reply, Transport, TransportError, WireResponse};
+use crate::{BoxFuture, CallError, Reply, Transport, TransportError, WireResponse};
 use serde::{Serialize, de::DeserializeOwned};
+use std::future::IntoFuture;
 
-/// Calls `service.method` with `req` and decodes the reply as `Resp`, or the
-/// handler's error as `E`.
-pub async fn call<T, Req, Resp, E>(
-    transport: &T,
+/// A request to one method. Awaiting it calls the method and returns the
+/// reply; [`fire_and_forget`](Self::fire_and_forget) sends it with no reply
+/// wanted instead.
+///
+/// The request is encoded when the `Call` is made. If that fails, the error
+/// comes from awaiting or sending it.
+#[must_use = "a Call does nothing until it is awaited or sent with fire_and_forget"]
+pub struct Call<'a, T, Resp, E> {
+    transport: &'a T,
+    service: &'static str,
+    method: &'static str,
+    payload: Result<Vec<u8>, postcard::Error>,
+    decode: fn(WireResponse) -> Result<Resp, CallError<E>>,
+}
+
+impl<T: Transport, Resp, E> Call<'_, T, Resp, E> {
+    /// Sends the request and returns once it is sent, without waiting for
+    /// the method to run. The server sends no reply.
+    ///
+    /// `Ok` means the request was sent, not that it ran: every error is
+    /// local. The request could not be encoded, or the transport could not
+    /// send it.
+    pub async fn fire_and_forget(self) -> Result<(), TransportError> {
+        let payload = self.payload?;
+        self.transport
+            .fire_and_forget(self.service, self.method, payload)
+            .await
+    }
+}
+
+/// Boxed, because the transport's future has no name to put in
+/// `IntoFuture::IntoFuture` on stable Rust.
+impl<'a, T: Transport, Resp: 'a, E: 'a> IntoFuture for Call<'a, T, Resp, E> {
+    type Output = Result<Resp, CallError<E>>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let payload = self.payload.map_err(CallError::Serialization)?;
+            let wire = self
+                .transport
+                .call(self.service, self.method, payload)
+                .await
+                .map_err(CallError::Transport)?;
+            (self.decode)(wire)
+        })
+    }
+}
+
+/// A [`Call`] to `service.method` with `req`, whose reply decodes as `Resp`,
+/// or the handler's error as `E`.
+pub fn call<'a, T, Req, Resp, E>(
+    transport: &'a T,
     service: &'static str,
     method: &'static str,
     req: Req,
-) -> Result<Resp, CallError<E>>
+) -> Call<'a, T, Resp, E>
 where
     T: Transport,
     Req: Serialize,
     Resp: DeserializeOwned,
     E: DeserializeOwned,
 {
-    let payload = encode_request(&req)?;
-    let wire = transport
-        .call(service, method, payload)
-        .await
-        .map_err(CallError::Transport)?;
-    decode_response(wire)
+    Call {
+        transport,
+        service,
+        method,
+        payload: postcard::to_allocvec(&req),
+        decode: decode_response::<Resp, E>,
+    }
 }
 
 /// Like [`call`], for a method whose handler cannot fail.
 ///
 /// If the server replies with a service error anyway, which means it was built
-/// from a different version of the service, this returns
+/// from a different version of the service, the call returns
 /// [`CallError::Protocol`].
-pub async fn call_infallible<T, Req, Resp>(
-    transport: &T,
+pub fn call_infallible<'a, T, Req, Resp>(
+    transport: &'a T,
     service: &'static str,
     method: &'static str,
     req: Req,
-) -> Result<Resp, CallError<!>>
+) -> Call<'a, T, Resp, !>
 where
     T: Transport,
     Req: Serialize,
     Resp: DeserializeOwned,
 {
-    let payload = encode_request(&req)?;
-    let wire = transport
-        .call(service, method, payload)
-        .await
-        .map_err(CallError::Transport)?;
-    decode_infallible_response(wire)
-}
-
-/// Sends `service.method` with `req`, fire-and-forget: it gets no reply.
-///
-/// Every error is local: the request could not be encoded, or the transport
-/// could not send it.
-pub async fn fire_and_forget<T, Req>(
-    transport: &T,
-    service: &'static str,
-    method: &'static str,
-    req: Req,
-) -> Result<(), TransportError>
-where
-    T: Transport,
-    Req: Serialize,
-{
-    let payload = postcard::to_allocvec(&req)?;
-    transport.fire_and_forget(service, method, payload).await
+    Call {
+        transport,
+        service,
+        method,
+        payload: postcard::to_allocvec(&req),
+        decode: decode_infallible_response::<Resp>,
+    }
 }
 
 /// Encodes a request as the payload to pass to [`Transport::call`].
@@ -177,7 +209,7 @@ where
 
 /// A [`Reply`] that is already done, with `response`.
 pub fn reply_now(response: WireResponse) -> Reply {
-    Box::pin(std::future::ready(Some(response)))
+    Box::pin(std::future::ready(response))
 }
 
 /// Turns a handler's result into the reply to send: `Ok` becomes

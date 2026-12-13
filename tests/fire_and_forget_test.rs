@@ -1,40 +1,37 @@
-//! Fire-and-forget calls: a method marked `#[fire_and_forget]` gets no reply.
+//! Fire-and-forget calls: any method sent with `.fire_and_forget()` gets no
+//! reply.
 
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use rpc::{
-    CallError, InMemoryTransport, Server, TcpTransport, Transport, TransportError, WireResponse,
+    CallError, InMemoryTransport, Server, TcpTransport, Transport, TransportError,
     frame::{RequestFrame, ResponseFrame},
     framing::{read_frame, write_frame},
     rpc,
 };
-use std::{future::Future, time::Duration};
+use std::{future::IntoFuture, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
 
 /// Bounds every await so a regression fails the test rather than hanging it.
-async fn within<F: Future>(f: F) -> F::Output {
+async fn within<F: IntoFuture>(f: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(5), f)
         .await
         .expect("timed out")
 }
 
-// ── A generated service with fire-and-forget methods ──────────────────────────
+// ── A generated service ───────────────────────────────────────────────────────
 
 #[rpc]
 pub trait Notes {
-    #[fire_and_forget]
     async fn note(&self, text: String);
-    #[fire_and_forget]
-    fn note_sync(&self, text: String) -> ();
-    /// A call, unlike `note`, though it also returns nothing.
-    async fn wait_note(&self, text: String);
+    fn note_sync(&self, text: String);
     async fn ping(&self) -> u32;
 }
 
-/// Forwards every note to the test.
+/// Forwards every note, and every ping, to the test.
 struct Forward(mpsc::UnboundedSender<String>);
 
 impl Notes for Forward {
@@ -46,11 +43,8 @@ impl Notes for Forward {
         let _ = self.0.send(format!("sync {text}"));
     }
 
-    async fn wait_note(&self, text: String) {
-        let _ = self.0.send(format!("waited {text}"));
-    }
-
     async fn ping(&self) -> u32 {
+        let _ = self.0.send("ping".into());
         7
     }
 }
@@ -78,13 +72,21 @@ async fn reaches_its_handler_in_memory() {
         .build();
     let client = NotesClient::new(transport);
 
-    let sent: Result<(), TransportError> = client.note("hello".into()).await;
+    let sent: Result<(), TransportError> = client.note("hello".into()).fire_and_forget().await;
     sent.unwrap();
-    // In memory, the handler has run by the time the client method returns.
+    // In memory, the handler has run by the time it returns.
     assert_eq!(rx.try_recv().unwrap(), "hello");
 
-    client.note_sync("there".into()).await.unwrap();
+    client
+        .note_sync("there".into())
+        .fire_and_forget()
+        .await
+        .unwrap();
     assert_eq!(rx.try_recv().unwrap(), "sync there");
+
+    // A method with a reply can be sent without waiting for it too.
+    client.ping().fire_and_forget().await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), "ping");
 }
 
 #[tokio::test]
@@ -92,20 +94,28 @@ async fn reaches_its_handler_over_tcp() {
     let (server, mut rx) = notes_server();
     let client = NotesClient::new(TcpTransport::connect(serve(server).await).await.unwrap());
 
-    client.note("hello".into()).await.unwrap();
+    client.note("hello".into()).fire_and_forget().await.unwrap();
     assert_eq!(within(rx.recv()).await.unwrap(), "hello");
 
-    client.note_sync("there".into()).await.unwrap();
+    client
+        .note_sync("there".into())
+        .fire_and_forget()
+        .await
+        .unwrap();
     assert_eq!(within(rx.recv()).await.unwrap(), "sync there");
 
-    // Without the attribute, a method returning nothing is a call.
-    let waited: Result<(), CallError<!>> = client.wait_note("now".into()).await;
+    client.ping().fire_and_forget().await.unwrap();
+    assert_eq!(within(rx.recv()).await.unwrap(), "ping");
+
+    // Awaited instead, the same method is a call that returns once it has run.
+    let waited: Result<(), CallError<!>> = client.note("now".into()).await;
     waited.unwrap();
-    assert_eq!(rx.try_recv().unwrap(), "waited now");
+    assert_eq!(rx.try_recv().unwrap(), "now");
 }
 
-/// A fire-and-forget request gets no response frame: the next frame the
-/// server writes answers the call sent after it.
+/// A fire-and-forget request gets no response frame, even from a method
+/// that has a reply: the next frame the server writes answers the call sent
+/// after it.
 #[tokio::test]
 async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
@@ -123,6 +133,7 @@ async fn gets_no_response_over_tcp() {
     let text = postcard::to_allocvec("hi").unwrap();
     for request in [
         frame(None, "Notes", "note", text),
+        frame(None, "Notes", "ping", Vec::new()),
         // Ones the server cannot route are dropped too.
         frame(None, "Nowhere", "note", Vec::new()),
         frame(None, "Notes", "nothing", Vec::new()),
@@ -137,43 +148,23 @@ async fn gets_no_response_over_tcp() {
     let raw = within(read_frame(&mut stream)).await.unwrap();
     let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
     assert_eq!(response.id, 3);
-    assert_eq!(within(rx.recv()).await.unwrap(), "hi");
+    // Handlers run concurrently, so in any order. The call pings too.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(within(rx.recv()).await.unwrap());
+    }
+    seen.sort();
+    assert_eq!(seen, ["hi", "ping", "ping"]);
 }
 
 /// One to an unknown service is dropped in memory too.
 #[tokio::test]
-async fn unroutable_cast_is_dropped_in_memory() {
+async fn unroutable_is_dropped_in_memory() {
     let transport = InMemoryTransport::builder().build();
     transport
         .fire_and_forget("Nowhere", "note", Vec::new())
         .await
         .unwrap();
-}
-
-/// A client that thinks a fire-and-forget method is a call gets a protocol
-/// error, not a hang.
-#[tokio::test]
-async fn calling_a_fire_and_forget_method_is_a_protocol_error() {
-    let expected = "Notes.note is fire-and-forget, which sends no reply";
-    let payload = postcard::to_allocvec("x").unwrap();
-
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let in_memory = InMemoryTransport::builder()
-        .register(NotesDispatcher::new(Forward(tx)))
-        .build();
-    let resp = in_memory.call("Notes", "note", payload.clone()).await;
-    assert!(
-        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
-        "got {resp:?}"
-    );
-
-    let (server, _rx) = notes_server();
-    let tcp = TcpTransport::connect(serve(server).await).await.unwrap();
-    let resp = within(tcp.call("Notes", "note", payload)).await;
-    assert!(
-        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
-        "got {resp:?}"
-    );
 }
 
 /// Once the connection has closed, a fire-and-forget call fails at once
@@ -205,7 +196,11 @@ async fn fails_after_the_connection_closes() {
     })
     .await;
 
-    let err = client.note("late".into()).await.unwrap_err();
+    let err = client
+        .note("late".into())
+        .fire_and_forget()
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, TransportError::ConnectionClosed),
         "got {err:?}"
@@ -216,10 +211,8 @@ async fn fails_after_the_connection_closes() {
 
 #[rpc]
 pub trait Inbox {
-    #[fire_and_forget]
-    async fn tell(&self, n: u32);
     /// Returns how many messages the worker has handled, this one included.
-    async fn ask(&self, n: u32) -> u32;
+    async fn push(&self, n: u32) -> u32;
 }
 
 /// Queues each request for one worker while admitting it, as an actor's
@@ -231,7 +224,7 @@ mod mailbox {
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, oneshot};
 
-    type Letter = (u32, Option<oneshot::Sender<u32>>);
+    type Letter = (u32, oneshot::Sender<u32>);
 
     pub struct Mailbox(mpsc::Sender<Letter>);
 
@@ -250,9 +243,7 @@ mod mailbox {
                     seen.push(n);
                     seen.len() as u32
                 };
-                if let Some(reply) = reply {
-                    let _ = reply.send(count);
-                }
+                let _ = reply.send(count);
             }
         });
         (Mailbox(tx), seen)
@@ -266,29 +257,22 @@ mod mailbox {
         #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
         fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
             Box::pin(async move {
+                if method != "push" {
+                    let unknown = WireResponse::ProtocolError(format!("unknown: {method}"));
+                    return codec::reply_now(unknown);
+                }
                 let n: u32 = match codec::decode_request(payload) {
                     Ok(n) => n,
                     Err(response) => return codec::reply_now(response),
                 };
-                let reply: Reply = match method {
-                    "tell" => {
-                        let _ = self.0.send((n, None)).await;
-                        Box::pin(async { None })
+                let (tx, rx) = oneshot::channel();
+                let _ = self.0.send((n, tx)).await;
+                let reply: Reply = Box::pin(async move {
+                    match rx.await {
+                        Ok(count) => codec::respond_ok(&count),
+                        Err(_) => WireResponse::ProtocolError("worker stopped".into()),
                     }
-                    "ask" => {
-                        let (tx, rx) = oneshot::channel();
-                        let _ = self.0.send((n, Some(tx))).await;
-                        Box::pin(async move {
-                            Some(match rx.await {
-                                Ok(count) => codec::respond_ok(&count),
-                                Err(_) => WireResponse::ProtocolError("worker stopped".into()),
-                            })
-                        })
-                    }
-                    other => {
-                        codec::reply_now(WireResponse::ProtocolError(format!("unknown: {other}")))
-                    }
-                };
+                });
                 reply
             })
         }
@@ -297,8 +281,8 @@ mod mailbox {
 
 #[derive(Debug, Clone, DefaultGenerator)]
 enum Op {
-    Tell(u32),
-    Ask(u32),
+    FireAndForget(u32),
+    Call(u32),
 }
 
 #[derive(Debug, Clone, Copy, DefaultGenerator)]
@@ -308,21 +292,21 @@ enum Via {
     ServeConnection,
 }
 
-/// Sends `ops` in order from one client, then checks the worker saw them in
-/// that order. Each `ask` also checks that every message sent before it,
-/// fire-and-forget ones included, was handled first.
+/// Sends `ops` in order from one client, and returns the numbers sent. Each
+/// call also checks that every message sent before it, fire-and-forget ones
+/// included, was handled first.
 async fn run_in_order<T: Transport>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32> {
     for (i, op) in ops.iter().enumerate() {
         match *op {
-            Op::Tell(n) => client.tell(n).await.unwrap(),
-            Op::Ask(n) => assert_eq!(client.ask(n).await.unwrap(), i as u32 + 1),
+            Op::FireAndForget(n) => client.push(n).fire_and_forget().await.unwrap(),
+            Op::Call(n) => assert_eq!(client.push(n).await.unwrap(), i as u32 + 1),
         }
     }
-    let flushed = client.ask(u32::MAX).await.unwrap();
+    let flushed = client.push(u32::MAX).await.unwrap();
     assert_eq!(flushed, ops.len() as u32 + 1);
     ops.iter()
         .map(|op| match *op {
-            Op::Tell(n) | Op::Ask(n) => n,
+            Op::FireAndForget(n) | Op::Call(n) => n,
         })
         .chain([u32::MAX])
         .collect()
@@ -359,10 +343,9 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
 }
 
 /// Fire-and-forget calls and calls interleaved on one connection reach a
-/// dispatcher that
-/// queues while admitting in the order they were sent, whichever way the
-/// connection is served. Multithreaded, so requests the server does not keep
-/// in order can overtake.
+/// dispatcher that queues while admitting in the order they were sent,
+/// whichever way the connection is served. Multithreaded, so requests the
+/// server does not keep in order can overtake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[hegel::test]
 async fn interleaved_with_calls_keeps_order(tc: TestCase) {
@@ -374,7 +357,7 @@ async fn interleaved_with_calls_keeps_order(tc: TestCase) {
 /// Many fire-and-forget calls in a row keep their order over TCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_in_a_row_keep_their_order() {
-    let ops: Vec<Op> = (0..1000).map(Op::Tell).collect();
+    let ops: Vec<Op> = (0..1000).map(Op::FireAndForget).collect();
     check_in_order(Via::Serve, ops.clone()).await;
     check_in_order(Via::ServeConnection, ops).await;
 }

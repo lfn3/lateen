@@ -625,7 +625,7 @@ mod drop_panics {
                 None => {
                     let reply: Reply = Box::pin(PanicOnDrop {
                         panic_in_poll: method == "panic_in_poll",
-                        output: Some(Some(ok())),
+                        output: Some(ok()),
                     });
                     Box::pin(std::future::ready(reply))
                 }

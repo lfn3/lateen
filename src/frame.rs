@@ -60,20 +60,14 @@ pub enum WireResponse {
 }
 
 impl WireResponse {
-    /// The response to send a call, given its dispatcher's reply. `None`
-    /// means the method is fire-and-forget, so client and server disagree
-    /// about it.
-    /// `ShuttingDown` would tell the caller its call did not run, and so was
-    /// safe to retry, after it had.
-    pub(crate) fn handler_reply(reply: Option<Self>, service: &str, method: &str) -> Self {
-        match reply {
-            None => Self::ProtocolError(format!(
-                "{service}.{method} is fire-and-forget, which sends no reply"
-            )),
-            Some(Self::ShuttingDown) => Self::ProtocolError(format!(
+    /// Checks a response a dispatcher returned. `ShuttingDown` would tell the
+    /// caller its call did not run, and so was safe to retry, after it had.
+    pub(crate) fn into_handler_reply(self, service: &str, method: &str) -> Self {
+        match self {
+            Self::ShuttingDown => Self::ProtocolError(format!(
                 "{service}.{method} returned ShuttingDown, which only the server may send"
             )),
-            Some(other) => other,
+            other => other,
         }
     }
 }

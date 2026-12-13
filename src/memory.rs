@@ -63,7 +63,7 @@ impl Transport for InMemoryTransport {
             )));
         };
         let reply = dispatcher.dispatch(method, &payload).await.await;
-        Ok(WireResponse::handler_reply(reply, service, method))
+        Ok(reply.into_handler_reply(service, method))
     }
 
     /// Runs the handler before returning, so fire-and-forget calls from one

@@ -9,7 +9,7 @@ use rpc::{
     rpc,
 };
 use std::{
-    future::Future,
+    future::IntoFuture,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::SeqCst},
@@ -107,7 +107,7 @@ async fn until(mut done: impl FnMut() -> bool) {
     .await;
 }
 
-async fn within<T>(f: impl Future<Output = T>) -> T {
+async fn within<T>(f: impl IntoFuture<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), f)
         .await
         .expect("timed out")

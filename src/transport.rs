@@ -57,9 +57,8 @@ pub trait RpcSource: Send + 'static {
     fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
 }
 
-/// Runs a request to completion. Its output is the response to send, or
-/// `None` if the method is fire-and-forget and sends none.
-pub type Reply = BoxFuture<'static, Option<WireResponse>>;
+/// Runs a request to completion, producing its response.
+pub type Reply = BoxFuture<'static, WireResponse>;
 
 /// Routes an incoming request to the correct method on a concrete handler.
 ///
@@ -78,8 +77,7 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     /// single worker, enqueues them while admitting. One that doesn't can
     /// return its `Reply` at once.
     ///
-    /// The server sends the reply's response to a call, and discards it for
-    /// a fire-and-forget request. A reply of `None` to a call is answered
-    /// with a protocol error.
+    /// The server sends the response to a call, and discards it for a
+    /// fire-and-forget request.
     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply>;
 }

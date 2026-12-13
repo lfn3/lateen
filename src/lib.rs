@@ -85,7 +85,7 @@
 //! | --- | --- | --- |
 //! | `KvStore` (the trait itself) | server | Implement it to handle calls. |
 //! | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
-//! | `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
+//! | `KvStoreClient<T>` | client | Has one method per trait method, returning a `Call` to await, sent over transport `T`. |
 //!
 //! Handler futures must be `Send`, because the server runs them on a
 //! multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
@@ -341,7 +341,7 @@
 //!
 //! ## Handling errors
 //!
-//! Every client method returns `Result<T, rpc::CallError<E>>`, where `E` is the
+//! Awaiting a client method gives `Result<T, rpc::CallError<E>>`, where `E` is the
 //! error type from the trait. Your handler's `Err(e)` arrives as
 //! `CallError::Service(e)`; the other variants mean the call itself failed.
 //!
@@ -447,20 +447,21 @@
 //!
 //! ## Fire-and-forget calls
 //!
-//! Mark a method `#[fire_and_forget]` and it gets no reply: the client sends
-//! it and returns without waiting, and the server runs the handler and sends
-//! nothing back. This suits notifications and logging, where the caller has
-//! nothing to wait for. Such a method returns nothing.
+//! A client method returns an `rpc::Call`. Awaiting it calls the method and
+//! waits for the reply. To send it without waiting, call `fire_and_forget` on
+//! it instead: the client returns once the request is sent, and the server
+//! runs the handler but sends nothing back. This suits notifications and
+//! logging, where the caller has nothing to wait for. The caller decides,
+//! so any method can be sent either way.
 //!
 //! ```rust
 //! #[rpc::rpc]
 //! pub trait Audit {
-//!     #[fire_and_forget]
 //!     async fn record(&self, line: String);
 //! }
 //!
 //! async fn login<T: rpc::Transport>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError> {
-//!     audit.record("alice logged in".into()).await
+//!     audit.record("alice logged in".into()).fire_and_forget().await
 //! }
 //! # struct Stdout;
 //! # impl Audit for Stdout {
@@ -475,14 +476,12 @@
 //! # }
 //! ```
 //!
-//! The client method returns `Result<(), TransportError>`, and `Ok` means the
+//! `fire_and_forget` returns `Result<(), TransportError>`, and `Ok` means the
 //! request was sent, not that it ran. Its errors are all local: the argument
 //! could not be encoded, or the connection is closed or its server shutting
 //! down. The server drops a fire-and-forget request it cannot route, one
 //! whose argument does not decode, and one it reads after it starts shutting
-//! down, and no one hears if the handler panics. To know that a method ran,
-//! leave the attribute off: a method that returns nothing is then a call that
-//! returns once its handler has.
+//! down, and no one hears what the handler returns, or if it panics.
 //!
 //! The server starts handling a connection's requests, with or without a
 //! reply, in the order they were sent. The generated dispatcher then runs them
@@ -490,7 +489,11 @@
 //! either order, and so may one and the call after it. A hand-written
 //! `ServiceDispatcher` that queues requests for a single worker while
 //! admitting them keeps them in order (see `ServiceDispatcher::dispatch`).
-//! `InMemoryTransport` runs the handler before the client method returns.
+//! `InMemoryTransport` runs the handler before `fire_and_forget` returns.
+//!
+//! A `Call` is awaited through `IntoFuture`, so a function that takes
+//! `impl Future` needs `.into_future()` on it first. `tokio::join!` and
+//! `tokio::time::timeout` take it as it is.
 //!
 //! ## Several services on one server
 //!
@@ -597,11 +600,10 @@
 //!   `#[rpc]` reads the return type as written, so spell out both arguments of
 //!   `Result` (an alias such as `io::Result<T>` is rejected) and write the error
 //!   as `!` or `Infallible` for a method that cannot fail.
-//! - A method marked [`#[fire_and_forget]`](#fire-and-forget-calls) gets no
-//!   reply, and returns nothing.
 //! - A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
 //!   that never wait: the server calls it directly, on the task handling the
-//!   request, so it should not block. The client method is `async` either way.
+//!   request, so it should not block. The client method returns a `Call`
+//!   either way.
 //! - The argument, `T` and `E` must all implement `Serialize` and
 //!   `DeserializeOwned`.
 //! - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
@@ -625,6 +627,7 @@ pub mod server;
 pub mod tcp;
 pub mod transport;
 
+pub use codec::Call;
 pub use error::{CallError, TransportError};
 pub use frame::WireResponse;
 pub use memory::{InMemoryBuilder, InMemoryTransport};

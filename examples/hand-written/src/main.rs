@@ -78,12 +78,10 @@ impl ServiceDispatcher for CounterDispatcher {
         let reply: Reply = match method {
             // On failure, `decode_request` gives back the reply to send.
             "add" => match codec::decode_request::<u64>(payload) {
-                Ok(amount) => {
-                    Box::pin(async move { Some(codec::respond(&handler.add(amount).await)) })
-                }
+                Ok(amount) => Box::pin(async move { codec::respond(&handler.add(amount).await) }),
                 Err(response) => codec::reply_now(response),
             },
-            "total" => Box::pin(async move { Some(codec::respond_ok(&handler.total().await)) }),
+            "total" => Box::pin(async move { codec::respond_ok(&handler.total().await) }),
             other => codec::reply_now(WireResponse::ProtocolError(format!(
                 "unknown method: {other}"
             ))),

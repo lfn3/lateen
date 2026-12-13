@@ -2,8 +2,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    Attribute, FnArg, GenericArgument, ItemTrait, Meta, PathArguments, PathSegment, ReturnType,
-    TraitItem, TraitItemFn, Type, parse_macro_input,
+    FnArg, GenericArgument, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
+    TraitItemFn, Type, parse_macro_input,
 };
 
 /// Derives an RPC client and server dispatcher from a trait definition.
@@ -23,10 +23,6 @@ use syn::{
 /// - Any other type `T`, including `()` or no return type at all: treated like
 ///   `Result<T, !>`.
 ///
-/// A method marked `#[fire_and_forget]` gets no reply: the client returns
-/// `Result<(), TransportError>` once the request is sent, and the server runs
-/// the handler and sends nothing back. It must return nothing (or `()`).
-///
 /// The request argument, `T` and `E` must implement
 /// `serde::Serialize + serde::de::DeserializeOwned`.
 ///
@@ -35,15 +31,16 @@ use syn::{
 /// path) count as an error that cannot happen.
 ///
 /// Methods may be `async fn` or plain `fn`. A plain `fn` is called
-/// synchronously by the dispatcher; the client method is `async` either way.
+/// synchronously by the dispatcher.
+///
+/// Each client method returns an `rpc::Call`. Awaiting it calls the method;
+/// `.fire_and_forget()` sends it with no reply wanted instead.
 ///
 /// # Example
 /// ```rust,ignore
 /// #[rpc]
 /// pub trait PingService {
 ///     async fn ping(&self, req: PingMessage) -> Result<PingResponse, PingError>;
-///     #[fire_and_forget]
-///     async fn log(&self, line: String);
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -72,8 +69,6 @@ enum Returns<'a> {
     /// Any other `T`, including `()` or no return type. The handler cannot
     /// fail.
     Plain { ok: TokenStream2 },
-    /// `#[fire_and_forget]`: the handler gets no reply.
-    FireAndForget,
 }
 
 impl Returns<'_> {
@@ -82,7 +77,6 @@ impl Returns<'_> {
         match self {
             Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } => quote! { #ok },
             Self::Plain { ok } => ok.clone(),
-            Self::FireAndForget => quote! { () },
         }
     }
 
@@ -90,9 +84,7 @@ impl Returns<'_> {
     fn err_type(&self) -> TokenStream2 {
         match self {
             Self::Fallible { err, .. } => quote! { #err },
-            Self::InfallibleResult { .. } | Self::Plain { .. } | Self::FireAndForget => {
-                quote! { ! }
-            }
+            Self::InfallibleResult { .. } | Self::Plain { .. } => quote! { ! },
         }
     }
 }
@@ -107,12 +99,9 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             FnArg::Receiver(_) => None,
         });
 
-        let returns = match fire_and_forget_attr(func) {
-            Some(attr) => check_fire_and_forget(attr, &func.sig.output)?,
-            None => match &func.sig.output {
-                ReturnType::Type(_, ty) => classify_return_type(ty)?,
-                ReturnType::Default => Returns::Plain { ok: quote! { () } },
-            },
+        let returns = match &func.sig.output {
+            ReturnType::Type(_, ty) => classify_return_type(ty)?,
+            ReturnType::Default => Returns::Plain { ok: quote! { () } },
         };
 
         methods.push(MethodInfo {
@@ -125,45 +114,15 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
     Ok(methods)
 }
 
-fn fire_and_forget_attr(func: &TraitItemFn) -> Option<&Attribute> {
-    func.attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("fire_and_forget"))
-}
-
-/// A fire-and-forget method's value would be thrown away, so it may only
-/// return `()`.
-fn check_fire_and_forget<'a>(attr: &Attribute, output: &ReturnType) -> syn::Result<Returns<'a>> {
-    if !matches!(attr.meta, Meta::Path(_)) {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "#[fire_and_forget] takes no arguments",
-        ));
-    }
-    match output {
-        ReturnType::Default => Ok(Returns::FireAndForget),
-        ReturnType::Type(_, ty) if matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()) => {
-            Ok(Returns::FireAndForget)
-        }
-        ReturnType::Type(_, ty) => Err(syn::Error::new_spanned(
-            ty,
-            "a #[fire_and_forget] method gets no reply, so it must not return a value",
-        )),
-    }
-}
-
 // Rewrite `async fn foo(&self, ...) -> T` as
 // `fn foo(&self, ...) -> impl Future<Output = T> + Send`
 // so the generated BoxFuture dispatcher compiles on a multithreaded runtime.
 // Plain (non-async) methods are kept as written; the dispatcher calls them
-// without awaiting. `#[fire_and_forget]` is ours, so it is removed.
+// without awaiting.
 fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     let TraitItem::Fn(func) = item else {
         return quote! { #item };
     };
-    let mut func = func.clone();
-    func.attrs
-        .retain(|attr| !attr.path().is_ident("fire_and_forget"));
     if func.sig.asyncness.is_none() {
         return quote! { #func };
     }
@@ -255,7 +214,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
                 #service_name_lit
             }
 
-            // Admission only decodes the request, so calls run concurrently.
+            // Admission only decodes the request, so requests run concurrently.
             fn dispatch<'__a>(
                 &'__a self,
                 method: &'__a str,
@@ -291,26 +250,11 @@ fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
         Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
             quote! { ::rpc::codec::call_infallible }
         }
-        Returns::FireAndForget => {
-            return quote! {
-                pub async fn #method_ident(
-                    &self,
-                    #param
-                ) -> ::std::result::Result<(), ::rpc::TransportError> {
-                    ::rpc::codec::fire_and_forget(
-                        &self.transport, #service_name, #method_lit, #req
-                    ).await
-                }
-            };
-        }
     };
 
     quote! {
-        pub async fn #method_ident(
-            &self,
-            #param
-        ) -> ::std::result::Result<#resp_ty, ::rpc::CallError<#err_ty>> {
-            #call(&self.transport, #service_name, #method_lit, #req).await
+        pub fn #method_ident(&self, #param) -> ::rpc::Call<'_, T, #resp_ty, #err_ty> {
+            #call(&self.transport, #service_name, #method_lit, #req)
         }
     }
 }
@@ -342,19 +286,15 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream
     let respond = match &m.returns {
         Returns::Fallible { ok: ok_ty, err } => quote! {
             let result: ::std::result::Result<#ok_ty, #err> = #call;
-            ::std::option::Option::Some(::rpc::codec::respond(&result))
+            ::rpc::codec::respond(&result)
         },
         Returns::InfallibleResult { ret, .. } => quote! {
             let ::std::result::Result::Ok(resp): #ret = #call;
-            ::std::option::Option::Some(::rpc::codec::respond_ok(&resp))
+            ::rpc::codec::respond_ok(&resp)
         },
         Returns::Plain { ok: ok_ty } => quote! {
             let resp: #ok_ty = #call;
-            ::std::option::Option::Some(::rpc::codec::respond_ok(&resp))
-        },
-        Returns::FireAndForget => quote! {
-            let () = #call;
-            ::std::option::Option::None
+            ::rpc::codec::respond_ok(&resp)
         },
     };
 
