@@ -40,9 +40,9 @@ pub trait RpcSink: Send + Sync + 'static {
 
 /// Receives and deserializes a single [`ResponseFrame`] from some underlying channel.
 ///
-/// Only the background reader task inside
-/// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this; no
-/// external synchronization is needed.
+/// Only the driver of a
+/// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
+/// call at a time, so no external synchronization is needed.
 pub trait RpcSource: Send + 'static {
     fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
 }

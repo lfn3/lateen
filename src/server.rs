@@ -206,6 +206,9 @@ impl Server {
     /// handlers it is running and closes the connection, so their callers fail
     /// with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
+    ///
+    /// For a TCP connection, set `TCP_NODELAY` on it first, as
+    /// [`serve`](Self::serve) does.
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
@@ -328,7 +331,9 @@ impl Drop for DetachOnDrop {
 /// The accept-error policy lives here: `accept` retries what it can recover
 /// from, and an error it returns stops the server. Implement this, for
 /// example as a wrapper around a [`TcpListener`], to log accept errors, use a
-/// different policy, or accept from something other than TCP.
+/// different policy, or accept from something other than TCP. One that
+/// accepts TCP streams should set `TCP_NODELAY` on them, as the
+/// [`TcpListener`] implementation does.
 pub trait Listener {
     type Io: AsyncRead + AsyncWrite + Send + 'static;
 
@@ -348,6 +353,14 @@ pub trait Listener {
     }
 }
 
+/// Turns off Nagle's algorithm on an accepted stream.
+fn set_nodelay(stream: &TcpStream) {
+    // Otherwise a response can be held back until the client ACKs the one
+    // before. Failing only costs latency, so it is not worth refusing the
+    // connection over.
+    let _ = stream.set_nodelay(true);
+}
+
 /// Skips errors that concern only the incoming connection, backs off
 /// (5 ms doubling to 1 s) while out of file descriptors, buffers or memory,
 /// and returns any other error.
@@ -355,7 +368,9 @@ impl Listener for TcpListener {
     type Io = TcpStream;
 
     async fn accept(&mut self) -> io::Result<TcpStream> {
-        accept_retrying(self).await
+        let stream = accept_retrying(self).await?;
+        set_nodelay(&stream);
+        Ok(stream)
     }
 
     fn accept_queued(self) -> Vec<TcpStream> {
@@ -371,6 +386,9 @@ impl Listener for TcpListener {
                     let stream = stream
                         .set_nonblocking(true)
                         .and_then(|()| TcpStream::from_std(stream));
+                    if let Ok(stream) = &stream {
+                        set_nodelay(stream);
+                    }
                     streams.extend(stream.ok());
                 }
                 Err(e) if classify_accept_error(&e) == AcceptError::Connection => {}
@@ -607,22 +625,40 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
     }
 }
 
-/// Writes encoded response frames until every sender is gone. Once writing
-/// fails it discards the rest, but still waits: a connection must not
-/// complete while the handlers that hold the senders are running.
+/// Writes encoded response frames until every sender is gone, then shuts the
+/// writer down. If writing fails, the rest are discarded, but it still
+/// returns only once every sender is gone.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
     responses: &mut UnboundedReceiver<Vec<u8>>,
 ) {
-    while let Some(bytes) = responses.recv().await {
-        if write_frame(&mut writer, &bytes).await.is_err() {
-            drop(writer);
-            while responses.recv().await.is_some() {}
-            return;
+    'responses: while let Some(mut bytes) = responses.recv().await {
+        loop {
+            if write_frame(&mut writer, &bytes).await.is_err() {
+                break 'responses;
+            }
+            match responses.try_recv() {
+                Ok(next) => bytes = next,
+                Err(_) => break,
+            }
+        }
+        // Nothing more is waiting, so flush: a buffering writer (a
+        // `BufWriter`, or TLS) would otherwise hold the responses back.
+        if writer.flush().await.is_err() {
+            break;
         }
     }
-    // A split half doesn't close its side when dropped.
+    // Shut down after a failure too, so the client hears no more responses
+    // are coming. The read side keeps the connection open, and the
+    // `tokio::io::split` half `serve_connection` passes doesn't close its side
+    // when dropped, so without this the client would wait forever on every
+    // call it has made or will make.
     let _ = writer.shutdown().await;
+    drop(writer);
+    // Returns at once if every sender is gone. After a failure it waits for
+    // them: a connection must not complete while the handlers holding them
+    // are running.
+    while responses.recv().await.is_some() {}
 }
 
 /// Dispatches one request and encodes the response frame, or returns `None`
@@ -724,6 +760,101 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use tokio::time::Instant;
+
+    /// Records what `write_responses` does to its writer. Writes are held in
+    /// a buffer until flushed, like a `BufWriter`, and every write fails once
+    /// `fail` is set.
+    #[derive(Default)]
+    struct Recorder {
+        buffered: Vec<u8>,
+        flushed: Vec<u8>,
+        shut_down: bool,
+        fail: bool,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            this.buffered.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.flushed.append(&mut this.buffered);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().shut_down = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every response is flushed, even to a writer that buffers, and the
+    /// writer is shut down once the responses end.
+    #[tokio::test]
+    async fn responses_are_flushed_then_the_writer_shut_down() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(b"one".to_vec()).unwrap();
+        tx.send(b"two".to_vec()).unwrap();
+        drop(tx);
+
+        let mut writer = Recorder::default();
+        write_responses(&mut writer, &mut rx).await;
+
+        let mut expected = Vec::new();
+        for body in [&b"one"[..], b"two"] {
+            write_frame(&mut expected, body).await.unwrap();
+        }
+        assert_eq!(writer.flushed, expected);
+        assert!(writer.buffered.is_empty());
+        assert!(writer.shut_down);
+    }
+
+    /// Runs `write_responses` while a sender is still open: it shuts the
+    /// writer down at once, but keeps waiting for the sender to go.
+    async fn write_until_shut_down(writer: &mut Recorder, frame: Vec<u8>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(frame).unwrap();
+        let still_waiting = tokio::time::timeout(
+            Duration::from_millis(50),
+            write_responses(&mut *writer, &mut rx),
+        )
+        .await
+        .is_err();
+        assert!(still_waiting, "returned while a sender was open");
+        assert!(writer.shut_down);
+        drop(tx);
+    }
+
+    /// A response that cannot be written still shuts the writer down, so the
+    /// client hears that no more responses are coming.
+    #[tokio::test]
+    async fn failed_write_shuts_the_writer_down() {
+        let mut writer = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        write_until_shut_down(&mut writer, b"lost".to_vec()).await;
+    }
+
+    /// A frame over the limit is a write failure too. `encode_response`
+    /// replaces oversized responses, so this is only a backstop.
+    #[tokio::test]
+    async fn oversized_response_shuts_the_writer_down() {
+        let mut writer = Recorder::default();
+        let frame = vec![0; crate::framing::DEFAULT_MAX_FRAME_SIZE + 1];
+        write_until_shut_down(&mut writer, frame).await;
+        assert!(writer.flushed.is_empty() && writer.buffered.is_empty());
+    }
 
     #[test]
     fn classifies_accept_errors() {
