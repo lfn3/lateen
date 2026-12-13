@@ -442,3 +442,92 @@ async fn tcp_handler_panic_is_protocol_error() {
         .unwrap();
     assert_eq!(resp.echo, "pong: after");
 }
+
+/// A hand-written dispatcher whose future panics when dropped, after it has
+/// either returned a reply or panicked while polled.
+mod drop_panics {
+    use rpc::{ServiceDispatcher, WireResponse};
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    pub struct Dispatcher;
+
+    struct PanicOnDrop {
+        panic_in_poll: bool,
+    }
+
+    impl Future for PanicOnDrop {
+        type Output = WireResponse;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<WireResponse> {
+            if self.panic_in_poll {
+                panic!("poll bug");
+            }
+            Poll::Ready(WireResponse::Ok(Vec::new()))
+        }
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("drop bug");
+        }
+    }
+
+    impl ServiceDispatcher for Dispatcher {
+        fn service_name(&self) -> &'static str {
+            "DropPanics"
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            method: &'a str,
+            _payload: &'a [u8],
+        ) -> rpc::BoxFuture<'a, WireResponse> {
+            Box::pin(PanicOnDrop {
+                panic_in_poll: method == "panic_in_poll",
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
+    use rpc::{Transport, WireResponse};
+
+    let server = Server::new()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .register(drop_panics::Dispatcher);
+    let port = start_server_with(server).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let call = |method| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.call("DropPanics", method, Vec::new()),
+        )
+    };
+
+    // The reply was ready before the drop panicked, so it is still sent.
+    let resp = call("ok").await.expect("no reply").unwrap();
+    assert!(matches!(resp, WireResponse::Ok(_)), "got {resp:?}");
+
+    // Poll panicked, then the drop panicked too: still one protocol error.
+    let resp = call("panic_in_poll").await.expect("no reply").unwrap();
+    assert!(
+        matches!(&resp, WireResponse::ProtocolError(m) if m == "handler panicked: DropPanics.panic_in_poll"),
+        "got {resp:?}"
+    );
+
+    let resp = PingServiceClient::new(transport.clone())
+        .ping(PingRequest {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: after");
+}

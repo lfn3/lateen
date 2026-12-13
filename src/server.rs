@@ -101,14 +101,7 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
         tokio::spawn(async move {
             // A panicking handler must still produce a response: otherwise
             // the task dies without one and the caller waits forever.
-            let wire_response = CatchUnwind(Box::pin(dispatch_frame(&dispatchers, &frame)))
-                .await
-                .unwrap_or_else(|_panic| {
-                    WireResponse::ProtocolError(format!(
-                        "handler panicked: {}.{}",
-                        frame.service, frame.method
-                    ))
-                });
+            let wire_response = dispatch_frame(&dispatchers, &frame).await;
 
             let response_frame = ResponseFrame {
                 id: frame.id,
@@ -121,31 +114,62 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
     }
 }
 
-/// Routes one request frame to its service's dispatcher.
+/// Routes one request frame to its service's dispatcher, turning a panic in
+/// the dispatcher or its future into a protocol error.
 async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> WireResponse {
-    match dispatchers.get(frame.service.as_str()) {
-        Some(dispatcher) => dispatcher.dispatch(&frame.method, &frame.payload).await,
-        None => WireResponse::ProtocolError(format!("unknown service: {}", frame.service)),
+    let Some(dispatcher) = dispatchers.get(frame.service.as_str()) else {
+        return WireResponse::ProtocolError(format!("unknown service: {}", frame.service));
+    };
+    let panicked = || {
+        WireResponse::ProtocolError(format!(
+            "handler panicked: {}.{}",
+            frame.service, frame.method
+        ))
+    };
+
+    // The dispatcher's future goes straight into `CatchUnwind`, not behind an
+    // `.await` in this function: if it were awaited here, a panic in its
+    // `poll` would drop it while unwinding, and a second panic from its
+    // destructor would abort the process.
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        dispatcher.dispatch(&frame.method, &frame.payload)
+    })) {
+        Ok(future) => CatchUnwind(Some(future))
+            .await
+            .unwrap_or_else(|_panic| panicked()),
+        Err(_panic) => panicked(),
     }
 }
 
 /// Polls a future, turning a panic during any poll into `Err` with the panic
 /// payload, as `std::panic::catch_unwind` does for a closure.
 ///
+/// Once the future finishes or panics, it is dropped inside `catch_unwind`
+/// too, so a destructor that panics is caught rather than taking down the
+/// task (or, during an unwind, the process). A finished future's output is
+/// kept even if its destructor then panics.
+///
 /// The future is not polled again after it panics. Whatever state the panic
 /// left behind (a handler's half-updated data, say) is not repaired, which is
 /// what `AssertUnwindSafe` accepts.
-struct CatchUnwind<F>(F);
+struct CatchUnwind<F>(Option<F>);
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = &mut self.get_mut().0;
-        match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
+        let slot = &mut self.get_mut().0;
+        let Some(inner) = slot.as_mut() else {
+            panic!("CatchUnwind polled after completion");
+        };
+        let output = match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(output)) => Ok(output),
+            Err(payload) => Err(payload),
+        };
+        let finished = slot.take();
+        // The panic hook has already reported a destructor's panic.
+        let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
+        Poll::Ready(output)
     }
 }
