@@ -15,7 +15,6 @@
 //!
 //! - [Setup](#setup)
 //! - [Defining a service](#defining-a-service)
-//! - [Implementing the server side](#implementing-the-server-side)
 //! - [Calling it in memory](#calling-it-in-memory)
 //! - [Running over TCP](#running-over-tcp)
 //! - [Handling errors](#handling-errors)
@@ -58,56 +57,20 @@
 //!
 //! ## Defining a service
 //!
-//! The examples below build a small key-value store. Start with the message
-//! types: anything that implements `Serialize` and `Deserialize` can be sent.
+//! The examples below build a small key-value store. A service has three parts:
+//!
+//! - **Message types** for its requests, replies and errors. Anything that
+//!   implements `Serialize` and `Deserialize` can be sent.
+//! - **A trait** marked `#[rpc]`, with one `async fn` per method.
+//! - **A handler:** your own type that implements the trait, which answers calls
+//!   on the server.
+//!
+//! Here is all of it, taken from the
+//! [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
+//! example. The examples after this one use these types without repeating them.
 //!
 //! ```rust
-//! use serde::{Deserialize, Serialize};
-//!
-//! #[derive(Debug, Serialize, Deserialize)]
-//! pub struct Put {
-//!     pub key: String,
-//!     pub value: String,
-//! }
-//!
-//! #[derive(Debug, Serialize, Deserialize)]
-//! pub struct Get {
-//!     pub key: String,
-//! }
-//!
-//! #[derive(Debug, Serialize, Deserialize)]
-//! pub enum KvError {
-//!     NotFound(String),
-//! }
-//!
-//! // Not required by #[rpc], but it lets `?` turn a CallError<KvError> into a
-//! // Box<dyn Error>, as the client examples below do.
-//! impl std::fmt::Display for KvError {
-//!     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-//!         match self {
-//!             KvError::NotFound(key) => write!(f, "no value for key {key:?}"),
-//!         }
-//!     }
-//! }
-//!
-//! impl std::error::Error for KvError {}
-//! ```
-//!
-//! Then describe the service as a trait:
-//!
-//! ```rust
-//! # use serde::{Deserialize, Serialize};
-//! # #[derive(Serialize, Deserialize)] pub struct Put { key: String, value: String }
-//! # #[derive(Serialize, Deserialize)] pub struct Get { key: String }
-//! # #[derive(Serialize, Deserialize)] pub enum KvError { NotFound(String) }
-//! #[rpc::rpc]
-//! pub trait KvStore {
-//!     async fn put(&self, req: Put) -> Result<(), KvError>;
-//!     async fn get(&self, req: Get) -> Result<String, KvError>;
-//!     // A method can take no request, and one that cannot fail can return its
-//!     // value directly.
-//!     async fn count(&self) -> usize;
-//! }
+#![doc = include_str!("../examples/kv-store/src/kv.rs")]
 //! ```
 //!
 //! `#[rpc]` keeps the trait and generates two more types next to it:
@@ -118,59 +81,10 @@
 //! | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
 //! | `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
 //!
-//! ## Implementing the server side
-//!
-//! Implement the trait on your own type. The dispatcher shares one instance of it
-//! across all requests, so keep state behind something like a `Mutex`. This one
-//! is `tokio::sync::Mutex`, whose guard can be held across an `.await`.
-//!
-//! ```rust
-//! # use serde::{Deserialize, Serialize};
-//! # #[derive(Serialize, Deserialize)] pub struct Put { key: String, value: String }
-//! # #[derive(Serialize, Deserialize)] pub struct Get { key: String }
-//! # #[derive(Serialize, Deserialize)] pub enum KvError { NotFound(String) }
-//! # #[rpc::rpc]
-//! # pub trait KvStore {
-//! #     async fn put(&self, req: Put) -> Result<(), KvError>;
-//! #     async fn get(&self, req: Get) -> Result<String, KvError>;
-//! #     async fn count(&self) -> usize;
-//! # }
-//! use std::collections::HashMap;
-//! use tokio::sync::Mutex;
-//!
-//! #[derive(Default)]
-//! pub struct MemoryKv {
-//!     map: Mutex<HashMap<String, String>>,
-//! }
-//!
-//! impl KvStore for MemoryKv {
-//!     async fn put(&self, req: Put) -> Result<(), KvError> {
-//!         self.map.lock().await.insert(req.key, req.value);
-//!         Ok(())
-//!     }
-//!
-//!     async fn get(&self, req: Get) -> Result<String, KvError> {
-//!         self.map
-//!             .lock()
-//!             .await
-//!             .get(&req.key)
-//!             .cloned()
-//!             .ok_or(KvError::NotFound(req.key))
-//!     }
-//!
-//!     async fn count(&self) -> usize {
-//!         self.map.lock().await.len()
-//!     }
-//! }
-//! ```
-//!
 //! Handler futures must be `Send`, because the server runs them on a
-//! multithreaded runtime. A `std::sync::Mutex` works too, as long as its guard
-//! is dropped before any `.await`.
-//!
-//! The service built up so far is the one in the
-//! [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
-//! example, which the rest of the examples here also build against.
+//! multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
+//! be held across an `.await`. A `std::sync::Mutex` works too, as long as its
+//! guard is dropped before any `.await`.
 //!
 //! ## Calling it in memory
 //!
@@ -476,8 +390,8 @@
 //!   old name.
 
 // The crate docs above are also the body of README.md. After changing them,
-// regenerate the README by running `cargo rdme`; CI runs `cargo rdme --check`,
-// which fails if the two differ.
+// regenerate the README with `UPDATE_README=1 cargo test --test readme`.
+// Without UPDATE_README, that test fails if the two differ (see tests/readme.rs).
 
 pub mod codec;
 pub mod error;

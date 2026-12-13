@@ -5,6 +5,9 @@
 //! The service is defined in `kv.rs`; this file runs it. Run it with
 //! `cargo run -p example-kv-store`.
 
+// The crate's README shows kv.rs as it is, and its doc tests build against
+// it, so this example is the one copy of that code. An included file cannot
+// have `//!` comments, so kv.rs uses `//` ones.
 mod kv;
 
 use kv::{Get, KvError, KvStoreClient, KvStoreDispatcher, MemoryKv, Put};

@@ -1,10 +1,4 @@
-// The service itself: its messages, the `#[rpc]` trait and a handler. main.rs
-// serves and calls it.
-//
-// The crate's README walks through this same code, and its doc tests include
-// this file, so it is the one copy they all build against. That is also why it
-// uses `//` comments rather than `//!` ones: `include!` cannot take inner doc
-// comments.
+// The key-value store: its messages, the `#[rpc]` trait, and a handler for it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,7 +21,7 @@ pub enum KvError {
 }
 
 // Not required by #[rpc], but it lets `?` turn a CallError<KvError> into a
-// Box<dyn Error>, as the client code does.
+// Box<dyn Error>, as the client examples do.
 impl std::fmt::Display for KvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
