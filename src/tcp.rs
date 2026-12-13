@@ -78,8 +78,10 @@ impl MultiplexedTransport<TcpSink> {
                 // closes its side, so calls already sent still get answers.
                 std::future::pending::<()>().await;
             };
+            // Not `biased`: each poll starts with a random branch. Reading
+            // first every time would let a stream of responses use up the
+            // task's coop budget, leaving none for writing requests.
             tokio::select! {
-                biased;
                 () = read => {}
                 () = write => {}
             }

@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
 };
@@ -98,7 +98,10 @@ impl Server {
     /// requests on the connection.
     ///
     /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered. Dropping
+    /// fails, once the requests already received have been answered. If
+    /// writing a response fails, the server shuts down its side of the
+    /// connection, so the client's calls fail with `ConnectionClosed`
+    /// rather than wait for answers that will never come. Dropping
     /// it before then cancels the handlers it is running and closes the
     /// connection, so their callers fail with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
@@ -185,16 +188,35 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
 }
 
 /// Writes encoded response frames until every sender is gone or writing
-/// fails.
+/// fails, then shuts the writer down.
+///
+/// The writer is flushed whenever no more responses are waiting, so a
+/// buffering writer (a `BufWriter`, or TLS) still sends each one.
+///
+/// Shutting down tells the client no more responses are coming. That matters
+/// most when a write fails: the read side stays open, and without it the
+/// client would wait forever on every call it has made or will make. Dropping
+/// a `tokio::io::split` write half, as `serve_connection` has, does not do
+/// it.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
     mut responses: UnboundedReceiver<Vec<u8>>,
 ) {
-    while let Some(bytes) = responses.recv().await {
-        if write_frame(&mut writer, &bytes).await.is_err() {
+    'responses: while let Some(mut bytes) = responses.recv().await {
+        loop {
+            if write_frame(&mut writer, &bytes).await.is_err() {
+                break 'responses;
+            }
+            match responses.try_recv() {
+                Ok(next) => bytes = next,
+                Err(_) => break,
+            }
+        }
+        if writer.flush().await.is_err() {
             break;
         }
     }
+    let _ = writer.shutdown().await;
 }
 
 /// Dispatches one request and encodes the response frame, or returns `None`
@@ -269,5 +291,100 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         // The panic hook has already reported a destructor's panic.
         let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
         Poll::Ready(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// Records what `write_responses` does to its writer. Writes are held in
+    /// a buffer until flushed, like a `BufWriter`, and every write fails once
+    /// `fail` is set.
+    #[derive(Default)]
+    struct Recorder {
+        buffered: Vec<u8>,
+        flushed: Vec<u8>,
+        shut_down: bool,
+        fail: bool,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            this.buffered.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.flushed.append(&mut this.buffered);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().shut_down = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every response is flushed, even to a writer that buffers, and the
+    /// writer is shut down once the responses end.
+    #[tokio::test]
+    async fn responses_are_flushed_then_the_writer_shut_down() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(b"one".to_vec()).unwrap();
+        tx.send(b"two".to_vec()).unwrap();
+        drop(tx);
+
+        let mut writer = Recorder::default();
+        write_responses(&mut writer, rx).await;
+
+        let mut expected = Vec::new();
+        for body in [&b"one"[..], b"two"] {
+            write_frame(&mut expected, body).await.unwrap();
+        }
+        assert_eq!(writer.flushed, expected);
+        assert!(writer.buffered.is_empty());
+        assert!(writer.shut_down);
+    }
+
+    /// A response that cannot be written still shuts the writer down, so the
+    /// client hears that no more responses are coming.
+    #[tokio::test]
+    async fn failed_write_shuts_the_writer_down() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(b"lost".to_vec()).unwrap();
+
+        let mut writer = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        // `tx` is still open: only the failure can end this.
+        write_responses(&mut writer, rx).await;
+        assert!(writer.shut_down);
+        drop(tx);
+    }
+
+    /// A response over the frame limit is a write failure too.
+    #[tokio::test]
+    async fn oversized_response_shuts_the_writer_down() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(vec![0; crate::framing::DEFAULT_MAX_FRAME_SIZE + 1])
+            .unwrap();
+
+        let mut writer = Recorder::default();
+        write_responses(&mut writer, rx).await;
+        assert!(writer.flushed.is_empty() && writer.buffered.is_empty());
+        assert!(writer.shut_down);
+        drop(tx);
     }
 }
