@@ -127,8 +127,13 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         };
 
         if let Err(e) = self.inner.sink.send(frame).await {
-            lock(&self.inner.pending)?.waiters.remove(&id);
-            return Err(e);
+            // A missing waiter means the driver stopped while this call was
+            // sending, which is likely why the send failed, and has already
+            // failed the call. Report what it said (`ConnectionClosed`), as
+            // every other call waiting at that moment sees.
+            if lock(&self.inner.pending)?.waiters.remove(&id).is_some() {
+                return Err(e);
+            }
         }
 
         reply_rx
@@ -238,7 +243,7 @@ mod tests {
     }
 
     /// A call already waiting for its response when the lock is poisoned is
-    /// failed with `LockPoisoned` once the reader stops, rather than hanging.
+    /// failed with `LockPoisoned` once the driver stops, rather than hanging.
     #[tokio::test]
     async fn in_flight_call_fails_when_lock_is_poisoned() {
         let (t, mut requests, responses) = transport();
@@ -284,6 +289,38 @@ mod tests {
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
         );
+
+        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        assert!(
+            matches!(err, TransportError::ConnectionClosed),
+            "got {err:?}"
+        );
+    }
+
+    /// Drops the transport's driver from inside `send`, then fails the send,
+    /// as a TCP send does when the driver stops mid-call.
+    struct DropDriverSink(Arc<Mutex<Option<crate::BoxFuture<'static, ()>>>>);
+
+    impl RpcSink for DropDriverSink {
+        async fn send(&self, _frame: RequestFrame) -> Result<(), TransportError> {
+            let driver = self.0.lock().unwrap().take();
+            drop(driver);
+            Err(TransportError::SendError)
+        }
+    }
+
+    /// A call whose send fails because the driver stopped meanwhile reports
+    /// `ConnectionClosed`, like the other calls the driver failed, rather
+    /// than the `SendError` the closed connection caused.
+    #[tokio::test]
+    async fn send_failing_because_the_driver_stopped_is_connection_closed() {
+        let slot = Arc::new(Mutex::new(None));
+        let (_responses, resp_rx) = mpsc::unbounded_channel();
+        let (t, driver) = MultiplexedTransport::with_driver(
+            DropDriverSink(Arc::clone(&slot)),
+            ChannelSource(resp_rx),
+        );
+        *slot.lock().unwrap() = Some(Box::pin(driver));
 
         let err = t.call("Svc", "m", vec![]).await.unwrap_err();
         assert!(

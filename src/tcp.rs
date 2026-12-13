@@ -51,8 +51,13 @@ impl MultiplexedTransport<TcpSink> {
     /// Connects to `addr` and spawns the connection's driver onto the current
     /// tokio runtime. See [`from_stream`](Self::from_stream) to run the driver
     /// yourself.
+    ///
+    /// The connection has `TCP_NODELAY` set, so each request is sent as soon
+    /// as it is made.
     pub async fn connect(addr: impl ToSocketAddrs) -> std::io::Result<Self> {
-        let (transport, driver) = Self::from_stream(TcpStream::connect(addr).await?);
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        let (transport, driver) = Self::from_stream(stream);
         tokio::spawn(driver);
         Ok(transport)
     }
@@ -66,6 +71,10 @@ impl MultiplexedTransport<TcpSink> {
     /// sending side, after which the server closes the connection. As with
     /// [`with_driver`](Self::with_driver), calls fail once the driver has
     /// completed or been dropped.
+    ///
+    /// Call `set_nodelay(true)` on the stream first, as
+    /// [`connect`](Self::connect) does, unless you want requests batched by
+    /// Nagle's algorithm.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
         let (write_tx, write_rx) = mpsc::unbounded_channel();
@@ -108,7 +117,7 @@ mod tests {
     use super::*;
 
     /// A request whose encoding is over the frame limit is refused with an
-    /// IO error and never handed to the writer task.
+    /// IO error and never handed to the driver to write.
     #[tokio::test]
     async fn send_refuses_oversized_frame() {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();

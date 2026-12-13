@@ -86,6 +86,11 @@ impl Server {
 
         loop {
             let (stream, _peer) = listener.accept().await?;
+            // Send each response as soon as it is written, rather than
+            // holding it back for the client's ACK of the one before. A
+            // failure here only costs latency, so it is not worth ending the
+            // server over.
+            let _ = stream.set_nodelay(true);
             tokio::spawn(serve_spawning(stream, Arc::clone(&dispatchers)));
         }
     }
@@ -105,6 +110,10 @@ impl Server {
     /// it before then cancels the handlers it is running and closes the
     /// connection, so their callers fail with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
+    ///
+    /// For a TCP connection, call `set_nodelay(true)` on it first, as
+    /// [`serve`](Self::serve) does: otherwise responses can wait tens of
+    /// milliseconds for the client to acknowledge earlier ones.
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
