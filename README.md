@@ -22,6 +22,7 @@ TCP or, for tests, entirely in memory.
 - [Defining a service](#defining-a-service)
 - [Calling it in memory](#calling-it-in-memory)
 - [Running over TCP](#running-over-tcp)
+- [Choosing where it runs](#choosing-where-it-runs)
 - [Handling errors](#handling-errors)
 - [Making concurrent calls](#making-concurrent-calls)
 - [Several services on one server](#several-services-on-one-server)
@@ -56,6 +57,9 @@ the dependencies above:
 - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
   a service whose client and dispatcher are written with `rpc::codec`
   instead of `#[rpc]`.
+- [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
+  a server and clients on one thread, shut down in an order that loses no
+  work, with a grace period for a client that does not hang up.
 
 To run one, use `cargo run -p example-kv-store` from a clone of this
 repository.
@@ -244,6 +248,88 @@ async fn copy_key<T: Transport>(
 }
 ```
 
+## Choosing where it runs
+
+`Server::serve` and `TcpTransport::connect` spawn tasks onto the current
+tokio runtime: the server spawns one per connection and one per request,
+and the client one per connection to send requests and read replies. To
+decide yourself where that work runs, for example to keep a server on one
+thread pinned to a core, use the versions that spawn nothing:
+
+- `Server::serve_connection` serves one connection. Every request on it is
+  handled within the future it returns.
+- `TcpTransport::from_stream` returns the transport together with a driver
+  future. Calls only make progress while the driver is being polled.
+
+This server runs on a single thread, with one local task per connection:
+
+```rust
+use rpc::Server;
+use std::rc::Rc;
+use tokio::{net::TcpListener, runtime, task};
+
+fn main() -> std::io::Result<()> {
+    // Pin this thread to a core here if you need to.
+    let runtime = runtime::Builder::new_current_thread().enable_all().build()?;
+    task::LocalSet::new().block_on(&runtime, async {
+        let server = Rc::new(
+            Server::new().register(KvStoreDispatcher::new(MemoryKv::default())),
+        );
+        let listener = TcpListener::bind("127.0.0.1:9000").await?;
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let server = Rc::clone(&server);
+            task::spawn_local(async move { server.serve_connection(stream).await });
+        }
+    })
+}
+```
+
+On the client, poll the driver alongside the calls, or spawn it wherever
+suits you:
+
+```rust
+use rpc::TcpTransport;
+use tokio::net::TcpStream;
+
+async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
+    let client = KvStoreClient::new(transport);
+    let calls = async move {
+        let count = client.count().await;
+        // The last client is gone, so the driver closes the connection.
+        drop(client);
+        count
+    };
+    let (count, ()) = tokio::join!(calls, driver);
+    Ok(count?)
+}
+```
+
+### Shutting down
+
+To close a connection without losing work, let the client's calls finish,
+drop every clone of its client and transport, then await the driver. The
+driver sends what is queued, closes its side, and completes once the server
+has answered every request it received and closed the connection. On the
+server, stop accepting and await each `serve_connection` future: it
+completes once its client has done this.
+
+Dropping anything out of turn fails the calls waiting on it with
+`TransportError::ConnectionClosed`:
+
+- Dropping the client's driver closes the connection, but the server still
+  runs the requests it received: the error does not mean the call did not
+  run.
+- Dropping a `serve_connection` future cancels the handlers it is running.
+- Dropping a call's future only stops the caller waiting. The request has
+  been sent, and the server still runs it.
+- Dropping `Server::serve` stops new connections, but the ones it accepted
+  keep being served.
+
+The `clean-shutdown` example puts this together, with a grace period for
+clients that never hang up.
+
 ## Handling errors
 
 Every client method returns `Result<T, rpc::CallError<E>>`, where `E` is the
@@ -299,8 +385,9 @@ Reconnect by calling `TcpTransport::connect` again.
 
 Clients are cheap to clone, and clones share their transport. Over TCP that
 means one connection: each call is tagged with an ID, so many calls can be in
-flight at once and replies can come back in any order. The server runs each
-request in its own task, so a slow call does not hold up the others.
+flight at once and replies can come back in any order. The server handles a
+connection's requests concurrently, so a slow call does not hold up the
+others; `Server::serve` also gives each request its own task.
 
 ```rust
 use tokio::task::JoinSet;
@@ -397,7 +484,9 @@ impl<T: Transport> Transport for Timed<T> {
 To carry calls over something other than TCP, implement `RpcSink` (send a
 request frame) and `RpcSource` (receive a response frame) for your channel and
 pass them to `MultiplexedTransport::new`, which handles call IDs and matching
-replies to callers. `TcpTransport` is `MultiplexedTransport<TcpSink>`.
+replies to callers. `MultiplexedTransport::with_driver` does the same without
+spawning, returning the driver for you to run. `TcpTransport` is
+`MultiplexedTransport<TcpSink>`.
 
 ## Rules for `#[rpc]` traits
 
