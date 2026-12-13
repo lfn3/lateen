@@ -23,7 +23,6 @@
 //! - [Several services on one server](#several-services-on-one-server)
 //! - [Wrapping a transport](#wrapping-a-transport)
 //! - [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
-//! - [Wire format](#wire-format)
 //!
 //! ## Setup
 //!
@@ -413,22 +412,10 @@
 //! - The trait name is the service name on the wire, and method names are sent as
 //!   written. Renaming either is a breaking change for clients built against the
 //!   old name.
-//!
-//! ## Wire format
-//!
-//! Over TCP, each message is a 4-byte big-endian length followed by that many
-//! bytes of postcard.
-//!
-//! - A request is a `RequestFrame { id: u32, service: String, method: String,
-//!   payload: Vec<u8> }`, where `payload` is the postcard-encoded argument (empty
-//!   for methods without one).
-//! - A response is a `ResponseFrame { id: u32, payload: WireResponse }`, where
-//!   `id` matches the request and `WireResponse` is `Ok(bytes)`,
-//!   `ServiceError(bytes)` or `ProtocolError(String)`.
 
 // The crate docs above are also the body of README.md. After changing them,
-// regenerate the README by running `cargo test --test readme` with
-// UPDATE_README=1 set; without it, that test fails if the two differ.
+// regenerate the README by running `cargo rdme`; CI runs `cargo rdme --check`,
+// which fails if the two differ.
 
 pub mod error;
 pub mod frame;
