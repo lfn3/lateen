@@ -1,42 +1,51 @@
-//! `#[rpc]` traits may declare plain (non-async) methods alongside async ones.
-//! The handler implements them synchronously; the generated client still
-//! exposes them as `async fn`, since every call goes over a transport.
+use hegel::generators as gs;
+use hegel::{DefaultGenerator, TestCase};
+use rpc::{CallError, InMemoryTransport, Server, TcpTransport, Transport, rpc};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
-use rpc::{CallError, InMemoryTransport, Server, TcpTransport, rpc};
-use std::sync::Mutex;
-
+/// Between them, these methods cover every kind of call `#[rpc]` accepts:
+/// sync and async, with and without a request, and each return shape.
 #[rpc]
 pub trait Counter {
-    /// Sync, with a request argument.
     fn add(&self, n: u32) -> Result<u32, String>;
-    /// Sync, with no request argument.
-    fn total(&self) -> Result<u32, String>;
-    /// Sync, returning a service error.
-    fn fail(&self, msg: String) -> Result<(), String>;
-    /// Async, in the same trait.
     async fn add_later(&self, n: u32) -> Result<u32, String>;
-}
-
-/// Plain methods with each kind of return type that cannot fail.
-#[rpc]
-pub trait Gauge {
+    fn take(&self) -> Result<u32, String>;
     fn set(&self, n: u32);
     fn get(&self) -> u32;
     fn checked_get(&self) -> Result<u32, !>;
 }
 
 #[derive(Default)]
-struct MemGauge {
-    value: std::sync::atomic::AtomicU32,
+struct MemCounter {
+    value: AtomicU32,
 }
 
-impl Gauge for MemGauge {
+impl Counter for MemCounter {
+    fn add(&self, n: u32) -> Result<u32, String> {
+        self.value
+            .try_update(SeqCst, SeqCst, |v| v.checked_add(n))
+            .map(|old| old + n)
+            .map_err(|_| "overflow".into())
+    }
+
+    async fn add_later(&self, n: u32) -> Result<u32, String> {
+        tokio::task::yield_now().await;
+        self.add(n)
+    }
+
+    fn take(&self) -> Result<u32, String> {
+        match self.value.swap(0, SeqCst) {
+            0 => Err("empty".into()),
+            v => Ok(v),
+        }
+    }
+
     fn set(&self, n: u32) {
-        self.value.store(n, std::sync::atomic::Ordering::Relaxed);
+        self.value.store(n, SeqCst);
     }
 
     fn get(&self) -> u32 {
-        self.value.load(std::sync::atomic::Ordering::Relaxed)
+        self.value.load(SeqCst)
     }
 
     fn checked_get(&self) -> Result<u32, !> {
@@ -44,79 +53,73 @@ impl Gauge for MemGauge {
     }
 }
 
-#[tokio::test]
-async fn sync_methods_that_cannot_fail() {
-    let transport = InMemoryTransport::builder()
-        .register(GaugeDispatcher::new(MemGauge::default()))
-        .build();
-    let client = GaugeClient::new(transport);
-
-    client.set(7).await.unwrap();
-    assert_eq!(client.get().await.unwrap(), 7);
-    assert_eq!(client.checked_get().await.unwrap(), 7);
+#[derive(Debug, Clone, DefaultGenerator)]
+enum Op {
+    Add(u32),
+    AddLater(u32),
+    Take,
+    Set(u32),
+    Get,
+    CheckedGet,
 }
 
-#[derive(Default)]
-struct MemCounter {
-    total: Mutex<u32>,
-}
-
-impl Counter for MemCounter {
-    fn add(&self, n: u32) -> Result<u32, String> {
-        let mut total = self.total.lock().map_err(|e| e.to_string())?;
-        *total += n;
-        Ok(*total)
-    }
-
-    fn total(&self) -> Result<u32, String> {
-        Ok(*self.total.lock().map_err(|e| e.to_string())?)
-    }
-
-    fn fail(&self, msg: String) -> Result<(), String> {
-        Err(msg)
-    }
-
-    async fn add_later(&self, n: u32) -> Result<u32, String> {
-        tokio::task::yield_now().await;
-        self.add(n)
+fn assert_result(got: Result<u32, CallError<String>>, want: Result<u32, &str>) {
+    match (got, want) {
+        (Ok(got), Ok(want)) => assert_eq!(got, want),
+        (Err(CallError::Service(got)), Err(want)) => assert_eq!(got, want),
+        (got, want) => panic!("got {got:?}, want {want:?}"),
     }
 }
 
-/// Exercises every method through `client`, whatever the transport.
-async fn exercise<T: rpc::Transport>(client: CounterClient<T>) {
-    assert_eq!(client.total().await.unwrap(), 0);
-    assert_eq!(client.add(2).await.unwrap(), 2);
-    assert_eq!(client.add_later(3).await.unwrap(), 5);
-    assert_eq!(client.total().await.unwrap(), 5);
-
-    let err = client.fail("nope".into()).await.unwrap_err();
-    assert!(
-        matches!(err, CallError::Service(ref m) if m == "nope"),
-        "got {err:?}"
-    );
+/// Runs `ops` through `client` and checks each reply against a plain `u32`.
+async fn run<T: Transport>(client: CounterClient<T>, ops: Vec<Op>) {
+    let mut value = 0u32;
+    for op in ops {
+        match op {
+            Op::Add(n) | Op::AddLater(n) => {
+                let want = value.checked_add(n).ok_or("overflow");
+                value = want.unwrap_or(value);
+                let got = match op {
+                    Op::Add(_) => client.add(n).await,
+                    _ => client.add_later(n).await,
+                };
+                assert_result(got, want);
+            }
+            Op::Take => {
+                let want = if value == 0 { Err("empty") } else { Ok(value) };
+                value = 0;
+                assert_result(client.take().await, want);
+            }
+            Op::Set(n) => {
+                client.set(n).await.unwrap();
+                value = n;
+            }
+            Op::Get => assert_eq!(client.get().await.unwrap(), value),
+            Op::CheckedGet => assert_eq!(client.checked_get().await.unwrap(), value),
+        }
+    }
 }
 
 #[tokio::test]
-async fn sync_methods_in_memory() {
+#[hegel::test]
+async fn calls_in_memory_match_model(tc: TestCase) {
+    let ops = tc.draw(gs::vecs(gs::default::<Op>()).max_size(32));
     let transport = InMemoryTransport::builder()
         .register(CounterDispatcher::new(MemCounter::default()))
         .build();
-    exercise(CounterClient::new(transport)).await;
+    run(CounterClient::new(transport), ops).await;
 }
 
 #[tokio::test]
-async fn sync_methods_over_tcp() {
-    // Keep the listener and hand it to the server, so no other process can
-    // take the port between finding it and serving on it. Connections made
-    // before the server task first runs wait in the listener's backlog.
+#[hegel::test]
+async fn calls_over_tcp_match_model(tc: TestCase) {
+    let ops = tc.draw(gs::vecs(gs::default::<Op>()).max_size(32));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let server = Server::new().register(CounterDispatcher::new(MemCounter::default()));
-    tokio::spawn(async move {
-        server.serve_listener(listener).await.unwrap();
-    });
+    let server = tokio::spawn(server.serve_listener(listener));
 
     let transport = TcpTransport::connect(addr).await.unwrap();
-    exercise(CounterClient::new(transport)).await;
+    run(CounterClient::new(transport), ops).await;
+    server.abort();
 }
