@@ -266,7 +266,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .unwrap();
 
-    // A correctly length-prefixed frame whose body is not a RequestFrame.
+    // The leading varint overflows u32, so there is no id to reply to.
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
@@ -295,6 +295,34 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     };
     let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(resp.echo, "pong: after");
+}
+
+#[tokio::test]
+async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
+    use rpc::frame::ResponseFrame;
+    use rpc::framing::{read_frame, write_frame};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Unterminated service-name length.
+    let mut body = postcard::to_allocvec(&42u32).unwrap();
+    body.extend_from_slice(&[0xFF; 3]);
+    write_frame(&mut stream, &body).await.unwrap();
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("server did not answer an undecodable frame with a readable id")
+        .unwrap();
+    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    assert_eq!(response.id, 42);
+    assert!(
+        matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
+        "expected WireResponse::ProtocolError, got {:?}",
+        response.payload
+    );
 }
 
 #[tokio::test]

@@ -8,10 +8,12 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     any::Any,
     collections::HashMap,
+    io::ErrorKind,
     panic::{self, AssertUnwindSafe},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -66,7 +68,8 @@ impl Server {
         self
     }
 
-    /// Binds `addr` and serves connections on it until accepting fails.
+    /// Binds `addr` and serves connections on it. Only binding can fail:
+    /// accept errors never stop the server.
     ///
     /// Spawns a task per connection and per in-flight request onto the
     /// current tokio runtime. Dropping the returned future stops accepting
@@ -85,7 +88,15 @@ impl Server {
         let dispatchers = Arc::new(self.dispatchers);
 
         loop {
-            let (stream, _peer) = listener.accept().await?;
+            let stream = match listener.accept().await {
+                Ok((stream, _peer)) => stream,
+                Err(e) if is_connection_error(&e) => continue,
+                // e.g. EMFILE: likely to persist, so don't spin on it.
+                Err(_) => {
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
             tokio::spawn(serve_spawning(stream, Arc::clone(&dispatchers)));
         }
     }
@@ -111,7 +122,7 @@ impl Server {
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
 
         tokio::join!(
-            read_requests(reader, move |frame| {
+            read_requests(reader, resp_tx.clone(), move |frame| {
                 let _ = req_tx.send(frame);
             }),
             run_requests(&self.dispatchers, req_rx, resp_tx),
@@ -120,11 +131,25 @@ impl Server {
     }
 }
 
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Errors that affect only the one incoming connection.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+    )
+}
+
 /// Serves one connection, spawning a task per request so that requests on
 /// one connection can run in parallel on a multithreaded runtime.
 async fn serve_spawning(stream: TcpStream, dispatchers: Arc<Dispatchers>) {
     let (reader, writer) = stream.into_split();
     let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+    let error_tx = resp_tx.clone();
 
     let spawn_request = move |frame| {
         let dispatchers = Arc::clone(&dispatchers);
@@ -137,20 +162,35 @@ async fn serve_spawning(stream: TcpStream, dispatchers: Arc<Dispatchers>) {
     };
 
     tokio::join!(
-        read_requests(reader, spawn_request),
+        read_requests(reader, error_tx, spawn_request),
         write_responses(writer, resp_rx),
     );
 }
 
 /// Reads request frames until the connection closes or fails, passing each
-/// to `on_request`. Frames that do not decode are skipped.
+/// to `on_request`. A frame that does not decode is answered with a protocol
+/// error if its id is readable, so its caller doesn't hang, and skipped
+/// otherwise.
 async fn read_requests(
     mut reader: impl AsyncRead + Unpin,
+    responses: UnboundedSender<Vec<u8>>,
     mut on_request: impl FnMut(RequestFrame),
 ) {
     while let Ok(raw) = read_frame(&mut reader).await {
-        if let Ok(frame) = postcard::from_bytes(&raw) {
-            on_request(frame);
+        match postcard::from_bytes(&raw) {
+            Ok(frame) => on_request(frame),
+            Err(e) => {
+                // The id is the frame's first field.
+                if let Ok((id, _)) = postcard::take_from_bytes::<u32>(&raw) {
+                    let response = ResponseFrame {
+                        id,
+                        payload: WireResponse::ProtocolError(format!(
+                            "could not decode request frame: {e}"
+                        )),
+                    };
+                    send_response(&responses, postcard::to_allocvec(&response).ok());
+                }
+            }
         }
     }
 }
