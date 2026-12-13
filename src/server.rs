@@ -47,25 +47,35 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 ///
 /// # Shutting down
 ///
-/// Each has an `_until` version that shuts down gracefully when a future
-/// completes. The server tells each client it is going away and runs no new
-/// requests, but finishes the ones it is running. A client of this crate then
-/// fails later calls with
+/// Give the server a [`Shutdown`] with
+/// [`with_graceful_shutdown`](Self::with_graceful_shutdown), and trigger it to
+/// shut down gracefully. The server stops accepting, tells each client it is
+/// going away and runs no new requests, but finishes the ones it is running.
+/// A client of this crate then fails later calls with
 /// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown)
 /// without sending them, and closes its side once the calls it has sent are
 /// answered, at which point the server closes the connection. Every call
 /// either gets its answer or fails with `ShuttingDown`, which means it was
 /// not run.
 ///
+/// A client that does not close its side holds its connection open until the
+/// [grace period](Self::grace_period) runs out, if one is set. The connection
+/// is then dropped, which cancels its handlers, and their callers fail with
+/// [`ConnectionClosed`](crate::TransportError::ConnectionClosed).
+///
 /// # Example
 /// ```rust,ignore
 /// Server::new()
 ///     .register(PingServiceDispatcher::new(MyPingHandler))
+///     .with_graceful_shutdown(&shutdown)
+///     .grace_period(Duration::from_secs(30))
 ///     .serve("127.0.0.1:9000")
 ///     .await?;
 /// ```
 pub struct Server {
     dispatchers: Dispatchers,
+    shutdown: Shutdown,
+    grace: Option<Duration>,
 }
 
 impl Default for Server {
@@ -78,6 +88,8 @@ impl Server {
     pub fn new() -> Self {
         Self {
             dispatchers: HashMap::new(),
+            shutdown: Shutdown::new(),
+            grace: None,
         }
     }
 
@@ -87,13 +99,32 @@ impl Server {
         self
     }
 
+    /// Shuts the server down gracefully once `shutdown` is triggered (see
+    /// [Shutting down](Self#shutting-down)).
+    pub fn with_graceful_shutdown(mut self, shutdown: &Shutdown) -> Self {
+        self.shutdown = shutdown.clone();
+        self
+    }
+
+    /// How long each connection may stay open once shutdown is triggered
+    /// before it is dropped. Without one, connections wait for their clients
+    /// however long that takes.
+    ///
+    /// A client of this crate closes its connection as soon as the calls it
+    /// sent are answered, so this only needs to cover the longest call.
+    pub fn grace_period(mut self, grace: Duration) -> Self {
+        self.grace = Some(grace);
+        self
+    }
+
     /// Binds `addr` and serves connections on it. Only binding can fail:
     /// accept errors never stop the server.
     ///
     /// Spawns a task per connection and per in-flight request onto the
-    /// current tokio runtime. Dropping the returned future stops accepting
-    /// connections; the ones already accepted keep being served by their
-    /// tasks.
+    /// current tokio runtime. Once shutdown is triggered, it stops accepting
+    /// and completes when every connection has closed. Dropping the returned
+    /// future stops accepting connections; the ones already accepted keep
+    /// being served by their tasks, and still shut down when triggered.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
@@ -102,82 +133,34 @@ impl Server {
     ///
     /// Useful when the caller needs the address before the server starts, for
     /// example after binding port 0 to get a free port from the OS. Spawns
-    /// tasks, and behaves when dropped, as [`serve`](Self::serve) does.
-    pub async fn serve_listener(self, listener: TcpListener) -> io::Result<()> {
-        let dispatchers = Arc::new(self.dispatchers);
-
-        loop {
-            let stream = accept(&listener).await;
-            let connection = serve_spawning(
-                stream,
-                Arc::clone(&dispatchers),
-                std::future::pending::<()>(),
-            );
-            tokio::spawn(connection);
-        }
-    }
-
-    /// Like [`serve`](Self::serve), but shuts down gracefully once `shutdown`
-    /// completes, as [`serve_listener_until`](Self::serve_listener_until)
+    /// tasks, shuts down, and behaves when dropped, as [`serve`](Self::serve)
     /// does.
-    pub async fn serve_until(
-        self,
-        addr: impl ToSocketAddrs,
-        shutdown: impl Future,
-        grace: Duration,
-    ) -> io::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
-        self.serve_listener_until(listener, shutdown, grace).await;
-        Ok(())
-    }
-
-    /// Serves connections on `listener` until `shutdown` completes, then shuts
-    /// down gracefully (see [`Server`]) and returns.
-    ///
-    /// On shutdown it stops accepting and tells every connection to shut down.
-    /// It returns once every connection has closed, or after `grace`, when it
-    /// drops those still open: their handlers are cancelled and their callers
-    /// fail with [`ConnectionClosed`](crate::TransportError::ConnectionClosed).
-    /// A client of this crate closes its connection as soon as the calls it
-    /// sent are answered, so `grace` only needs to cover the longest call.
-    ///
-    /// Accept errors do not stop it, as with [`serve`](Self::serve).
-    /// Dropping the returned future drops every connection at once, as when
-    /// `grace` runs out.
-    pub async fn serve_listener_until(
-        self,
-        listener: TcpListener,
-        shutdown: impl Future,
-        grace: Duration,
-    ) {
-        let dispatchers = Arc::new(self.dispatchers);
-        let (stop, stopping) = watch::channel(false);
-        let mut connections = JoinSet::new();
-        let mut shutdown = pin!(shutdown);
+    pub async fn serve_listener(self, listener: TcpListener) -> io::Result<()> {
+        let Self {
+            dispatchers,
+            shutdown,
+            grace,
+        } = self;
+        let dispatchers = Arc::new(dispatchers);
+        let mut connections = DetachOnDrop(JoinSet::new());
+        let mut triggered = pin!(shutdown.triggered());
 
         loop {
             tokio::select! {
                 stream = accept(&listener) => {
-                    let mut stopping = stopping.clone();
-                    let stopped = async move {
-                        let _ = stopping.wait_for(|&stop| stop).await;
-                    };
-                    connections.spawn(serve_spawning(stream, Arc::clone(&dispatchers), stopped));
+                    let connection =
+                        serve_spawning(stream, Arc::clone(&dispatchers), shutdown.triggered());
+                    connections.0.spawn(within_grace(connection, shutdown.triggered(), grace));
                 }
                 // Reap connections whose clients have hung up.
-                Some(_) = connections.join_next() => {}
-                _ = &mut shutdown => break,
+                Some(_) = connections.0.join_next() => {}
+                () = &mut triggered => break,
             }
         }
 
         drop(listener);
-        stop.send_replace(true);
-        let closed = tokio::time::timeout(grace, async {
-            while connections.join_next().await.is_some() {}
-        });
-        if closed.await.is_err() {
-            connections.shutdown().await;
-        }
+        while connections.0.join_next().await.is_some() {}
+        Ok(())
     }
 
     /// Serves a single connection on the current task, without spawning.
@@ -188,25 +171,12 @@ impl Server {
     /// requests on the connection.
     ///
     /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered. Dropping
-    /// it before then cancels the handlers it is running and closes the
-    /// connection, so their callers fail with
+    /// fails, once the requests already received have been answered. Once
+    /// shutdown is triggered, the client closes the connection when its calls
+    /// are answered. Dropping it before it completes cancels the handlers it
+    /// is running and closes the connection, so their callers fail with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
     pub async fn serve_connection<IO>(&self, io: IO)
-    where
-        IO: AsyncRead + AsyncWrite,
-    {
-        self.serve_connection_until(io, std::future::pending::<()>())
-            .await;
-    }
-
-    /// Like [`serve_connection`](Self::serve_connection), but shuts the
-    /// connection down gracefully once `shutdown` completes (see [`Server`]).
-    ///
-    /// It still completes only once the client has closed its side. To bound
-    /// how long that takes, drop it after a grace period, which cancels the
-    /// handlers still running.
-    pub async fn serve_connection_until<IO>(&self, io: IO, shutdown: impl Future)
     where
         IO: AsyncRead + AsyncWrite,
     {
@@ -217,11 +187,100 @@ impl Server {
             let _ = req_tx.send(frame);
         };
 
-        tokio::join!(
-            read_requests(reader, shutdown, resp_tx.clone(), run_request),
-            run_requests(&self.dispatchers, req_rx, resp_tx),
-            write_responses(writer, resp_rx),
-        );
+        let connection = async {
+            tokio::join!(
+                read_requests(
+                    reader,
+                    self.shutdown.triggered(),
+                    resp_tx.clone(),
+                    run_request
+                ),
+                run_requests(&self.dispatchers, req_rx, resp_tx),
+                write_responses(writer, resp_rx),
+            );
+        };
+        within_grace(connection, self.shutdown.triggered(), self.grace).await;
+    }
+}
+
+/// Starts a graceful shutdown of every server given it with
+/// [`Server::with_graceful_shutdown`]. Clones share one trigger.
+///
+/// To shut down on a signal, trigger it from wherever you wait for the
+/// signal:
+///
+/// ```rust,no_run
+/// # async fn f() -> std::io::Result<()> {
+/// let shutdown = rpc::Shutdown::new();
+/// // Give `shutdown` to the server and start it, then:
+/// tokio::signal::ctrl_c().await?;
+/// shutdown.trigger();
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Shutdown(Arc<watch::Sender<bool>>);
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shutdown {
+    pub fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(false)))
+    }
+
+    /// Starts the shutdown. Triggering it again does nothing.
+    pub fn trigger(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Completes once the shutdown is triggered, at once if it already was.
+    pub fn triggered(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut triggered = self.0.subscribe();
+        async move {
+            // Errs once every handle is dropped, after which nothing can
+            // trigger it.
+            if triggered.wait_for(|&yes| yes).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Runs `connection` until it completes, or until `grace` has passed since
+/// `triggered` completed, when it is dropped.
+async fn within_grace(
+    connection: impl Future<Output = ()>,
+    triggered: impl Future<Output = ()>,
+    grace: Option<Duration>,
+) {
+    let Some(grace) = grace else {
+        return connection.await;
+    };
+    let deadline = async move {
+        triggered.await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        biased;
+        () = connection => {}
+        () = deadline => {}
+    }
+}
+
+/// Leaves the connections running when the server's future is dropped.
+struct DetachOnDrop(JoinSet<()>);
+
+impl Drop for DetachOnDrop {
+    fn drop(&mut self) {
+        self.0.detach_all();
     }
 }
 

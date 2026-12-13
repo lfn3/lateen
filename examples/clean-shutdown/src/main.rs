@@ -1,18 +1,17 @@
 //! Shutting a single-threaded server down gracefully.
 //!
-//! The server is built from `Server::serve_connection_until`, which spawns
-//! nothing, so this program decides where each connection runs and when it
-//! stops. `Server::serve_until` does the same on a multithreaded runtime in
-//! one call. On shutdown the server:
+//! The server is built from `Server::serve_connection`, which spawns nothing,
+//! so this program decides where each connection runs. `Server::serve` does
+//! the same on a multithreaded runtime in one call. When its `Shutdown` is
+//! triggered, the server:
 //!
-//! 1. Stops accepting connections.
+//! 1. Stops accepting connections (this program's accept loop does that).
 //! 2. Tells every connection to shut down. Each finishes the calls it is
 //!    running and runs no new ones: a client fails later calls with
 //!    `TransportError::ShuttingDown` without sending them, and hangs up once
 //!    its calls are answered.
-//! 3. Waits for the connections to close, for at most a grace period, then
-//!    drops those still open. That cancels their handlers, and their callers
-//!    get `ConnectionClosed`.
+//! 3. Drops any connection still open after the grace period. That cancels
+//!    its handlers, and their callers get `ConnectionClosed`.
 //!
 //! Three clients show the outcomes: one call finishes during shutdown, one
 //! made after it is refused, and one runs past the grace period.
@@ -20,10 +19,11 @@
 //!
 //! Run it with `cargo run -p example-clean-shutdown`.
 
-use rpc::{CallError, Server, TcpTransport, TransportError};
+use rpc::{CallError, Server, Shutdown, TcpTransport, TransportError};
 use std::{
     io,
     net::SocketAddr,
+    pin::pin,
     rc::Rc,
     sync::{
         Arc,
@@ -33,7 +33,6 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
     task::{self, JoinSet, LocalSet},
     time,
 };
@@ -58,58 +57,36 @@ impl Worker for Sleeper {
     }
 }
 
-/// Serves connections until `stop` fires or accepting fails, then shuts down
-/// as described above.
-async fn serve(
-    server: Server,
-    listener: TcpListener,
-    mut stop: oneshot::Receiver<()>,
-    grace: Duration,
-) -> io::Result<()> {
+/// Serves connections until `shutdown` is triggered, then waits for them to
+/// close. Each closes by itself within the server's grace period.
+async fn serve(server: Server, listener: TcpListener, shutdown: Shutdown) {
     let server = Rc::new(server);
-    let (shut_down, shutting_down) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let result = loop {
+    let mut triggered = pin!(shutdown.triggered());
+    loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let server = Rc::clone(&server);
-                    let mut shutting_down = shutting_down.clone();
-                    let shutdown = async move {
-                        let _ = shutting_down.wait_for(|&yes| yes).await;
-                    };
-                    connections.spawn_local(async move {
-                        server.serve_connection_until(stream, shutdown).await;
-                    });
+                    connections.spawn_local(async move { server.serve_connection(stream).await });
                 }
                 // Only that connection failed.
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
-                // Shut down rather than return at once, which would drop
-                // every connection without a grace period.
-                Err(e) => break Err(e),
+                // Likely to persist, such as running out of file descriptors,
+                // so wait rather than spin. Returning would drop every
+                // connection without a grace period.
+                Err(_) => time::sleep(Duration::from_millis(100)).await,
             },
             // Clear away connections whose clients have hung up.
             Some(_) = connections.join_next() => {}
-            _ = &mut stop => break Ok(()),
+            () = &mut triggered => break,
         }
-    };
+    }
 
     drop(listener);
-    shut_down.send_replace(true);
     println!("server: shutting down");
-
-    let closed = time::timeout(grace, async {
-        while connections.join_next().await.is_some() {}
-    });
-    if closed.await.is_err() {
-        println!(
-            "server: {} connection(s) still open after {grace:?}, dropping them",
-            connections.len()
-        );
-        connections.shutdown().await;
-    }
+    while connections.join_next().await.is_some() {}
     println!("server: shut down");
-    result
 }
 
 async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport>> {
@@ -119,17 +96,19 @@ async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport>> {
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // Everything runs on this thread. `serve_connection_until` borrows the
+    // Everything runs on this thread. `serve_connection` borrows the
     // server, which `spawn_local` lets an `Rc` share between connections.
     LocalSet::new()
         .run_until(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
-            let (stop, stopped) = oneshot::channel();
+            let shutdown = Shutdown::new();
             let sleeper = Sleeper::default();
-            let server = Server::new().register(WorkerDispatcher::new(sleeper.clone()));
-            let grace = Duration::from_millis(200);
-            let server = task::spawn_local(serve(server, listener, stopped, grace));
+            let server = Server::new()
+                .register(WorkerDispatcher::new(sleeper.clone()))
+                .with_graceful_shutdown(&shutdown)
+                .grace_period(Duration::from_millis(200));
+            let server = task::spawn_local(serve(server, listener, shutdown.clone()));
 
             let busy = connect(addr).await?;
             let idle = connect(addr).await?;
@@ -140,7 +119,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 time::sleep(Duration::from_millis(1)).await;
             }
 
-            let _ = stop.send(());
+            shutdown.trigger();
 
             println!("busy client: call answered ({})", busy.await??);
             match idle.work(10).await {
@@ -149,7 +128,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 other => return Err(format!("expected ShuttingDown, got {other:?}").into()),
             }
-            server.await??;
+            server.await?;
             match slow.await? {
                 Err(CallError::Transport(TransportError::ConnectionClosed)) => {
                     println!("slow client: call cut off with ConnectionClosed");

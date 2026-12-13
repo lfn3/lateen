@@ -188,36 +188,41 @@
 //!
 //! ## Shutting down
 //!
-//! `serve_until` serves until a future completes, then shuts down without
-//! leaving any caller unsure whether its call ran. It stops accepting, tells
-//! each client it is going away, and finishes the calls it is running.
-//! Clients fail later calls with `TransportError::ShuttingDown` without
-//! sending them, and hang up once their calls are answered. So every call
-//! either runs and gets its reply, or fails with `ShuttingDown` and does not
-//! run, which makes it safe to retry elsewhere.
+//! Give a `Server` a `Shutdown` with `with_graceful_shutdown`, and trigger it
+//! to shut down without leaving any caller unsure whether its call ran. The
+//! server stops accepting, tells each client it is going away, and finishes
+//! the calls it is running. Clients fail later calls with
+//! `TransportError::ShuttingDown` without sending them, and hang up once
+//! their calls are answered. So every call either runs and gets its reply, or
+//! fails with `ShuttingDown` and does not run, which makes it safe to retry
+//! elsewhere. `serve` returns once every connection has closed.
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::Server;
+//! use rpc::{Server, Shutdown};
 //! use std::time::Duration;
 //!
 //! #[tokio::main]
-//! async fn main() -> std::io::Result<()> {
-//!     let grace = Duration::from_secs(30);
-//!     Server::new()
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let shutdown = Shutdown::new();
+//!     let server = Server::new()
 //!         .register(KvStoreDispatcher::new(MemoryKv::default()))
-//!         .serve_until("127.0.0.1:9000", tokio::signal::ctrl_c(), grace)
-//!         .await
+//!         .with_graceful_shutdown(&shutdown)
+//!         .grace_period(Duration::from_secs(30));
+//!     let serving = tokio::spawn(server.serve("127.0.0.1:9000"));
+//!
+//!     tokio::signal::ctrl_c().await?;
+//!     shutdown.trigger();
+//!     serving.await??;
+//!     Ok(())
 //! }
 //! ```
 //!
 //! A client that does not hang up, for example because nothing polls its
-//! driver, holds its connection open for at most the grace period. The server
-//! then drops the connection and cancels its handlers, and their callers fail
-//! with `TransportError::ConnectionClosed`.
-//!
-//! `serve_listener_until` does the same on a listener you have bound, and
-//! `serve_connection_until` on a single connection, without spawning.
+//! driver, holds its connection open until the grace period runs out. The
+//! server then drops the connection and cancels its handlers, and their
+//! callers fail with `TransportError::ConnectionClosed`. Without a grace
+//! period, the server waits for every client to hang up.
 //!
 //! ## Choosing where it runs
 //!
@@ -292,10 +297,11 @@
 //!
 //! ### Shutting down without spawning
 //!
-//! `Server::serve_connection_until` shuts one connection down as `serve_until`
-//! does, within the future it returns. It completes once the client has hung
-//! up; to bound how long that takes, drop it after a grace period. The
-//! `clean-shutdown` example runs a single-threaded server this way.
+//! `Server::serve_connection` shuts its connection down the same way, within
+//! the future it returns, applying the server's grace period itself. Stop
+//! accepting when the `Shutdown` is triggered (await `Shutdown::triggered`),
+//! then wait for the connections to close. The `clean-shutdown` example runs a
+//! single-threaded server this way.
 //!
 //! A client can also close its connection without losing work: let its calls
 //! finish, drop every clone of its client and transport, then await the
@@ -313,8 +319,7 @@
 //! - Dropping a call's future only stops the caller waiting. The request has
 //!   been sent, and the server still runs it.
 //! - Dropping `Server::serve` stops new connections, but the ones it accepted
-//!   keep being served. Dropping `Server::serve_until` drops them too, as when
-//!   its grace period runs out.
+//!   keep being served, and still shut down when the `Shutdown` is triggered.
 //!
 //! ## Handling errors
 //!
@@ -548,7 +553,7 @@ pub use frame::WireResponse;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use rpc_macros::rpc;
-pub use server::Server;
+pub use server::{Server, Shutdown};
 pub use tcp::{TcpSink, TcpSource, TcpTransport};
 pub use transport::{RpcSink, RpcSource, ServiceDispatcher, Transport};
 
