@@ -66,7 +66,11 @@ impl MultiplexedTransport<TcpSink> {
     /// tokio runtime. See [`from_stream`](Self::from_stream) to run the driver
     /// yourself.
     pub async fn connect(addr: impl ToSocketAddrs) -> std::io::Result<Self> {
-        let (transport, driver) = Self::from_stream(TcpStream::connect(addr).await?);
+        let stream = TcpStream::connect(addr).await?;
+        // Send each request as soon as it is made, rather than holding it
+        // back until the server ACKs the one before.
+        stream.set_nodelay(true)?;
+        let (transport, driver) = Self::from_stream(stream);
         tokio::spawn(driver);
         Ok(transport)
     }
@@ -81,6 +85,9 @@ impl MultiplexedTransport<TcpSink> {
     /// the connection. As with
     /// [`with_driver`](Self::with_driver), calls fail once the driver has
     /// completed or been dropped.
+    ///
+    /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
+    /// does.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
         let (write_tx, write_rx) = mpsc::unbounded_channel();
@@ -93,8 +100,10 @@ impl MultiplexedTransport<TcpSink> {
                 // closes its side, so calls already sent still get answers.
                 std::future::pending::<()>().await;
             };
+            // Not `biased`: each poll starts with a random branch. Reading
+            // first every time would let a stream of responses use up the
+            // task's coop budget, leaving none for writing requests.
             tokio::select! {
-                biased;
                 () = read => {}
                 () = write => {}
             }
@@ -122,7 +131,7 @@ mod tests {
     use super::*;
 
     /// A request whose encoding is over the frame limit is refused with an
-    /// IO error and never handed to the writer task.
+    /// IO error and never handed to the driver to write.
     #[tokio::test]
     async fn send_refuses_oversized_frame() {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();

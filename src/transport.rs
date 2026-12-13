@@ -40,9 +40,9 @@ pub trait RpcSink: Send + Sync + 'static {
 
 /// Receives and deserializes a single [`ResponseFrame`] from some underlying channel.
 ///
-/// Only the background reader task inside
-/// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this; no
-/// external synchronization is needed.
+/// Only the driver of a
+/// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
+/// call at a time, so no external synchronization is needed.
 ///
 /// For a frame that arrived whole but would not decode, return
 /// [`TransportError::UndecodableResponse`] if its call id can still be read:

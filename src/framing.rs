@@ -56,8 +56,14 @@ pub async fn write_frame_with_limit(
     max_len: usize,
 ) -> io::Result<()> {
     let len = encode_len_prefix(data.len(), max_len)?;
-    writer.write_all(&len).await?;
-    writer.write_all(data).await
+    // One write, not two: a prefix written on its own goes out in a tiny TCP
+    // segment, and with Nagle's algorithm on, the payload then waits for the
+    // peer to ACK it, which a peer delaying its ACKs can take tens of
+    // milliseconds to do.
+    let mut frame = Vec::with_capacity(len.len() + data.len());
+    frame.extend_from_slice(&len);
+    frame.extend_from_slice(data);
+    writer.write_all(&frame).await
 }
 
 /// Reads a length-prefixed (4-byte big-endian) frame of at most
