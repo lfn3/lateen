@@ -390,3 +390,55 @@ async fn tcp_server_drops_connection_with_oversized_prefix() {
         .unwrap();
     assert_eq!(resp.echo, "pong: still here");
 }
+
+/// A service whose handler panics, to check the server still answers.
+mod crashy {
+    #[rpc::rpc]
+    pub trait Crashy {
+        async fn boom(&self) -> Result<(), String>;
+    }
+
+    pub struct Panics;
+
+    impl Crashy for Panics {
+        async fn boom(&self) -> Result<(), String> {
+            panic!("handler bug");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_handler_panic_is_protocol_error() {
+    use crashy::{CrashyClient, CrashyDispatcher, Panics};
+
+    let server = Server::new()
+        .register(PingServiceDispatcher::new(EchoHandler))
+        .register(CrashyDispatcher::new(Panics));
+    let port = start_server_with(server).await;
+    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Before the server caught panics, this call never got a reply, so bound
+    // the wait rather than hang the test.
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        CrashyClient::new(transport.clone()).boom(),
+    )
+    .await
+    .expect("no reply to a call whose handler panicked")
+    .unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {:?}", err);
+    };
+    assert_eq!(msg, "handler panicked: Crashy.boom");
+
+    // The connection and the other service keep working.
+    let resp = PingServiceClient::new(transport)
+        .ping(PingRequest {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.echo, "pong: after");
+}

@@ -304,7 +304,7 @@
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
 //! | `Transport(TransportError)` | The connection failed or closed, or (in memory only) no dispatcher is registered under that service name. |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, or could not decode the request. Usually means client and server were built from different versions of the trait. |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service (over TCP) or the method, or could not decode the request, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
 //! | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with

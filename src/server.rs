@@ -4,7 +4,14 @@ use crate::{
     framing::{read_frame, write_frame},
     transport::ServiceDispatcher,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashMap,
+    panic::{self, AssertUnwindSafe},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 type Dispatchers = Arc<HashMap<String, Box<dyn ServiceDispatcher>>>;
@@ -14,7 +21,8 @@ type Dispatchers = Arc<HashMap<String, Box<dyn ServiceDispatcher>>>;
 ///
 /// Multiple services can be registered; they are routed by the service name
 /// embedded in each request frame. Requests on a single connection are handled
-/// concurrently (one task per in-flight request).
+/// concurrently (one task per in-flight request). If a handler panics, its
+/// caller gets a protocol error and the connection keeps serving.
 ///
 /// # Example
 /// ```rust,ignore
@@ -91,20 +99,53 @@ async fn handle_connection(stream: TcpStream, dispatchers: Dispatchers) {
         let resp_tx = resp_tx.clone();
 
         tokio::spawn(async move {
-            let id = frame.id;
-            let wire_response = if let Some(dispatcher) = dispatchers.get(frame.service.as_str()) {
-                dispatcher.dispatch(&frame.method, &frame.payload).await
-            } else {
-                WireResponse::ProtocolError(format!("unknown service: {}", frame.service))
-            };
+            // A panicking handler must still produce a response: otherwise
+            // the task dies without one and the caller waits forever.
+            let wire_response = CatchUnwind(Box::pin(dispatch_frame(&dispatchers, &frame)))
+                .await
+                .unwrap_or_else(|_panic| {
+                    WireResponse::ProtocolError(format!(
+                        "handler panicked: {}.{}",
+                        frame.service, frame.method
+                    ))
+                });
 
             let response_frame = ResponseFrame {
-                id,
+                id: frame.id,
                 payload: wire_response,
             };
             if let Ok(bytes) = postcard::to_allocvec(&response_frame) {
                 let _ = resp_tx.send(bytes);
             }
         });
+    }
+}
+
+/// Routes one request frame to its service's dispatcher.
+async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> WireResponse {
+    match dispatchers.get(frame.service.as_str()) {
+        Some(dispatcher) => dispatcher.dispatch(&frame.method, &frame.payload).await,
+        None => WireResponse::ProtocolError(format!("unknown service: {}", frame.service)),
+    }
+}
+
+/// Polls a future, turning a panic during any poll into `Err` with the panic
+/// payload, as `std::panic::catch_unwind` does for a closure.
+///
+/// The future is not polled again after it panics. Whatever state the panic
+/// left behind (a handler's half-updated data, say) is not repaired, which is
+/// what `AssertUnwindSafe` accepts.
+struct CatchUnwind<F>(F);
+
+impl<F: Future + Unpin> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = &mut self.get_mut().0;
+        match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
     }
 }
