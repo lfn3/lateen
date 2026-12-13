@@ -55,10 +55,13 @@ impl Transport for InMemoryTransport {
         method: &'static str,
         payload: Vec<u8>,
     ) -> Result<WireResponse, TransportError> {
-        let dispatcher = self
-            .dispatchers
-            .get(service)
-            .ok_or_else(|| TransportError::UnknownService(service.to_string()))?;
+        // Answer an unknown service the way the TCP server does, so callers see
+        // `CallError::Protocol` on either transport.
+        let Some(dispatcher) = self.dispatchers.get(service) else {
+            return Ok(WireResponse::ProtocolError(format!(
+                "unknown service: {service}"
+            )));
+        };
         Ok(dispatcher.dispatch(method, &payload).await)
     }
 }
