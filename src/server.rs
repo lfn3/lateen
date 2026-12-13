@@ -198,10 +198,7 @@ impl Server {
     /// requests on the connection.
     ///
     /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered. If
-    /// writing a response fails, the server shuts down its side of the
-    /// connection, so the client's calls fail with `ConnectionClosed`
-    /// rather than wait for answers that will never come. Once
+    /// fails, once the requests already received have been answered. Once
     /// shutdown is triggered, a client of this crate stops sending at once, so
     /// it completes when the calls already received are answered. Dropping it
     /// before it completes, with or without
@@ -210,9 +207,8 @@ impl Server {
     /// with
     /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
     ///
-    /// For a TCP connection, call `set_nodelay(true)` on it first, as
-    /// [`serve`](Self::serve) does: otherwise responses can wait tens of
-    /// milliseconds for the client to acknowledge earlier ones.
+    /// For a TCP connection, set `TCP_NODELAY` on it first, as
+    /// [`serve`](Self::serve) does.
     pub async fn serve_connection<IO>(&self, io: IO)
     where
         IO: AsyncRead + AsyncWrite,
@@ -335,10 +331,9 @@ impl Drop for DetachOnDrop {
 /// The accept-error policy lives here: `accept` retries what it can recover
 /// from, and an error it returns stops the server. Implement this, for
 /// example as a wrapper around a [`TcpListener`], to log accept errors, use a
-/// different policy, or accept from something other than TCP. The
-/// [`TcpListener`] implementation sets `TCP_NODELAY` on each stream it
-/// returns; one of your own that accepts TCP streams should do the same, or
-/// responses can wait tens of milliseconds for the client's ACKs.
+/// different policy, or accept from something other than TCP. One that
+/// accepts TCP streams should set `TCP_NODELAY` on them, as the
+/// [`TcpListener`] implementation does.
 pub trait Listener {
     type Io: AsyncRead + AsyncWrite + Send + 'static;
 
@@ -358,10 +353,11 @@ pub trait Listener {
     }
 }
 
-/// Sends each response as soon as it is written, rather than holding it back
-/// for the client's ACK of the one before. A failure here only costs latency,
-/// so it is not worth refusing the connection over.
+/// Turns off Nagle's algorithm on an accepted stream.
 fn set_nodelay(stream: &TcpStream) {
+    // Otherwise a response can be held back until the client ACKs the one
+    // before. Failing only costs latency, so it is not worth refusing the
+    // connection over.
     let _ = stream.set_nodelay(true);
 }
 
@@ -606,18 +602,8 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
 }
 
 /// Writes encoded response frames until every sender is gone, then shuts the
-/// writer down.
-///
-/// The writer is flushed whenever no more responses are waiting, so a
-/// buffering writer (a `BufWriter`, or TLS) still sends each one.
-///
-/// Once writing fails it shuts the writer down and discards the rest, but
-/// still waits: a connection must not complete while the handlers that hold
-/// the senders are running. Shutting down tells the client no more responses
-/// are coming; without it, the read side would keep the connection open and
-/// the client would wait forever on every call it has made or will make.
-/// Dropping a `tokio::io::split` write half, as `serve_connection` has, does
-/// not do it.
+/// writer down. If writing fails, the rest are discarded, but it still
+/// returns only once every sender is gone.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
     responses: &mut UnboundedReceiver<Vec<u8>>,
@@ -632,14 +618,22 @@ async fn write_responses(
                 Err(_) => break,
             }
         }
+        // Nothing more is waiting, so flush: a buffering writer (a
+        // `BufWriter`, or TLS) would otherwise hold the responses back.
         if writer.flush().await.is_err() {
             break;
         }
     }
-    // Also after a failure: a split half doesn't close its side when dropped.
+    // Shut down after a failure too, so the client hears no more responses
+    // are coming. The read side keeps the connection open, and the
+    // `tokio::io::split` half `serve_connection` passes doesn't close its side
+    // when dropped, so without this the client would wait forever on every
+    // call it has made or will make.
     let _ = writer.shutdown().await;
     drop(writer);
-    // Returns at once if every sender is gone; after a failure, waits for it.
+    // Returns at once if every sender is gone. After a failure it waits for
+    // them: a connection must not complete while the handlers holding them
+    // are running.
     while responses.recv().await.is_some() {}
 }
 

@@ -42,10 +42,7 @@ pub trait RpcSink: Send + Sync + 'static {
 ///
 /// Only the driver of a
 /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
-/// call at a time, so no external synchronization is needed. The driver is
-/// spawned onto tokio by `MultiplexedTransport::new`, or returned by
-/// `MultiplexedTransport::with_driver` for the caller to poll wherever it
-/// likes.
+/// call at a time, so no external synchronization is needed.
 pub trait RpcSource: Send + 'static {
     fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
 }
