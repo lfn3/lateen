@@ -72,8 +72,8 @@ impl ServiceDispatcher for CounterDispatcher {
     }
 
     /// Admits each call at once, so calls on a connection run concurrently.
-    /// The `Reply` outlives `self`, so it holds its own handle to the handler.
     fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
+        // The `Reply` outlives `self`, so it needs its own handle.
         let handler = Arc::clone(&self.handler);
         let reply: Reply = match method {
             // On failure, `decode_request` gives back the reply to send.

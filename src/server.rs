@@ -679,11 +679,8 @@ async fn write_responses(
 
 /// Admits one request, returning the future that runs it to its encoded
 /// response frame. That future yields `None` for a fire-and-forget request,
-/// whose response is dropped, or if the response cannot be encoded.
-///
-/// A panicking handler must still produce a response: otherwise the caller
-/// waits forever. Under [`Server::serve_connection`] the panic would also
-/// unwind through the whole connection, and every request on it.
+/// whose response is dropped, or if the response cannot be encoded. A panic
+/// in the handler becomes a protocol error.
 async fn admit(
     dispatchers: &Dispatchers,
     frame: RequestFrame,
@@ -696,6 +693,9 @@ async fn admit(
     } = frame;
     let reply = admit_frame(dispatchers, &service, &method, &payload).await;
     async move {
+        // A panicking handler must still produce a response, or its caller
+        // waits forever; under `serve_connection` the panic would also unwind
+        // through the whole connection, and every request on it.
         let reply = CatchUnwind(Some(reply))
             .await
             .unwrap_or_else(|_panic| panicked(&service, &method));

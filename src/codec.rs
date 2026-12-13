@@ -89,10 +89,9 @@ impl<T: Transport, Resp, E> Call<'_, T, Resp, E> {
     }
 }
 
-/// Boxed, because the transport's future has no name to put in
-/// `IntoFuture::IntoFuture` on stable Rust.
 impl<'a, T: Transport, Resp: 'a, E: 'a> IntoFuture for Call<'a, T, Resp, E> {
     type Output = Result<Resp, CallError<E>>;
+    // Boxed: the transport's future has no name to put here on stable Rust.
     type IntoFuture = BoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {

@@ -678,10 +678,11 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 }
 
 /// A hand-written dispatcher that panics in `dispatch` itself, before it
-/// returns a future. Generated dispatchers can't: their work is all inside the
-/// future.
+/// returns a future, or for `admit`, while that future admits the request.
+/// Generated dispatchers can't do either: they admit at once, and their work
+/// is all inside the reply.
 mod dispatch_panics {
-    use rpc::{ServiceDispatcher, WireResponse};
+    use rpc::{Reply, ServiceDispatcher};
 
     pub struct Dispatcher;
 
@@ -692,16 +693,21 @@ mod dispatch_panics {
 
         fn dispatch<'a>(
             &'a self,
-            _method: &'a str,
+            method: &'a str,
             _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, WireResponse> {
+        ) -> rpc::BoxFuture<'a, Reply> {
+            if method == "admit" {
+                return Box::pin(std::future::poll_fn(|_| -> std::task::Poll<Reply> {
+                    panic!("admission bug")
+                }));
+            }
             panic!("dispatch bug");
         }
     }
 }
 
 #[tokio::test]
-async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
+async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
     use rpc::{Transport, WireResponse};
 
     let server = Server::new()
@@ -712,17 +718,26 @@ async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
         .await
         .unwrap();
 
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        transport.call("DispatchPanics", "boom", Vec::new()),
-    )
-    .await
-    .expect("no reply to a call whose dispatcher panicked")
-    .unwrap();
-    assert!(
-        matches!(&resp, WireResponse::ProtocolError(m) if m == "handler panicked: DispatchPanics.boom"),
-        "got {resp:?}"
-    );
+    for method in ["boom", "admit"] {
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.call("DispatchPanics", method, Vec::new()),
+        )
+        .await
+        .expect("no reply to a call whose dispatcher panicked")
+        .unwrap();
+        let expected = format!("handler panicked: DispatchPanics.{method}");
+        assert!(
+            matches!(&resp, WireResponse::ProtocolError(m) if *m == expected),
+            "got {resp:?}"
+        );
+
+        // Without a reply wanted, the panic is dropped.
+        transport
+            .fire_and_forget("DispatchPanics", method, Vec::new())
+            .await
+            .unwrap();
+    }
 
     // The connection and the other service keep working.
     let resp = PingServiceClient::new(transport)
