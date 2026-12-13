@@ -29,6 +29,7 @@ pub enum WireResponse {
     Ok(Vec<u8>),
     /// Handler returned `Err(E)` — bytes are postcard-serialized `E`.
     ServiceError(Vec<u8>),
-    /// Protocol-level failure (unknown service/method, deserialization error).
+    /// Protocol-level failure (unknown service/method, deserialization error,
+    /// handler panic).
     ProtocolError(String),
 }
