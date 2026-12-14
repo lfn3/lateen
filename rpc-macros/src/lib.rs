@@ -105,8 +105,9 @@ impl Returns<'_> {
     }
 }
 
-/// `snake_case` (or `r#raw`) to `UpperCamelCase`.
-fn variant_name(method: &Ident) -> Ident {
+/// `snake_case` (or `r#raw`) to `UpperCamelCase`, or an error if that is not
+/// a usable identifier.
+fn variant_name(method: &Ident) -> syn::Result<Ident> {
     let name: String = method
         .unraw()
         .to_string()
@@ -120,7 +121,15 @@ fn variant_name(method: &Ident) -> Ident {
                 .flatten()
         })
         .collect();
-    Ident::new(&name, method.span())
+    // `self_` gives the keyword `Self`, and `_1` or `__` give no identifier.
+    let mut variant: Ident = syn::parse_str(&name).map_err(|_| {
+        syn::Error::new_spanned(
+            method,
+            format!("`{method}` gives no usable request variant name (got `{name}`); rename it"),
+        )
+    })?;
+    variant.set_span(method.span());
+    Ok(variant)
 }
 
 fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
@@ -128,7 +137,7 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
     for item in &input.items {
         let TraitItem::Fn(func) = item else { continue };
 
-        let variant = variant_name(&func.sig.ident);
+        let variant = variant_name(&func.sig.ident)?;
         if let Some(other) = methods.iter().find(|m| m.variant == variant) {
             return Err(syn::Error::new_spanned(
                 &func.sig.ident,
@@ -480,7 +489,9 @@ mod tests {
     use super::*;
 
     fn variant(method: &str) -> String {
-        variant_name(&syn::parse_str::<Ident>(method).unwrap()).to_string()
+        variant_name(&syn::parse_str::<Ident>(method).unwrap())
+            .unwrap()
+            .to_string()
     }
 
     #[test]
@@ -489,6 +500,18 @@ mod tests {
         assert_eq!(variant("add_later"), "AddLater");
         assert_eq!(variant("r#type"), "Type");
         assert_eq!(variant("_private"), "Private");
+    }
+
+    #[test]
+    fn methods_without_a_usable_variant_name_are_rejected() {
+        for method in ["self_", "_1", "__"] {
+            let ident = syn::parse_str::<Ident>(method).unwrap();
+            let err = variant_name(&ident).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("`{method}` gives no usable request variant name")),
+                "{method}: got {err:?}"
+            );
+        }
     }
 
     #[test]

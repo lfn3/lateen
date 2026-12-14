@@ -686,7 +686,7 @@ async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> Wire
         let service = &frame.service;
         WireResponse::ProtocolError(match method {
             Some(method) => format!("handler panicked: {service}.{method}"),
-            None => format!("handler panicked: {service}"),
+            None => format!("decoding a request for {service} panicked"),
         })
     };
 
@@ -699,8 +699,8 @@ async fn dispatch_frame(dispatchers: &Dispatchers, frame: &RequestFrame) -> Wire
             .await
             .unwrap_or_else(|_panic| panicked(Some(call.method))),
         Ok(Err(refusal)) => refusal,
-        // Only a request type's own `Deserialize` runs before the method is
-        // known.
+        // The request type's own `Deserialize`, or its `method`, panicked:
+        // no handler has run.
         Err(_panic) => panicked(None),
     }
 }

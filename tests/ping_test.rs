@@ -167,10 +167,7 @@ async fn inmemory_unknown_method_is_protocol_error() {
     let rpc::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
-    assert!(
-        msg.starts_with("could not decode a request for PingService"),
-        "got {msg:?}"
-    );
+    assert_eq!(msg, "PingService has no method #2; it has 2");
 }
 
 #[tokio::test]
@@ -188,10 +185,12 @@ async fn inmemory_undecodable_request_is_protocol_error() {
     // A u32 of 1_000_000 decodes as a string length far past the end of the
     // payload, so the server cannot deserialize a PingRequest from it.
     let err = drifted_client().ping(1_000_000).await.unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {err:?}");
+    };
     assert!(
-        matches!(err, rpc::CallError::Protocol(_)),
-        "expected CallError::Protocol, got {:?}",
-        err
+        msg.starts_with("could not decode the arguments of PingService method #0 (Ping): "),
+        "got {msg:?}"
     );
 }
 
@@ -780,7 +779,7 @@ async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
         .await
         .expect("no reply to a call whose request panicked while decoding");
     assert!(
-        matches!(&resp, Err(CallError::Protocol(m)) if m == "handler panicked: DecodePanics"),
+        matches!(&resp, Err(CallError::Protocol(m)) if m == "decoding a request for DecodePanics panicked"),
         "got {resp:?}"
     );
 

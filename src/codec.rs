@@ -10,7 +10,11 @@
 //! [`Transport`]: crate::Transport
 
 use crate::{CallError, TransportError, WireResponse};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Serialize,
+    de::{self, DeserializeOwned},
+};
+use std::fmt;
 
 /// Encodes a request as the payload of a [`RequestFrame`](crate::frame::RequestFrame).
 pub fn encode_request<Req>(req: &Req) -> Result<Vec<u8>, CallError<!>>
@@ -55,6 +59,60 @@ pub(crate) fn decode_whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Undec
     match rest.len() {
         0 => Ok(value),
         n => Err(Undecodable::LeftOver(n)),
+    }
+}
+
+/// The variant names of `T`, if it deserializes as an enum, in the order of
+/// their indexes on the wire.
+pub(crate) fn enum_variants<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
+    let mut probe = VariantsProbe(None);
+    // Fails by design: the probe stops `T` at its first request for data.
+    let _ = T::deserialize(&mut probe);
+    probe.0
+}
+
+/// A deserializer that holds no data and records the variants of an enum
+/// asked of it.
+struct VariantsProbe(Option<&'static [&'static str]>);
+
+impl<'de> de::Deserializer<'de> for &mut VariantsProbe {
+    type Error = ProbeStopped;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> Result<V::Value, ProbeStopped> {
+        Err(ProbeStopped)
+    }
+
+    fn deserialize_enum<V: de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, ProbeStopped> {
+        self.0 = Some(variants);
+        Err(ProbeStopped)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct identifier ignored_any
+    }
+}
+
+#[derive(Debug)]
+struct ProbeStopped;
+
+impl fmt::Display for ProbeStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the variants probe holds no data")
+    }
+}
+
+impl std::error::Error for ProbeStopped {}
+
+impl de::Error for ProbeStopped {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        ProbeStopped
     }
 }
 
@@ -121,6 +179,22 @@ mod tests {
             encode_reply(&Unencodable),
             WireResponse::ProtocolError(_)
         ));
+    }
+
+    #[test]
+    fn enum_variants_lists_an_enums_variants_in_order() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Methods {
+            First(u32),
+            Second,
+        }
+        assert_eq!(enum_variants::<Methods>(), Some(&["First", "Second"][..]));
+    }
+
+    #[test]
+    fn enum_variants_of_a_non_enum_is_none() {
+        assert_eq!(enum_variants::<(u32, String)>(), None);
     }
 
     #[test]

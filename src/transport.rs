@@ -72,7 +72,7 @@ pub trait ServiceRequest: Serialize + DeserializeOwned + Send + 'static {
     const SERVICE: &'static str;
 
     /// The service's reply to any of its requests.
-    type Response: Serialize + DeserializeOwned + Send + 'static;
+    type Response: Serialize + DeserializeOwned + 'static;
 
     /// The name of the method this request calls, for messages and logs.
     fn method(&self) -> &'static str;
@@ -153,17 +153,8 @@ pub(crate) trait ErasedDispatcher: Send + Sync + 'static {
 
 impl<D: ServiceDispatcher> ErasedDispatcher for D {
     fn dispatch(&self, payload: &[u8]) -> Result<Call<'_>, WireResponse> {
-        let req: D::Request = codec::decode_whole(payload).map_err(|e| {
-            let service = D::Request::SERVICE;
-            WireResponse::ProtocolError(match e {
-                codec::Undecodable::Invalid(e) => {
-                    format!("could not decode a request for {service}: {e}")
-                }
-                codec::Undecodable::LeftOver(n) => {
-                    format!("could not decode a request for {service}: {n} bytes left over")
-                }
-            })
-        })?;
+        let req: D::Request = codec::decode_whole(payload)
+            .map_err(|e| WireResponse::ProtocolError(undecodable::<D::Request>(payload, e)))?;
         let method = req.method();
         let reply = Box::pin(EncodedReply {
             dispatcher: self,
@@ -171,6 +162,35 @@ impl<D: ServiceDispatcher> ErasedDispatcher for D {
             running: None,
         });
         Ok(Call { method, reply })
+    }
+}
+
+/// Says why `payload` is not a request of type `R`.
+fn undecodable<R: ServiceRequest>(payload: &[u8], e: codec::Undecodable) -> String {
+    let service = R::SERVICE;
+    let e = match e {
+        codec::Undecodable::Invalid(e) => e,
+        codec::Undecodable::LeftOver(n) => {
+            return format!("could not decode a request for {service}: {n} bytes left over");
+        }
+    };
+    // Postcard drops serde's own messages, so an unknown method and bad
+    // arguments fail alike. For an enum, the leading variant index tells them
+    // apart.
+    let (Some(variants), Ok((index, _))) = (
+        codec::enum_variants::<R>(),
+        postcard::take_from_bytes::<u32>(payload),
+    ) else {
+        return format!("could not decode a request for {service}: {e}");
+    };
+    match usize::try_from(index).ok().and_then(|i| variants.get(i)) {
+        Some(name) => {
+            format!("could not decode the arguments of {service} method #{index} ({name}): {e}")
+        }
+        None => format!(
+            "{service} has no method #{index}; it has {}",
+            variants.len()
+        ),
     }
 }
 
@@ -199,9 +219,9 @@ impl<D: ServiceDispatcher> Future for EncodedReply<'_, D> {
         if let Some(req) = this.req.take() {
             this.running = Some(ServiceDispatcher::dispatch(this.dispatcher, req));
         }
-        // `req` was taken above, so this is always set.
+        // Unset only if `dispatch` panicked on an earlier poll.
         let Some(running) = &mut this.running else {
-            return Poll::Pending;
+            panic!("EncodedReply polled after its dispatch panicked");
         };
         running
             .as_mut()
