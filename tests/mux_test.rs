@@ -6,7 +6,7 @@ use std::time::Duration;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc::{
-    MultiplexedTransport, RpcSink, RpcSource, TransportError, WireResponse,
+    EncodedTransport, MultiplexedTransport, RpcSink, RpcSource, TransportError, WireResponse,
     frame::{RequestFrame, ResponseFrame},
 };
 use tokio::sync::mpsc;

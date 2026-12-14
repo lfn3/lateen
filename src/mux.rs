@@ -1,8 +1,8 @@
 use crate::{
-    CallError, WireResponse, codec,
+    WireResponse,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    transport::{RpcSink, RpcSource, ServiceRequest, Transport},
+    transport::{EncodedTransport, RpcSink, RpcSource},
 };
 use std::{
     collections::HashMap,
@@ -49,8 +49,8 @@ fn lock(pending: &Mutex<Pending>) -> Result<MutexGuard<'_, Pending>, TransportEr
     pending.lock().map_err(|_| TransportError::LockPoisoned)
 }
 
-/// A [`Transport`] that handles request multiplexing over any [`RpcSink`] +
-/// [`RpcSource`] pair.
+/// An [`EncodedTransport`], and so a [`Transport`](crate::Transport), that
+/// handles request multiplexing over any [`RpcSink`] + [`RpcSource`] pair.
 ///
 /// Assigns a correlation ID to each in-flight call and routes responses back
 /// to their caller from a driver future that reads `source`. The sink and
@@ -122,19 +122,8 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
     }
 }
 
-impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        let payload = codec::encode_request(&req)?;
-        let wire = self.call_encoded(R::SERVICE, payload).await?;
-        codec::decode_reply(wire)
-    }
-}
-
-impl<Si: RpcSink> MultiplexedTransport<Si> {
-    /// Sends a request already encoded with
-    /// [`codec::encode_request`] and returns the server's reply, still
-    /// encoded.
-    pub async fn call_encoded(
+impl<Si: RpcSink> EncodedTransport for MultiplexedTransport<Si> {
+    async fn call_encoded(
         &self,
         service: &str,
         payload: Vec<u8>,

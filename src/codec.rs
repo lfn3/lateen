@@ -1,13 +1,12 @@
-//! The encoding the serializing transports use, for a [`Transport`] that sends
-//! calls itself.
+//! The encoding of requests and replies.
 //!
-//! Such a transport encodes the request with [`encode_request`], has the
-//! service answer it with a [`WireResponse`], and decodes that with
-//! [`decode_reply`]. [`MultiplexedTransport`](crate::MultiplexedTransport)
-//! does all of this already; carrying its frames over a new channel only needs
-//! an [`RpcSink`](crate::RpcSink) and an [`RpcSource`](crate::RpcSource).
-//!
-//! [`Transport`]: crate::Transport
+//! A request is encoded with [`encode_request`], and the service's
+//! [`WireResponse`] decoded with [`decode_reply`]. An
+//! [`EncodedTransport`](crate::EncodedTransport) gets both from its
+//! [`Transport`](crate::Transport) impl, and
+//! [`Dispatchers::answer`](crate::Dispatchers::answer) decodes the request and
+//! encodes the reply on the server. Use these directly to call a service from
+//! a transport of your own that implements `Transport`.
 
 use crate::{CallError, TransportError, WireResponse};
 use serde::{

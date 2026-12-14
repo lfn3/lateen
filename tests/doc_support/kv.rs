@@ -22,3 +22,13 @@ pub fn in_memory_transport() -> rpc::InMemoryTransport {
 pub fn in_memory_client() -> KvStoreClient<rpc::InMemoryTransport> {
     KvStoreClient::new(in_memory_transport())
 }
+
+/// A TCP transport connected to a server for a fresh `MemoryKv`, listening on
+/// a free local port.
+pub async fn tcp_transport() -> rpc::TcpTransport {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = rpc::Server::new().register(KvStoreDispatcher::new(MemoryKv::default()));
+    tokio::spawn(server.serve_listener(listener));
+    rpc::TcpTransport::connect(addr).await.unwrap()
+}
