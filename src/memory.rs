@@ -1,7 +1,6 @@
 use crate::{
-    WireResponse,
-    error::TransportError,
-    transport::{ServiceDispatcher, Transport},
+    CallError, TransportError, codec,
+    transport::{ErasedDispatcher, ServiceDispatcher, ServiceRequest, Transport},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -19,19 +18,19 @@ use std::{collections::HashMap, sync::Arc};
 /// ```
 #[derive(Clone)]
 pub struct InMemoryTransport {
-    dispatchers: Arc<HashMap<String, Box<dyn ServiceDispatcher>>>,
+    dispatchers: Arc<HashMap<String, Box<dyn ErasedDispatcher>>>,
 }
 
 /// Builder for [`InMemoryTransport`].
 #[derive(Default)]
 pub struct InMemoryBuilder {
-    dispatchers: HashMap<String, Box<dyn ServiceDispatcher>>,
+    dispatchers: HashMap<String, Box<dyn ErasedDispatcher>>,
 }
 
 impl InMemoryBuilder {
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
         self.dispatchers
-            .insert(dispatcher.service_name().to_string(), Box::new(dispatcher));
+            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
         self
     }
 
@@ -49,34 +48,36 @@ impl InMemoryTransport {
 }
 
 impl Transport for InMemoryTransport {
-    async fn call(
-        &self,
-        service: &'static str,
-        method: &'static str,
-        payload: Vec<u8>,
-    ) -> Result<WireResponse, TransportError> {
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
         // Answer an unknown service the way the TCP server does, so callers see
         // `CallError::Protocol` on either transport.
-        let Some(dispatcher) = self.dispatchers.get(service) else {
-            return Ok(WireResponse::ProtocolError(format!(
-                "unknown service: {service}"
+        let Some(dispatcher) = self.dispatchers.get(R::SERVICE) else {
+            return Err(CallError::Protocol(format!(
+                "unknown service: {}",
+                R::SERVICE
             )));
         };
-        let reply = dispatcher.dispatch(method, &payload).await.await;
-        Ok(reply.into_handler_reply(service, method))
+        // Encoding both ways, though both ends are here, keeps tests honest
+        // about what would cross the wire.
+        let payload = codec::encode_request(&req)?;
+        let wire = match dispatcher.dispatch(&payload) {
+            Ok(decoded) => decoded.admit.await.await,
+            Err(refusal) => refusal,
+        };
+        codec::decode_reply(wire)
     }
 
     /// Runs the handler before returning, so fire-and-forget calls from one
     /// task run in order. One the server would drop, to an unknown service or
     /// method, is dropped here too.
-    async fn fire_and_forget(
-        &self,
-        service: &'static str,
-        method: &'static str,
-        payload: Vec<u8>,
-    ) -> Result<(), TransportError> {
-        if let Some(dispatcher) = self.dispatchers.get(service) {
-            dispatcher.dispatch(method, &payload).await.await;
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        if let Some(Ok(decoded)) = self
+            .dispatchers
+            .get(R::SERVICE)
+            .map(|dispatcher| dispatcher.dispatch(&payload))
+        {
+            decoded.admit.await.await;
         }
         Ok(())
     }

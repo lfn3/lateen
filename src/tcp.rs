@@ -289,7 +289,6 @@ mod tests {
         let frame = |id| RequestFrame {
             id,
             service: "S".into(),
-            method: "m".into(),
             payload: vec![0; 8],
         };
         for id in 0..100 {
@@ -330,7 +329,6 @@ mod tests {
         let frame = RequestFrame {
             id: Some(1),
             service: "S".into(),
-            method: "m".into(),
             payload: vec![0u8; DEFAULT_MAX_FRAME_SIZE],
         };
 

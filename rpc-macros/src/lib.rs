@@ -2,16 +2,24 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    FnArg, GenericArgument, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
-    TraitItemFn, Type, parse_macro_input,
+    FnArg, GenericArgument, Ident, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
+    TraitItemFn, Type, ext::IdentExt, parse_macro_input,
 };
 
 /// Derives an RPC client and server dispatcher from a trait definition.
 ///
 /// The trait itself becomes the **handler trait** (implement it server-side).
 /// The macro also generates:
+/// - `XxxRequest` — an enum with one variant per method, holding its argument
+/// - `XxxResponse` — an enum with one variant per method, holding its reply
 /// - `XxxClient<T: Transport>` — call service methods over any transport
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl
+///
+/// Each variant is named after its method in UpperCamelCase, so two methods
+/// that would share one, such as `get_all` and `getAll`, are rejected.
+///
+/// Methods are sent by their variant's position, so reordering them changes
+/// the wire format; renaming one does not.
 ///
 /// # Method signature requirements
 /// Each method must take `&self` plus at most one request argument, and return
@@ -55,6 +63,8 @@ pub fn rpc(_attr: TokenStream, item: TokenStream) -> TokenStream {
 struct MethodInfo<'a> {
     func: &'a TraitItemFn,
     name_str: String,
+    /// This method's variant in the request and response enums.
+    variant: Ident,
     req_type: Option<&'a Type>,
     returns: Returns<'a>,
 }
@@ -87,12 +97,59 @@ impl Returns<'_> {
             Self::InfallibleResult { .. } | Self::Plain { .. } => quote! { ! },
         }
     }
+
+    /// What the response variant holds: the whole `Result` for a method that
+    /// can fail, otherwise the value.
+    fn reply_type(&self) -> TokenStream2 {
+        match self {
+            Self::Fallible { ok, err } => quote! { ::std::result::Result<#ok, #err> },
+            Self::InfallibleResult { .. } | Self::Plain { .. } => self.ok_type(),
+        }
+    }
+}
+
+/// `snake_case` (or `r#raw`) to `UpperCamelCase`, or an error if that is not
+/// a usable identifier.
+fn variant_name(method: &Ident) -> syn::Result<Ident> {
+    let name: String = method
+        .unraw()
+        .to_string()
+        .split('_')
+        .flat_map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars))
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    // `self_` gives the keyword `Self`, and `_1` or `__` give no identifier.
+    let mut variant: Ident = syn::parse_str(&name).map_err(|_| {
+        syn::Error::new_spanned(
+            method,
+            format!("`{method}` gives no usable request variant name (got `{name}`); rename it"),
+        )
+    })?;
+    variant.set_span(method.span());
+    Ok(variant)
 }
 
 fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
-    let mut methods = Vec::new();
+    let mut methods: Vec<MethodInfo<'_>> = Vec::new();
     for item in &input.items {
         let TraitItem::Fn(func) = item else { continue };
+
+        let variant = variant_name(&func.sig.ident)?;
+        if let Some(other) = methods.iter().find(|m| m.variant == variant) {
+            return Err(syn::Error::new_spanned(
+                &func.sig.ident,
+                format!(
+                    "`{}` and `{}` would both be the request variant `{variant}`; rename one",
+                    other.func.sig.ident, func.sig.ident
+                ),
+            ));
+        }
 
         let req_type = func.sig.inputs.iter().find_map(|arg| match arg {
             FnArg::Typed(pt) => Some(pt.ty.as_ref()),
@@ -106,7 +163,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
 
         methods.push(MethodInfo {
             func,
-            name_str: func.sig.ident.to_string(),
+            name_str: func.sig.ident.unraw().to_string(),
+            variant,
             req_type,
             returns,
         });
@@ -164,13 +222,69 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
 
     let handler_items: Vec<TokenStream2> = input.items.iter().map(rewrite_handler_item).collect();
 
+    let request_ident = format_ident!("{}Request", trait_ident);
+    let response_ident = format_ident!("{}Response", trait_ident);
+    let names = Names {
+        trait_ident,
+        request: &request_ident,
+        response: &response_ident,
+    };
+
     let methods = collect_methods(&input)?;
-    let client_methods = methods
-        .iter()
-        .map(|m| gen_client_method(m, &service_name_lit));
-    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, trait_ident));
+    let client_methods = methods.iter().map(|m| gen_client_method(m, &names));
+    let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, &names));
+    let request_variants = methods.iter().map(|m| {
+        let variant = &m.variant;
+        match m.req_type {
+            Some(req_ty) => quote! { #variant(#req_ty) },
+            None => quote! { #variant },
+        }
+    });
+    let response_variants = methods.iter().map(|m| {
+        let variant = &m.variant;
+        let reply_ty = m.returns.reply_type();
+        quote! { #variant(#reply_ty) }
+    });
+    let method_names = methods.iter().map(|m| {
+        let variant = &m.variant;
+        let name = &m.name_str;
+        let pattern = match m.req_type {
+            Some(_) => quote! { Self::#variant(_) },
+            None => quote! { Self::#variant },
+        };
+        quote! { #pattern => #name }
+    });
+    let request_doc = format!("A call to one of [`{trait_ident}`]'s methods.");
+    let response_doc = format!("The reply to a [`{request_ident}`].");
 
     Ok(quote! {
+        // Postcard encodes the variant index, so the methods' order is part of
+        // the wire format.
+        #[doc = #request_doc]
+        #[derive(::rpc::__private::serde::Serialize, ::rpc::__private::serde::Deserialize)]
+        #[serde(crate = "::rpc::__private::serde")]
+        #vis enum #request_ident {
+            #(#request_variants,)*
+        }
+
+        #[doc = #response_doc]
+        #[derive(::rpc::__private::serde::Serialize, ::rpc::__private::serde::Deserialize)]
+        #[serde(crate = "::rpc::__private::serde")]
+        #vis enum #response_ident {
+            #(#response_variants,)*
+        }
+
+        impl ::rpc::ServiceRequest for #request_ident {
+            const SERVICE: &'static str = #service_name_lit;
+            type Response = #response_ident;
+
+            fn method(&self) -> &'static str {
+                match *self {
+                    #(#method_names,)*
+                }
+            }
+        }
+
         // Handler trait — user implements this for the server side.
         // async fn methods are rewritten to fn -> impl Future + Send so the
         // BoxFuture dispatcher can be sent across threads.
@@ -210,103 +324,109 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
         }
 
         impl<H: #trait_ident> ::rpc::ServiceDispatcher for #dispatcher_ident<H> {
-            fn service_name(&self) -> &'static str {
-                #service_name_lit
-            }
+            type Request = #request_ident;
 
-            // Admission only decodes the request, so requests run concurrently.
-            fn dispatch<'__a>(
-                &'__a self,
-                method: &'__a str,
-                payload: &'__a [u8],
-            ) -> ::rpc::BoxFuture<'__a, ::rpc::Reply> {
-                let reply: ::rpc::Reply = match method {
-                    #(#dispatch_arms,)*
-                    unknown => ::rpc::codec::reply_now(::rpc::WireResponse::ProtocolError(
-                        ::std::format!("unknown method: {}", unknown)
-                    )),
-                };
+            fn dispatch(
+                &self,
+                req: #request_ident,
+            ) -> ::rpc::BoxFuture<'_, ::rpc::Reply<#request_ident>> {
+                // Admitted at once, so requests run concurrently. The reply
+                // outlives `self`, so it holds its own handle to the handler.
+                let handler = ::std::sync::Arc::clone(&self.handler);
+                let reply: ::rpc::Reply<#request_ident> = ::std::boxed::Box::pin(async move {
+                    let handler: &H = &handler;
+                    match req {
+                        #(#dispatch_arms,)*
+                    }
+                });
                 ::std::boxed::Box::pin(::std::future::ready(reply))
             }
         }
     })
 }
 
-fn gen_client_method(m: &MethodInfo<'_>, service_name: &str) -> TokenStream2 {
+/// The generated types each method's code refers to.
+struct Names<'a> {
+    trait_ident: &'a Ident,
+    request: &'a Ident,
+    response: &'a Ident,
+}
+
+fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
+    let variant = &m.variant;
+    let Names {
+        request, response, ..
+    } = names;
     let resp_ty = m.returns.ok_type();
     let err_ty = m.returns.err_type();
 
-    // A method without an argument sends `()`, which encodes to an empty
-    // payload.
     let (param, req) = match m.req_type {
-        Some(req_ty) => (quote! { req: #req_ty }, quote! { req }),
-        None => (quote! {}, quote! { () }),
+        Some(req_ty) => (quote! { req: #req_ty }, quote! { #request::#variant(req) }),
+        None => (quote! {}, quote! { #request::#variant }),
     };
 
-    let call = match m.returns {
-        Returns::Fallible { .. } => quote! { ::rpc::codec::call },
+    let reply = match m.returns {
+        Returns::Fallible { .. } => quote! { reply.map_err(::rpc::CallError::Service) },
         Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
-            quote! { ::rpc::codec::call_infallible }
+            quote! { ::std::result::Result::Ok(reply) }
         }
     };
+    let mismatch = format!("the server did not answer `{method_lit}` with its reply");
 
     quote! {
-        pub fn #method_ident(&self, #param) -> ::rpc::Call<'_, T, #resp_ty, #err_ty> {
-            #call(&self.transport, #service_name, #method_lit, #req)
+        pub fn #method_ident(
+            &self,
+            #param
+        ) -> ::rpc::Call<'_, T, #request, #resp_ty, #err_ty> {
+            ::rpc::Call::new(&self.transport, #req, |reply| match reply {
+                #response::#variant(reply) => #reply,
+                #[allow(unreachable_patterns)]
+                _ => ::std::result::Result::Err(
+                    ::rpc::CallError::Protocol(::std::string::String::from(#mismatch)),
+                ),
+            })
         }
     }
 }
 
-fn gen_dispatch_arm(m: &MethodInfo<'_>, trait_ident: &syn::Ident) -> TokenStream2 {
+fn gen_dispatch_arm(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
-    let method_lit = &m.name_str;
+    let variant = &m.variant;
+    let Names {
+        trait_ident,
+        request,
+        response,
+    } = names;
     // Synchronous handler methods return their value directly; only async
     // ones produce a future to await.
     let await_ = m.func.sig.asyncness.map(|_| quote! { .await });
-    // Call through the handler trait rather than with method syntax on the
-    // `Arc<H>`: method syntax would pick any same-named method that `Arc`
-    // itself has (`clone`, `as_ref`) or that a trait in scope at the
-    // `#[rpc]` site implements for `Arc<H>`, ahead of the handler's own.
+    // Call through the handler trait rather than with method syntax: method
+    // syntax would pick any same-named method that a trait in scope at the
+    // `#[rpc]` site implements for `H` or `&H`, ahead of the handler's own.
     let method_path = quote! { <H as #trait_ident>::#method_ident };
 
-    let (args, call) = match m.req_type {
+    let (pattern, call) = match m.req_type {
         Some(_) => (
-            quote! { req },
-            quote! { #method_path(&*handler, req) #await_ },
+            quote! { #request::#variant(req) },
+            quote! { #method_path(handler, req) #await_ },
         ),
-        None => (quote! { () }, quote! { #method_path(&*handler) #await_ }),
-    };
-    let req_ty = match m.req_type {
-        Some(req_ty) => quote! { #req_ty },
-        None => quote! { () },
-    };
-
-    let respond = match &m.returns {
-        Returns::Fallible { ok: ok_ty, err } => quote! {
-            let result: ::std::result::Result<#ok_ty, #err> = #call;
-            ::rpc::codec::respond(&result)
-        },
-        Returns::InfallibleResult { ret, .. } => quote! {
-            let ::std::result::Result::Ok(resp): #ret = #call;
-            ::rpc::codec::respond_ok(&resp)
-        },
-        Returns::Plain { ok: ok_ty } => quote! {
-            let resp: #ok_ty = #call;
-            ::rpc::codec::respond_ok(&resp)
-        },
+        None => (
+            quote! { #request::#variant },
+            quote! { #method_path(handler) #await_ },
+        ),
     };
 
-    quote! {
-        #method_lit => match ::rpc::codec::decode_request::<#req_ty>(payload) {
-            ::std::result::Result::Ok(#args) => {
-                let handler = ::std::sync::Arc::clone(&self.handler);
-                ::std::boxed::Box::pin(async move { #respond })
-            }
-            ::std::result::Result::Err(response) => ::rpc::codec::reply_now(response),
-        }
-    }
+    let reply = match &m.returns {
+        Returns::Fallible { .. } | Returns::Plain { .. } => quote! { #call },
+        Returns::InfallibleResult { ret, .. } => quote! {{
+            let ::std::result::Result::Ok(reply): #ret = #call;
+            reply
+        }},
+    };
+
+    quote! { #pattern => #response::#variant(#reply) }
 }
 
 fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
@@ -365,5 +485,48 @@ fn is_uninhabited(ty: &Type) -> bool {
                     .is_some_and(|s| s.ident == "Infallible" && s.arguments.is_none())
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variant(method: &str) -> String {
+        variant_name(&syn::parse_str::<Ident>(method).unwrap())
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn variant_names_are_upper_camel_case() {
+        assert_eq!(variant("get"), "Get");
+        assert_eq!(variant("add_later"), "AddLater");
+        assert_eq!(variant("r#type"), "Type");
+        assert_eq!(variant("_private"), "Private");
+    }
+
+    #[test]
+    fn methods_without_a_usable_variant_name_are_rejected() {
+        for method in ["self_", "_1", "__"] {
+            let ident = syn::parse_str::<Ident>(method).unwrap();
+            let err = variant_name(&ident).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("`{method}` gives no usable request variant name")),
+                "{method}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn methods_sharing_a_variant_are_rejected() {
+        let input: ItemTrait = syn::parse_quote! {
+            pub trait Clash {
+                fn get_all(&self) -> u32;
+                fn getAll(&self) -> u32;
+            }
+        };
+        let err = expand_rpc(input).unwrap_err().to_string();
+        assert!(err.contains("`get_all` and `getAll`"), "got {err:?}");
     }
 }

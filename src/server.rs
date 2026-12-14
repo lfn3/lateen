@@ -1,8 +1,8 @@
 use crate::{
-    WireResponse, codec,
+    BoxFuture, WireResponse,
     frame::{RequestFrame, ResponseFrame},
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::{Reply, ServiceDispatcher},
+    transport::{Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
 };
 use futures_util::{
     StreamExt,
@@ -31,7 +31,7 @@ use tokio::{
     task::JoinSet,
 };
 
-type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
+type Dispatchers = HashMap<String, Box<dyn ErasedDispatcher>>;
 
 /// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
 ///
@@ -116,7 +116,7 @@ impl Server {
 
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
         self.dispatchers
-            .insert(dispatcher.service_name().to_string(), Box::new(dispatcher));
+            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
         self
     }
 
@@ -801,53 +801,57 @@ async fn admit(
     let RequestFrame {
         id,
         service,
-        method,
         payload,
     } = frame;
-    let reply = admit_frame(dispatchers, &service, &method, &payload).await;
+    let (method, reply) = admit_frame(dispatchers, &service, &payload).await;
     async move {
         // A panicking handler must still produce a response, or its caller
         // waits forever; under `serve_connection` the panic would also unwind
         // through the whole connection, and every request on it.
-        let reply = CatchUnwind(Some(reply))
+        let payload = CatchUnwind(Some(reply))
             .await
-            .unwrap_or_else(|_panic| panicked(&service, &method));
-        let response = ResponseFrame {
-            id: id?,
-            payload: reply.into_handler_reply(&service, &method),
-        };
+            .unwrap_or_else(|_panic| panicked(&service, method));
+        let response = ResponseFrame { id: id?, payload };
         encode_response(&response)
     }
 }
 
 /// Routes one request to its service's dispatcher and admits it, turning a
-/// panic in the dispatcher or its future into a protocol error.
+/// panic in the dispatcher or its future into a protocol error. Returns the
+/// method, if the request decoded, and the future that runs it.
 async fn admit_frame(
     dispatchers: &Dispatchers,
     service: &str,
-    method: &str,
     payload: &[u8],
-) -> Reply {
+) -> (Option<&'static str>, BoxFuture<'static, WireResponse>) {
+    let now =
+        |response| -> BoxFuture<'static, WireResponse> { Box::pin(std::future::ready(response)) };
     let Some(dispatcher) = dispatchers.get(service) else {
         let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
-        return codec::reply_now(unknown);
+        return (None, now(unknown));
     };
 
     // The dispatcher's future goes straight into `CatchUnwind`, not behind an
     // `.await` in this function: if it were awaited here, a panic in its
     // `poll` would drop it while unwinding, and a second panic from its
     // destructor would abort the process.
-    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, payload))) {
-        Ok(future) => match CatchUnwind(Some(future)).await {
-            Ok(reply) => reply,
-            Err(_panic) => codec::reply_now(panicked(service, method)),
+    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(payload))) {
+        Ok(Ok(Decoded { method, admit })) => match CatchUnwind(Some(admit)).await {
+            Ok(reply) => (Some(method), reply),
+            Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
         },
-        Err(_panic) => codec::reply_now(panicked(service, method)),
+        Ok(Err(refusal)) => (None, now(refusal)),
+        // The request type's own `Deserialize`, or its `method`, panicked:
+        // no handler has run.
+        Err(_panic) => (None, now(panicked(service, None))),
     }
 }
 
-fn panicked(service: &str, method: &str) -> WireResponse {
-    WireResponse::ProtocolError(format!("handler panicked: {service}.{method}"))
+fn panicked(service: &str, method: Option<&str>) -> WireResponse {
+    WireResponse::ProtocolError(match method {
+        Some(method) => format!("handler panicked: {service}.{method}"),
+        None => format!("decoding a request for {service} panicked"),
+    })
 }
 
 /// Polls a future, turning a panic during any poll into `Err` with the panic

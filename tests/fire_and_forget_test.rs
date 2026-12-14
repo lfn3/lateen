@@ -11,6 +11,7 @@ use rpc::{
     framing::{read_frame, write_frame},
     rpc,
 };
+use serde::Serialize;
 use std::{future::IntoFuture, pin::pin, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -66,14 +67,17 @@ async fn serve(server: Server) -> std::net::SocketAddr {
     addr
 }
 
-fn request(id: Option<u32>, service: &str, method: &str, payload: Vec<u8>) -> Vec<u8> {
+fn request(id: Option<u32>, service: &str, payload: Vec<u8>) -> Vec<u8> {
     let frame = RequestFrame {
         id,
         service: service.into(),
-        method: method.into(),
         payload,
     };
     postcard::to_allocvec(&frame).unwrap()
+}
+
+fn encode(req: &impl Serialize) -> Vec<u8> {
+    postcard::to_allocvec(req).unwrap()
 }
 
 async fn read_response(stream: &mut TcpStream) -> ResponseFrame {
@@ -138,20 +142,20 @@ async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
     let mut stream = TcpStream::connect(serve(server).await).await.unwrap();
 
-    let text = postcard::to_allocvec("hi").unwrap();
+    let note = encode(&NotesRequest::Note("hi".into()));
     for frame in [
-        request(None, "Notes", "note", text),
-        request(None, "Notes", "ping", Vec::new()),
-        // Ones the server cannot route are dropped too.
-        request(None, "Nowhere", "note", Vec::new()),
-        request(None, "Notes", "nothing", Vec::new()),
-        request(None, "Notes", "note", vec![0xff]),
+        request(None, "Notes", note.clone()),
+        request(None, "Notes", encode(&NotesRequest::Ping)),
+        // Ones the server cannot route are dropped too: an unknown service,
+        // an unknown method, and arguments that don't decode.
+        request(None, "Nowhere", note),
+        request(None, "Notes", vec![9]),
+        request(None, "Notes", vec![0, 0xff]),
     ] {
         write_frame(&mut stream, &frame).await.unwrap();
     }
-    write_frame(&mut stream, &request(Some(3), "Notes", "ping", Vec::new()))
-        .await
-        .unwrap();
+    let ping = request(Some(3), "Notes", encode(&NotesRequest::Ping));
+    write_frame(&mut stream, &ping).await.unwrap();
 
     assert_eq!(read_response(&mut stream).await.id, 3);
     // Handlers run concurrently, so in any order. The call pings too.
@@ -168,7 +172,7 @@ async fn gets_no_response_over_tcp() {
 async fn unroutable_is_dropped_in_memory() {
     let transport = InMemoryTransport::builder().build();
     transport
-        .fire_and_forget("Nowhere", "note", Vec::new())
+        .fire_and_forget(NotesRequest::Note("lost".into()))
         .await
         .unwrap();
 }
@@ -226,13 +230,10 @@ async fn runs_when_read_after_shutdown_starts() {
     let going_away = read_response(&mut stream).await;
     assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
 
-    let text = postcard::to_allocvec("late").unwrap();
-    write_frame(&mut stream, &request(None, "Notes", "note", text))
-        .await
-        .unwrap();
-    write_frame(&mut stream, &request(Some(5), "Notes", "ping", Vec::new()))
-        .await
-        .unwrap();
+    let note = request(None, "Notes", encode(&NotesRequest::Note("late".into())));
+    write_frame(&mut stream, &note).await.unwrap();
+    let ping = request(Some(5), "Notes", encode(&NotesRequest::Ping));
+    write_frame(&mut stream, &ping).await.unwrap();
 
     let refusal = read_response(&mut stream).await;
     assert_eq!(refusal.id, 5);
@@ -335,9 +336,10 @@ pub trait Inbox {
 /// Queues each request for one worker while admitting it, as an actor's
 /// mailbox would, so the worker sees a connection's requests in the order
 /// they were sent. The queue is bounded, so admitting waits while it is full.
-/// Written by hand against the `Inbox` trait's wire format.
+/// Written by hand for the `Inbox` trait's messages.
 mod mailbox {
-    use rpc::{BoxFuture, Reply, ServiceDispatcher, WireResponse, codec};
+    use super::{InboxRequest, InboxResponse};
+    use rpc::{BoxFuture, Reply, ServiceDispatcher};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, oneshot};
 
@@ -367,29 +369,18 @@ mod mailbox {
     }
 
     impl ServiceDispatcher for Mailbox {
-        fn service_name(&self) -> &'static str {
-            "Inbox"
-        }
+        type Request = InboxRequest;
 
         #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-        fn dispatch<'a>(&'a self, method: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Reply> {
+        fn dispatch(&self, req: InboxRequest) -> BoxFuture<'_, Reply<InboxRequest>> {
             Box::pin(async move {
-                if method != "push" {
-                    let unknown = WireResponse::ProtocolError(format!("unknown: {method}"));
-                    return codec::reply_now(unknown);
-                }
-                let n: u32 = match codec::decode_request(payload) {
-                    Ok(n) => n,
-                    Err(response) => return codec::reply_now(response),
-                };
+                let InboxRequest::Push(n) = req;
                 let (tx, rx) = oneshot::channel();
                 let _ = self.0.send((n, tx)).await;
-                let reply: Reply = Box::pin(async move {
-                    match rx.await {
-                        Ok(count) => codec::respond_ok(&count),
-                        Err(_) => WireResponse::ProtocolError("worker stopped".into()),
-                    }
-                });
+                let reply: Reply<InboxRequest> =
+                    Box::pin(
+                        async move { InboxResponse::Push(rx.await.expect("the worker stopped")) },
+                    );
                 reply
             })
         }
@@ -489,21 +480,17 @@ struct Gated {
 }
 
 impl rpc::ServiceDispatcher for Gated {
-    fn service_name(&self) -> &'static str {
-        "Inbox"
-    }
+    type Request = InboxRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch<'a>(
-        &'a self,
-        _method: &'a str,
-        payload: &'a [u8],
-    ) -> rpc::BoxFuture<'a, rpc::Reply> {
+    fn dispatch(&self, req: InboxRequest) -> rpc::BoxFuture<'_, rpc::Reply<InboxRequest>> {
         Box::pin(async move {
             let _ = self.gate.clone().wait_for(|&open| open).await;
-            let n = rpc::codec::decode_request(payload).unwrap_or(u32::MAX);
+            let InboxRequest::Push(n) = req;
             let _ = self.admitted.send(n);
-            rpc::codec::reply_now(rpc::codec::respond_ok(&n))
+            let reply: rpc::Reply<InboxRequest> =
+                Box::pin(std::future::ready(InboxResponse::Push(n)));
+            reply
         })
     }
 }
@@ -557,14 +544,13 @@ async fn full_admission_queue_stops_reading() {
 async fn full_admission_queue_stops_reading_with(admission_queue_bytes: usize) {
     let (server, gate, _admitted) = gated_server(admission_queue_bytes);
     let transport = TcpTransport::connect(serve(server).await).await.unwrap();
-    let notes = NotesClient::new(transport.clone());
+    let inbox = InboxClient::new(transport.clone());
+    let notes = NotesClient::new(transport);
 
-    // One being admitted, and more than the queue holds waiting behind it.
-    for _ in 0..4 {
-        transport
-            .fire_and_forget("Inbox", "push", vec![0; 512])
-            .await
-            .unwrap();
+    // One being admitted, and more than the queue holds waiting behind it:
+    // each request is at least 9 bytes.
+    for n in 0..256 {
+        inbox.push(n).fire_and_forget().await.unwrap();
     }
     let mut ping = pin!(notes.ping().into_future());
     let held_up = tokio::time::timeout(Duration::from_millis(200), &mut ping).await;

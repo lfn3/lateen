@@ -139,14 +139,17 @@ async fn inmemory_concurrent_calls() {
 // ── Protocol errors ───────────────────────────────────────────────────────────
 
 /// A client-side view of `PingService` that has drifted from the server: it
-/// knows a method the server lacks, and sends `ping` a request type the server
-/// cannot decode. The trait name, and so the service name, is the same.
+/// knows a method the server lacks, sends `ping` a request type the server
+/// cannot decode, and calls `reject` by another name, which still works
+/// because methods are sent by position. The trait name, and so the service
+/// name, is the same.
 mod drifted {
-    use super::{PingError, PingResponse};
+    use super::{PingError, PingRequest, PingResponse};
 
     #[rpc::rpc]
     pub trait PingService {
         async fn ping(&self, req: u32) -> Result<PingResponse, PingError>;
+        async fn renamed_reject(&self, req: PingRequest) -> Result<PingResponse, PingError>;
         async fn missing(&self) -> Result<PingResponse, PingError>;
     }
 }
@@ -164,7 +167,17 @@ async fn inmemory_unknown_method_is_protocol_error() {
     let rpc::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
-    assert_eq!(msg, "unknown method: missing");
+    assert_eq!(msg, "PingService has no method #2; it has 2");
+}
+
+#[tokio::test]
+async fn renaming_a_method_keeps_its_place_on_the_wire() {
+    let req = PingRequest { text: "x".into() };
+    let err = drifted_client().renamed_reject(req).await.unwrap_err();
+    assert!(
+        matches!(&err, rpc::CallError::Service(e) if e.message == "rejected: x"),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -172,10 +185,12 @@ async fn inmemory_undecodable_request_is_protocol_error() {
     // A u32 of 1_000_000 decodes as a string length far past the end of the
     // payload, so the server cannot deserialize a PingRequest from it.
     let err = drifted_client().ping(1_000_000).await.unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {err:?}");
+    };
     assert!(
-        matches!(err, rpc::CallError::Protocol(_)),
-        "expected CallError::Protocol, got {:?}",
-        err
+        msg.starts_with("could not decode the arguments of PingService method #0 (Ping): "),
+        "got {msg:?}"
     );
 }
 
@@ -271,14 +286,13 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
-    let payload = postcard::to_allocvec(&PingRequest {
+    let payload = postcard::to_allocvec(&PingServiceRequest::Ping(PingRequest {
         text: "after".into(),
-    })
+    }))
     .unwrap();
     let request = RequestFrame {
         id: Some(7),
         service: "PingService".into(),
-        method: "ping".into(),
         payload,
     };
     write_frame(&mut stream, &postcard::to_allocvec(&request).unwrap())
@@ -294,7 +308,9 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     let rpc::WireResponse::Ok(bytes) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
+    let PingServiceResponse::Ping(Ok(resp)) = postcard::from_bytes(&bytes).unwrap() else {
+        panic!("expected the reply to ping");
+    };
     assert_eq!(resp.echo, "pong: after");
 }
 
@@ -400,10 +416,9 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
     let request = RequestFrame {
         id: Some(1),
         service: "PingService".into(),
-        method: "ping".into(),
-        payload: postcard::to_allocvec(&PingRequest {
+        payload: postcard::to_allocvec(&PingServiceRequest::Ping(PingRequest {
             text: "duplex".into(),
-        })
+        }))
         .unwrap(),
     };
     write_frame(&mut client, &postcard::to_allocvec(&request).unwrap())
@@ -414,7 +429,9 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
     let rpc::WireResponse::Ok(bytes) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    let resp: PingResponse = postcard::from_bytes(&bytes).unwrap();
+    let PingServiceResponse::Ping(Ok(resp)) = postcard::from_bytes(&bytes).unwrap() else {
+        panic!("expected the reply to ping");
+    };
     assert_eq!(resp.echo, "pong: duplex");
 
     drop(conn_tx);
@@ -571,16 +588,39 @@ async fn tcp_handler_panic_is_protocol_error() {
     assert_eq!(resp.echo, "pong: after");
 }
 
-/// A hand-written dispatcher whose futures panic when dropped, after they
-/// have either finished or panicked while polled. Methods starting `admit_`
-/// do so in admission, the others in the reply.
+/// A hand-written dispatcher whose future panics when dropped, after it has
+/// either returned a reply or panicked while polled. For the `Admit` methods,
+/// it is the admitting future that does.
 mod drop_panics {
-    use rpc::{Reply, ServiceDispatcher, WireResponse, codec};
+    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
+    use serde::{Deserialize, Serialize};
     use std::{
         future::Future,
         pin::Pin,
         task::{Context, Poll},
     };
+
+    #[derive(Serialize, Deserialize)]
+    pub enum Request {
+        Ok,
+        PanicInPoll,
+        AdmitOk,
+        AdmitPanicInPoll,
+    }
+
+    impl ServiceRequest for Request {
+        const SERVICE: &'static str = "DropPanics";
+        type Response = ();
+
+        fn method(&self) -> &'static str {
+            match self {
+                Self::Ok => "ok",
+                Self::PanicInPoll => "panic_in_poll",
+                Self::AdmitOk => "admit_ok",
+                Self::AdmitPanicInPoll => "admit_panic_in_poll",
+            }
+        }
+    }
 
     pub struct Dispatcher;
 
@@ -607,27 +647,24 @@ mod drop_panics {
     }
 
     impl ServiceDispatcher for Dispatcher {
-        fn service_name(&self) -> &'static str {
-            "DropPanics"
-        }
+        type Request = Request;
 
-        fn dispatch<'a>(
-            &'a self,
-            method: &'a str,
-            _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, Reply> {
-            let ok = || WireResponse::Ok(Vec::new());
-            match method.strip_prefix("admit_") {
-                Some(method) => Box::pin(PanicOnDrop {
-                    panic_in_poll: method == "panic_in_poll",
-                    output: Some(codec::reply_now(ok())),
-                }),
-                None => {
-                    let reply: Reply = Box::pin(PanicOnDrop {
-                        panic_in_poll: method == "panic_in_poll",
-                        output: Some(ok()),
+        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+            let panic_in_poll = matches!(req, Request::PanicInPoll | Request::AdmitPanicInPoll);
+            match req {
+                Request::Ok | Request::PanicInPoll => {
+                    let reply: Reply<Request> = Box::pin(PanicOnDrop {
+                        panic_in_poll,
+                        output: Some(()),
                     });
                     Box::pin(std::future::ready(reply))
+                }
+                Request::AdmitOk | Request::AdmitPanicInPoll => {
+                    let reply: Reply<Request> = Box::pin(std::future::ready(()));
+                    Box::pin(PanicOnDrop {
+                        panic_in_poll,
+                        output: Some(reply),
+                    })
                 }
             }
         }
@@ -636,7 +673,8 @@ mod drop_panics {
 
 #[tokio::test]
 async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
-    use rpc::{Transport, WireResponse};
+    use drop_panics::Request;
+    use rpc::{CallError, ServiceRequest, Transport};
 
     let server = Server::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -646,24 +684,20 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
         .await
         .unwrap();
 
-    let call = |method| {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            transport.call("DropPanics", method, Vec::new()),
-        )
-    };
+    let call = |req| tokio::time::timeout(std::time::Duration::from_secs(5), transport.call(req));
 
-    for prefix in ["", "admit_"] {
+    for (ok, panics) in [
+        (Request::Ok, Request::PanicInPoll),
+        (Request::AdmitOk, Request::AdmitPanicInPoll),
+    ] {
         // The reply was ready before the drop panicked, so it is still sent.
-        let resp = call(format!("{prefix}ok").leak()).await.expect("no reply");
-        assert!(matches!(resp, Ok(WireResponse::Ok(_))), "got {resp:?}");
+        call(ok).await.expect("no reply").unwrap();
 
         // Poll panicked, then the drop panicked too: still one protocol error.
-        let method = format!("{prefix}panic_in_poll").leak();
-        let resp = call(method).await.expect("no reply").unwrap();
-        let expected = format!("handler panicked: DropPanics.{method}");
+        let expected = format!("handler panicked: DropPanics.{}", panics.method());
+        let resp = call(panics).await.expect("no reply");
         assert!(
-            matches!(&resp, WireResponse::ProtocolError(m) if *m == expected),
+            matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
             "got {resp:?}"
         );
     }
@@ -678,66 +712,121 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 }
 
 /// A hand-written dispatcher that panics in `dispatch` itself, before it
-/// returns a future, or for `admit`, while that future admits the request.
-/// Generated dispatchers can't do either: they admit at once, and their work
-/// is all inside the reply.
+/// returns a future, or for `Admit`, while admitting. Generated dispatchers
+/// can't: their work is all inside the reply.
 mod dispatch_panics {
-    use rpc::{Reply, ServiceDispatcher};
+    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Copy, Serialize, Deserialize)]
+    pub enum Request {
+        Boom,
+        Admit,
+    }
+
+    impl ServiceRequest for Request {
+        const SERVICE: &'static str = "DispatchPanics";
+        type Response = ();
+
+        fn method(&self) -> &'static str {
+            match self {
+                Self::Boom => "boom",
+                Self::Admit => "admit",
+            }
+        }
+    }
 
     pub struct Dispatcher;
 
     impl ServiceDispatcher for Dispatcher {
-        fn service_name(&self) -> &'static str {
-            "DispatchPanics"
-        }
+        type Request = Request;
 
-        fn dispatch<'a>(
-            &'a self,
-            method: &'a str,
-            _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, Reply> {
-            if method == "admit" {
-                return Box::pin(std::future::poll_fn(|_| -> std::task::Poll<Reply> {
-                    panic!("admission bug")
-                }));
+        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+            match req {
+                Request::Boom => panic!("dispatch bug"),
+                Request::Admit => Box::pin(std::future::poll_fn(
+                    |_| -> std::task::Poll<Reply<Request>> { panic!("admission bug") },
+                )),
             }
-            panic!("dispatch bug");
+        }
+    }
+}
+
+/// A request whose `Deserialize` panics, before the method is known.
+mod decode_panics {
+    use rpc::{ServiceDispatcher, ServiceRequest};
+    use serde::{Deserialize, Deserializer, Serialize};
+
+    #[derive(Serialize)]
+    pub struct Request;
+
+    impl<'de> Deserialize<'de> for Request {
+        fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+            panic!("decode bug");
+        }
+    }
+
+    impl ServiceRequest for Request {
+        const SERVICE: &'static str = "DecodePanics";
+        type Response = ();
+
+        fn method(&self) -> &'static str {
+            "m"
+        }
+    }
+
+    pub struct Dispatcher;
+
+    impl ServiceDispatcher for Dispatcher {
+        type Request = Request;
+
+        fn dispatch(&self, _req: Request) -> rpc::BoxFuture<'_, rpc::Reply<Request>> {
+            let reply: rpc::Reply<Request> = Box::pin(std::future::ready(()));
+            Box::pin(std::future::ready(reply))
         }
     }
 }
 
 #[tokio::test]
 async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
-    use rpc::{Transport, WireResponse};
+    use rpc::{CallError, ServiceRequest, Transport};
 
     let server = Server::new()
         .register(PingServiceDispatcher::new(EchoHandler))
-        .register(dispatch_panics::Dispatcher);
+        .register(dispatch_panics::Dispatcher)
+        .register(decode_panics::Dispatcher);
     let port = start_server_with(server).await;
     let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    fn within<F: Future>(call: F) -> tokio::time::Timeout<F> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), call)
+    }
 
-    for method in ["boom", "admit"] {
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            transport.call("DispatchPanics", method, Vec::new()),
-        )
-        .await
-        .expect("no reply to a call whose dispatcher panicked")
-        .unwrap();
-        let expected = format!("handler panicked: DispatchPanics.{method}");
+    for req in [
+        dispatch_panics::Request::Boom,
+        dispatch_panics::Request::Admit,
+    ] {
+        let resp = within(transport.call(req))
+            .await
+            .expect("no reply to a call whose dispatcher panicked");
+        let expected = format!("handler panicked: DispatchPanics.{}", req.method());
         assert!(
-            matches!(&resp, WireResponse::ProtocolError(m) if *m == expected),
+            matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
             "got {resp:?}"
         );
 
         // Without a reply wanted, the panic is dropped.
-        transport
-            .fire_and_forget("DispatchPanics", method, Vec::new())
-            .await
-            .unwrap();
+        transport.fire_and_forget(req).await.unwrap();
     }
+
+    let resp = within(transport.call(decode_panics::Request))
+        .await
+        .expect("no reply to a call whose request panicked while decoding");
+    assert!(
+        matches!(&resp, Err(CallError::Protocol(m)) if m == "decoding a request for DecodePanics panicked"),
+        "got {resp:?}"
+    );
 
     // The connection and the other service keep working.
     let resp = PingServiceClient::new(transport)
@@ -793,53 +882,35 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
     assert_eq!(small, vec![0; 16]);
 }
 
-/// A hand-written dispatcher that answers every call with `ShuttingDown`.
-mod claims_shutdown {
-    use rpc::{ServiceDispatcher, WireResponse};
+/// A hand-written `PingService` dispatcher that answers every call with the
+/// reply to `reject`.
+struct WrongReply;
 
-    pub struct Dispatcher;
+impl rpc::ServiceDispatcher for WrongReply {
+    type Request = PingServiceRequest;
 
-    impl ServiceDispatcher for Dispatcher {
-        fn service_name(&self) -> &'static str {
-            "ClaimsShutdown"
-        }
-
-        fn dispatch<'a>(
-            &'a self,
-            _method: &'a str,
-            _payload: &'a [u8],
-        ) -> rpc::BoxFuture<'a, rpc::Reply> {
-            Box::pin(std::future::ready(rpc::codec::reply_now(
-                WireResponse::ShuttingDown,
-            )))
-        }
+    fn dispatch(
+        &self,
+        _req: PingServiceRequest,
+    ) -> rpc::BoxFuture<'_, rpc::Reply<PingServiceRequest>> {
+        let reply: rpc::Reply<PingServiceRequest> = Box::pin(async {
+            PingServiceResponse::Reject(Ok(PingResponse {
+                echo: "wrong".into(),
+            }))
+        });
+        Box::pin(std::future::ready(reply))
     }
 }
 
-/// Only the server refuses calls. A handler that returns `ShuttingDown` has
-/// run, so its caller gets a protocol error, not one saying the call did not
-/// run and is safe to retry.
 #[tokio::test]
-async fn a_handler_cannot_claim_the_server_is_shutting_down() {
-    use rpc::{Transport, WireResponse};
-
-    let expected = "ClaimsShutdown.m returned ShuttingDown, which only the server may send";
-    let in_memory = InMemoryTransport::builder()
-        .register(claims_shutdown::Dispatcher)
-        .build();
-    let resp = in_memory.call("ClaimsShutdown", "m", Vec::new()).await;
-    assert!(
-        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
-        "got {resp:?}"
-    );
-
-    let port = start_server_with(Server::new().register(claims_shutdown::Dispatcher)).await;
-    let tcp = TcpTransport::connect(format!("127.0.0.1:{port}"))
+async fn reply_to_another_method_is_protocol_error() {
+    let transport = InMemoryTransport::builder().register(WrongReply).build();
+    let err = PingServiceClient::new(transport)
+        .ping(PingRequest { text: "x".into() })
         .await
-        .unwrap();
-    let resp = tcp.call("ClaimsShutdown", "m", Vec::new()).await;
-    assert!(
-        matches!(&resp, Ok(WireResponse::ProtocolError(m)) if m == expected),
-        "got {resp:?}"
-    );
+        .unwrap_err();
+    let rpc::CallError::Protocol(msg) = err else {
+        panic!("expected CallError::Protocol, got {err:?}");
+    };
+    assert_eq!(msg, "the server did not answer `ping` with its reply");
 }

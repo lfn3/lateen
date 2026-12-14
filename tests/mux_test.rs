@@ -6,7 +6,7 @@ use std::time::Duration;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc::{
-    MultiplexedTransport, RpcSink, RpcSource, Transport, TransportError, WireResponse,
+    MultiplexedTransport, RpcSink, RpcSource, TransportError, WireResponse,
     frame::{RequestFrame, ResponseFrame},
 };
 use tokio::sync::mpsc;
@@ -90,14 +90,13 @@ fn unwrap_ok(resp: WireResponse) -> Vec<u8> {
 // ── Request routing ───────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn request_frame_carries_service_method_and_payload() {
+async fn request_frame_carries_service_and_payload() {
     let mut h = harness();
     let t = h.transport.clone();
-    let call = tokio::spawn(async move { t.call("Svc", "method", vec![1, 2, 3]).await });
+    let call = tokio::spawn(async move { t.call_encoded("Svc", vec![1, 2, 3]).await });
 
     let req = within(h.requests.recv()).await.unwrap();
     assert_eq!(req.service, "Svc");
-    assert_eq!(req.method, "method");
     assert_eq!(req.payload, vec![1, 2, 3]);
 
     h.responses.send(ok(req.id.unwrap(), b"done")).unwrap();
@@ -110,7 +109,7 @@ async fn each_call_gets_a_distinct_id() {
     let mut h = harness();
     for _ in 0..3 {
         let t = h.transport.clone();
-        tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
+        tokio::spawn(async move { t.call_encoded("Svc", vec![]).await });
     }
     let mut ids = Vec::new();
     for _ in 0..3 {
@@ -134,7 +133,7 @@ async fn responses_in_any_order_reach_the_right_caller(tc: TestCase) {
     let calls: Vec<_> = (0..keys.len())
         .map(|i| {
             let t = h.transport.clone();
-            tokio::spawn(async move { t.call("Svc", "m", vec![i as u8]).await })
+            tokio::spawn(async move { t.call_encoded("Svc", vec![i as u8]).await })
         })
         .collect();
 
@@ -163,7 +162,7 @@ async fn responses_in_any_order_reach_the_right_caller(tc: TestCase) {
 async fn response_with_unknown_id_is_ignored() {
     let mut h = harness();
     let t = h.transport.clone();
-    let call = tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
+    let call = tokio::spawn(async move { t.call_encoded("Svc", vec![]).await });
     let id = within(h.requests.recv()).await.unwrap().id.unwrap();
 
     // A stray response must not be delivered to, or break, the pending call.
@@ -181,7 +180,7 @@ async fn response_with_unknown_id_is_ignored() {
 async fn fire_and_forget_is_sent_without_an_id() {
     let mut h = harness();
     for i in 0..3u8 {
-        within(h.transport.fire_and_forget("Svc", "m", vec![i]))
+        within(h.transport.fire_and_forget_encoded("Svc", vec![i]))
             .await
             .unwrap();
     }
@@ -200,7 +199,7 @@ async fn fire_and_forget_after_source_closes_fails() {
     // Let the reader task observe the closed source and exit.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.fire_and_forget("Svc", "m", vec![]))
+    let err = within(h.transport.fire_and_forget_encoded("Svc", vec![]))
         .await
         .unwrap_err();
     assert!(
@@ -216,7 +215,7 @@ async fn fire_and_forget_after_going_away_fails_unsent() {
     // Let the reader task observe GOING_AWAY.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.fire_and_forget("Svc", "m", vec![]))
+    let err = within(h.transport.fire_and_forget_encoded("Svc", vec![]))
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
@@ -228,7 +227,7 @@ async fn fire_and_forget_sink_failure_is_returned() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
 
-    let err = within(transport.fire_and_forget("Svc", "m", vec![]))
+    let err = within(transport.fire_and_forget_encoded("Svc", vec![]))
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::SendError), "got {err:?}");
@@ -239,7 +238,7 @@ async fn sink_failure_is_returned_to_the_caller() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
     let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
 
-    let err = within(transport.call("Svc", "m", vec![]))
+    let err = within(transport.call_encoded("Svc", vec![]))
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::SendError), "got {err:?}");
@@ -249,7 +248,7 @@ async fn sink_failure_is_returned_to_the_caller() {
 async fn pending_call_fails_when_the_source_closes() {
     let mut h = harness();
     let t = h.transport.clone();
-    let call = tokio::spawn(async move { t.call("Svc", "m", vec![]).await });
+    let call = tokio::spawn(async move { t.call_encoded("Svc", vec![]).await });
 
     // Wait until the call is in flight before closing the connection.
     within(h.requests.recv()).await.unwrap();
@@ -268,7 +267,7 @@ async fn all_pending_calls_fail_when_the_source_closes() {
     let calls: Vec<_> = (0..5)
         .map(|_| {
             let t = h.transport.clone();
-            tokio::spawn(async move { t.call("Svc", "m", vec![]).await })
+            tokio::spawn(async move { t.call_encoded("Svc", vec![]).await })
         })
         .collect();
     for _ in 0..5 {
@@ -294,8 +293,11 @@ async fn call_after_source_closes_fails() {
     // Let the driver observe the closed source and stop.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let result =
-        tokio::time::timeout(Duration::from_secs(1), h.transport.call("Svc", "m", vec![])).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        h.transport.call_encoded("Svc", vec![]),
+    )
+    .await;
     let err = result
         .expect("call hung after the source closed")
         .unwrap_err();

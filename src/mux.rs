@@ -1,8 +1,8 @@
 use crate::{
-    WireResponse,
+    CallError, WireResponse, codec,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    transport::{RpcSink, RpcSource, Transport},
+    transport::{RpcSink, RpcSource, ServiceRequest, Transport},
 };
 use std::{
     collections::HashMap,
@@ -123,17 +123,38 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
 }
 
 impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    async fn call(
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let payload = codec::encode_request(&req)?;
+        let wire = self.call_encoded(R::SERVICE, payload).await?;
+        codec::decode_reply(wire)
+    }
+
+    /// Fails at once if no reply could arrive, as a call would: the
+    /// connection is closed, or the server is going away.
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.inner.sink.flush().await
+    }
+}
+
+impl<Si: RpcSink> MultiplexedTransport<Si> {
+    /// Sends a request already encoded with
+    /// [`codec::encode_request`] and returns the server's reply, still
+    /// encoded.
+    pub async fn call_encoded(
         &self,
-        service: &'static str,
-        method: &'static str,
+        service: &str,
         payload: Vec<u8>,
     ) -> Result<WireResponse, TransportError> {
         let id = self.inner.next_call_id();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.inner.start_sending(Some((id, reply_tx)))?;
 
-        let sent = self.inner.send(Some(id), service, method, payload).await;
+        let sent = self.inner.send(Some(id), service, payload).await;
         if let Err(e) = sent {
             // A missing waiter means the driver stopped while this call was
             // sending, which is likely why the send failed, and has already
@@ -149,20 +170,15 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
             .map_err(|_| TransportError::ConnectionClosed)?
     }
 
-    /// Fails at once if no reply could arrive, as a call would: the
-    /// connection is closed, or the server is going away.
-    async fn fire_and_forget(
+    /// Sends a fire-and-forget request already encoded with
+    /// [`codec::encode_request`], as [`Transport::fire_and_forget`] does.
+    pub async fn fire_and_forget_encoded(
         &self,
-        service: &'static str,
-        method: &'static str,
+        service: &str,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         self.inner.start_sending(None)?;
-        self.inner.send(None, service, method, payload).await
-    }
-
-    async fn flush(&self) -> Result<(), TransportError> {
-        self.inner.sink.flush().await
+        self.inner.send(None, service, payload).await
     }
 }
 
@@ -196,14 +212,12 @@ impl<Si: RpcSink> Inner<Si> {
     async fn send(
         &self,
         id: Option<u32>,
-        service: &'static str,
-        method: &'static str,
+        service: &str,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         let frame = RequestFrame {
             id,
             service: service.to_string(),
-            method: method.to_string(),
             payload,
         };
         let _sending = Sending(self);
@@ -344,7 +358,7 @@ mod tests {
         let (t, _requests, _responses) = transport();
         poison(&t.inner.pending);
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::LockPoisoned), "got {err:?}");
     }
 
@@ -355,7 +369,7 @@ mod tests {
         let (t, mut requests, responses) = transport();
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
 
@@ -381,7 +395,7 @@ mod tests {
 
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
         drop(driver);
@@ -396,7 +410,7 @@ mod tests {
             "got {err:?}"
         );
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -428,7 +442,7 @@ mod tests {
         );
         *slot.lock().unwrap() = Some(Box::pin(driver));
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -488,13 +502,13 @@ mod tests {
 
         let sending = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         until(|| pending.lock().unwrap().sending == 1).await;
         responses.send(ResponseFrame::GOING_AWAY).unwrap();
         until(|| pending.lock().unwrap().going_away).await;
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
         assert!(events.lock().unwrap().is_empty());
 

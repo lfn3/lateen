@@ -135,17 +135,16 @@ async fn until_refused(client: &JobClient<TcpTransport>) {
     .await;
 }
 
-/// A request frame for `Job.run`, which takes no argument.
+/// A request frame for `Job.run`.
 fn run_request(id: u32) -> Vec<u8> {
-    request(id, "run", Vec::new())
+    request(id, JobRequest::Run)
 }
 
-fn request(id: u32, method: &str, payload: Vec<u8>) -> Vec<u8> {
+fn request(id: u32, req: JobRequest) -> Vec<u8> {
     postcard::to_allocvec(&RequestFrame {
         id: Some(id),
         service: "Job".into(),
-        method: method.into(),
-        payload,
+        payload: postcard::to_allocvec(&req).unwrap(),
     })
     .unwrap()
 }
@@ -423,8 +422,7 @@ async fn connections_waiting_to_be_accepted_are_told_the_server_is_going_away() 
 async fn serve_waits_for_cancelled_handlers_to_stop() {
     let s = serve(Duration::from_millis(50)).await;
     let mut stream = TcpStream::connect(s.addr).await.unwrap();
-    let ms = postcard::to_allocvec(&500u64).unwrap();
-    write_frame(&mut stream, &request(1, "block", ms))
+    write_frame(&mut stream, &request(1, JobRequest::Block(500)))
         .await
         .unwrap();
     until(|| s.state.started.load(SeqCst) == 1).await;
