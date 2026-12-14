@@ -291,7 +291,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     }))
     .unwrap();
     let request = RequestFrame {
-        id: 7,
+        id: Some(7),
         service: "PingService".into(),
         payload,
     };
@@ -325,7 +325,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .unwrap();
 
     // Unterminated service-name length.
-    let mut body = postcard::to_allocvec(&42u32).unwrap();
+    let mut body = postcard::to_allocvec(&Some(42u32)).unwrap();
     body.extend_from_slice(&[0xFF; 3]);
     write_frame(&mut stream, &body).await.unwrap();
 
@@ -414,7 +414,7 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
     let (mut client, server_end) = tokio::io::duplex(1024);
     conn_tx.send(server_end).unwrap();
     let request = RequestFrame {
-        id: 1,
+        id: Some(1),
         service: "PingService".into(),
         payload: postcard::to_allocvec(&PingServiceRequest::Ping(PingRequest {
             text: "duplex".into(),
@@ -589,9 +589,10 @@ async fn tcp_handler_panic_is_protocol_error() {
 }
 
 /// A hand-written dispatcher whose future panics when dropped, after it has
-/// either returned a reply or panicked while polled.
+/// either returned a reply or panicked while polled. For the `Admit` methods,
+/// it is the admitting future that does.
 mod drop_panics {
-    use rpc::{ServiceDispatcher, ServiceRequest};
+    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Serialize};
     use std::{
         future::Future,
@@ -603,6 +604,8 @@ mod drop_panics {
     pub enum Request {
         Ok,
         PanicInPoll,
+        AdmitOk,
+        AdmitPanicInPoll,
     }
 
     impl ServiceRequest for Request {
@@ -613,28 +616,31 @@ mod drop_panics {
             match self {
                 Self::Ok => "ok",
                 Self::PanicInPoll => "panic_in_poll",
+                Self::AdmitOk => "admit_ok",
+                Self::AdmitPanicInPoll => "admit_panic_in_poll",
             }
         }
     }
 
     pub struct Dispatcher;
 
-    struct PanicOnDrop {
+    struct PanicOnDrop<T> {
         panic_in_poll: bool,
+        output: Option<T>,
     }
 
-    impl Future for PanicOnDrop {
-        type Output = ();
+    impl<T: Unpin> Future for PanicOnDrop<T> {
+        type Output = T;
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
             if self.panic_in_poll {
                 panic!("poll bug");
             }
-            Poll::Ready(())
+            Poll::Ready(self.output.take().unwrap())
         }
     }
 
-    impl Drop for PanicOnDrop {
+    impl<T> Drop for PanicOnDrop<T> {
         fn drop(&mut self) {
             panic!("drop bug");
         }
@@ -643,10 +649,24 @@ mod drop_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request = Request;
 
-        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, ()> {
-            Box::pin(PanicOnDrop {
-                panic_in_poll: matches!(req, Request::PanicInPoll),
-            })
+        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+            let panic_in_poll = matches!(req, Request::PanicInPoll | Request::AdmitPanicInPoll);
+            match req {
+                Request::Ok | Request::PanicInPoll => {
+                    let reply: Reply<Request> = Box::pin(PanicOnDrop {
+                        panic_in_poll,
+                        output: Some(()),
+                    });
+                    Box::pin(std::future::ready(reply))
+                }
+                Request::AdmitOk | Request::AdmitPanicInPoll => {
+                    let reply: Reply<Request> = Box::pin(std::future::ready(()));
+                    Box::pin(PanicOnDrop {
+                        panic_in_poll,
+                        output: Some(reply),
+                    })
+                }
+            }
         }
     }
 }
@@ -654,7 +674,7 @@ mod drop_panics {
 #[tokio::test]
 async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
     use drop_panics::Request;
-    use rpc::{CallError, Transport};
+    use rpc::{CallError, ServiceRequest, Transport};
 
     let server = Server::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -666,15 +686,21 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 
     let call = |req| tokio::time::timeout(std::time::Duration::from_secs(5), transport.call(req));
 
-    // The reply was ready before the drop panicked, so it is still sent.
-    call(Request::Ok).await.expect("no reply").unwrap();
+    for (ok, panics) in [
+        (Request::Ok, Request::PanicInPoll),
+        (Request::AdmitOk, Request::AdmitPanicInPoll),
+    ] {
+        // The reply was ready before the drop panicked, so it is still sent.
+        call(ok).await.expect("no reply").unwrap();
 
-    // Poll panicked, then the drop panicked too: still one protocol error.
-    let resp = call(Request::PanicInPoll).await.expect("no reply");
-    assert!(
-        matches!(&resp, Err(CallError::Protocol(m)) if m == "handler panicked: DropPanics.panic_in_poll"),
-        "got {resp:?}"
-    );
+        // Poll panicked, then the drop panicked too: still one protocol error.
+        let expected = format!("handler panicked: DropPanics.{}", panics.method());
+        let resp = call(panics).await.expect("no reply");
+        assert!(
+            matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
+            "got {resp:?}"
+        );
+    }
 
     let resp = PingServiceClient::new(transport.clone())
         .ping(PingRequest {
@@ -686,15 +712,16 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 }
 
 /// A hand-written dispatcher that panics in `dispatch` itself, before it
-/// returns a future. Generated dispatchers can't: their work is all inside the
-/// future.
+/// returns a future, or for `Admit`, while admitting. Generated dispatchers
+/// can't: their work is all inside the reply.
 mod dispatch_panics {
-    use rpc::{ServiceDispatcher, ServiceRequest};
+    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Serialize};
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Clone, Copy, Serialize, Deserialize)]
     pub enum Request {
         Boom,
+        Admit,
     }
 
     impl ServiceRequest for Request {
@@ -702,7 +729,10 @@ mod dispatch_panics {
         type Response = ();
 
         fn method(&self) -> &'static str {
-            "boom"
+            match self {
+                Self::Boom => "boom",
+                Self::Admit => "admit",
+            }
         }
     }
 
@@ -711,8 +741,13 @@ mod dispatch_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request = Request;
 
-        fn dispatch(&self, _req: Request) -> rpc::BoxFuture<'_, ()> {
-            panic!("dispatch bug");
+        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+            match req {
+                Request::Boom => panic!("dispatch bug"),
+                Request::Admit => Box::pin(std::future::poll_fn(
+                    |_| -> std::task::Poll<Reply<Request>> { panic!("admission bug") },
+                )),
+            }
         }
     }
 }
@@ -745,15 +780,16 @@ mod decode_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request = Request;
 
-        fn dispatch(&self, _req: Request) -> rpc::BoxFuture<'_, ()> {
-            Box::pin(async {})
+        fn dispatch(&self, _req: Request) -> rpc::BoxFuture<'_, rpc::Reply<Request>> {
+            let reply: rpc::Reply<Request> = Box::pin(std::future::ready(()));
+            Box::pin(std::future::ready(reply))
         }
     }
 }
 
 #[tokio::test]
-async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
-    use rpc::{CallError, Transport};
+async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
+    use rpc::{CallError, ServiceRequest, Transport};
 
     let server = Server::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -767,13 +803,22 @@ async fn tcp_dispatch_panicking_before_returning_a_future_is_protocol_error() {
         tokio::time::timeout(std::time::Duration::from_secs(5), call)
     }
 
-    let resp = within(transport.call(dispatch_panics::Request::Boom))
-        .await
-        .expect("no reply to a call whose dispatcher panicked");
-    assert!(
-        matches!(&resp, Err(CallError::Protocol(m)) if m == "handler panicked: DispatchPanics.boom"),
-        "got {resp:?}"
-    );
+    for req in [
+        dispatch_panics::Request::Boom,
+        dispatch_panics::Request::Admit,
+    ] {
+        let resp = within(transport.call(req))
+            .await
+            .expect("no reply to a call whose dispatcher panicked");
+        let expected = format!("handler panicked: DispatchPanics.{}", req.method());
+        assert!(
+            matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
+            "got {resp:?}"
+        );
+
+        // Without a reply wanted, the panic is dropped.
+        transport.fire_and_forget(req).await.unwrap();
+    }
 
     let resp = within(transport.call(decode_panics::Request))
         .await
@@ -844,12 +889,16 @@ struct WrongReply;
 impl rpc::ServiceDispatcher for WrongReply {
     type Request = PingServiceRequest;
 
-    fn dispatch(&self, _req: PingServiceRequest) -> rpc::BoxFuture<'_, PingServiceResponse> {
-        Box::pin(async {
+    fn dispatch(
+        &self,
+        _req: PingServiceRequest,
+    ) -> rpc::BoxFuture<'_, rpc::Reply<PingServiceRequest>> {
+        let reply: rpc::Reply<PingServiceRequest> = Box::pin(async {
             PingServiceResponse::Reject(Ok(PingResponse {
                 echo: "wrong".into(),
             }))
-        })
+        });
+        Box::pin(std::future::ready(reply))
     }
 }
 

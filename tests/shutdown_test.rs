@@ -253,7 +253,7 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
 
     let request = |id, req: JobRequest| {
         let frame = RequestFrame {
-            id,
+            id: Some(id),
             service: "Job".into(),
             payload: postcard::to_allocvec(&req).unwrap(),
         };

@@ -128,6 +128,17 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         let wire = self.call_encoded(R::SERVICE, payload).await?;
         codec::decode_reply(wire)
     }
+
+    /// Fails at once if no reply could arrive, as a call would: the
+    /// connection is closed, or the server is going away.
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.inner.sink.flush().await
+    }
 }
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
@@ -141,28 +152,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     ) -> Result<WireResponse, TransportError> {
         let id = self.inner.next_call_id();
         let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut pending = lock(&self.inner.pending)?;
-            if pending.going_away {
-                return Err(TransportError::ShuttingDown);
-            }
-            if pending.closed {
-                return Err(TransportError::ConnectionClosed);
-            }
-            pending.waiters.insert(id, reply_tx);
-            pending.sending += 1;
-        }
+        self.inner.start_sending(Some((id, reply_tx)))?;
 
-        let frame = RequestFrame {
-            id,
-            service: service.to_string(),
-            payload,
-        };
-
-        let sent = {
-            let _sending = Sending(&self.inner);
-            self.inner.sink.send(frame).await
-        };
+        let sent = self.inner.send(Some(id), service, payload).await;
         if let Err(e) = sent {
             // A missing waiter means the driver stopped while this call was
             // sending, which is likely why the send failed, and has already
@@ -177,6 +169,17 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             .await
             .map_err(|_| TransportError::ConnectionClosed)?
     }
+
+    /// Sends a fire-and-forget request already encoded with
+    /// [`codec::encode_request`], as [`Transport::fire_and_forget`] does.
+    pub async fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.inner.start_sending(None)?;
+        self.inner.send(None, service, payload).await
+    }
 }
 
 impl<Si: RpcSink> Inner<Si> {
@@ -187,6 +190,38 @@ impl<Si: RpcSink> Inner<Si> {
                 return id;
             }
         }
+    }
+
+    /// Admits a request for sending, registering its waiter if it is a call.
+    /// Each admitted request must then go through [`send`](Self::send).
+    fn start_sending(&self, waiter: Option<(u32, Waiter)>) -> Result<(), TransportError> {
+        let mut pending = lock(&self.pending)?;
+        if pending.going_away {
+            return Err(TransportError::ShuttingDown);
+        }
+        if pending.closed {
+            return Err(TransportError::ConnectionClosed);
+        }
+        if let Some((id, tx)) = waiter {
+            pending.waiters.insert(id, tx);
+        }
+        pending.sending += 1;
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        id: Option<u32>,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let frame = RequestFrame {
+            id,
+            service: service.to_string(),
+            payload,
+        };
+        let _sending = Sending(self);
+        self.sink.send(frame).await
     }
 }
 
@@ -429,7 +464,10 @@ mod tests {
     impl RpcSink for GatedSink {
         async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
             let _ = self.gate.clone().wait_for(|&open| open).await;
-            self.events.lock().unwrap().push(SinkEvent::Sent(frame.id));
+            self.events
+                .lock()
+                .unwrap()
+                .push(SinkEvent::Sent(frame.id.unwrap()));
             Ok(())
         }
 

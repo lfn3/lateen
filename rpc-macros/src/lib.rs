@@ -39,7 +39,10 @@ use syn::{
 /// path) count as an error that cannot happen.
 ///
 /// Methods may be `async fn` or plain `fn`. A plain `fn` is called
-/// synchronously by the dispatcher; the client method is `async` either way.
+/// synchronously by the dispatcher.
+///
+/// Each client method returns an `rpc::Call`. Awaiting it calls the method;
+/// `.fire_and_forget()` sends it with no reply wanted instead.
 ///
 /// # Example
 /// ```rust,ignore
@@ -326,13 +329,17 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
             fn dispatch(
                 &self,
                 req: #request_ident,
-            ) -> ::rpc::BoxFuture<'_, #response_ident> {
-                let handler: &H = &self.handler;
-                ::std::boxed::Box::pin(async move {
+            ) -> ::rpc::BoxFuture<'_, ::rpc::Reply<#request_ident>> {
+                // Admitted at once, so requests run concurrently. The reply
+                // outlives `self`, so it holds its own handle to the handler.
+                let handler = ::std::sync::Arc::clone(&self.handler);
+                let reply: ::rpc::Reply<#request_ident> = ::std::boxed::Box::pin(async move {
+                    let handler: &H = &handler;
                     match req {
                         #(#dispatch_arms,)*
                     }
-                })
+                });
+                ::std::boxed::Box::pin(::std::future::ready(reply))
             }
         }
     })
@@ -368,21 +375,18 @@ fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     };
     let mismatch = format!("the server did not answer `{method_lit}` with its reply");
 
-    // `<T as Transport>::call`, not `self.transport.call`, for the same reason
-    // the dispatcher calls handlers through their trait.
     quote! {
-        pub async fn #method_ident(
+        pub fn #method_ident(
             &self,
             #param
-        ) -> ::std::result::Result<#resp_ty, ::rpc::CallError<#err_ty>> {
-            match <T as ::rpc::Transport>::call(&self.transport, #req).await {
-                ::std::result::Result::Ok(#response::#variant(reply)) => #reply,
+        ) -> ::rpc::Call<'_, T, #request, #resp_ty, #err_ty> {
+            ::rpc::Call::new(&self.transport, #req, |reply| match reply {
+                #response::#variant(reply) => #reply,
                 #[allow(unreachable_patterns)]
-                ::std::result::Result::Ok(_) => ::std::result::Result::Err(
+                _ => ::std::result::Result::Err(
                     ::rpc::CallError::Protocol(::std::string::String::from(#mismatch)),
                 ),
-                ::std::result::Result::Err(e) => ::std::result::Result::Err(e.widen()),
-            }
+            })
         }
     }
 }

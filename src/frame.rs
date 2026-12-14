@@ -3,7 +3,8 @@
 //!
 //! - A request is a [`RequestFrame`], where `payload` is the postcard-encoded
 //!   [`ServiceRequest`](crate::ServiceRequest): the method's variant index,
-//!   then its argument.
+//!   then its argument. A fire-and-forget request has no `id`, and gets no
+//!   response.
 //! - A response is a [`ResponseFrame`], where `id` matches the request and
 //!   `payload` is a [`WireResponse`].
 //! - When the server starts shutting down it sends [`ResponseFrame::GOING_AWAY`]
@@ -14,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestFrame {
-    pub id: u32,
+    /// `None` for a fire-and-forget request, which expects no reply.
+    pub id: Option<u32>,
     pub service: String,
     pub payload: Vec<u8>,
 }
