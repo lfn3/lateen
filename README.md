@@ -502,16 +502,20 @@ async fn login<T: rpc::Transport>(audit: &AuditClient<T>) -> Result<(), rpc::Tra
 ```
 
 `fire_and_forget` returns `Result<(), TransportError>`, and `Ok` means the
-request was sent, not that it ran. Its errors are all local: the argument
+request was queued to be sent, not that it ran. Requests queued together
+are written together, and sending waits while the queue is full (see
+`TcpTransport::builder` to size it). Before exiting, or wherever a request
+must have left, call `Transport::flush`, which waits until everything
+queued has been written. Its errors are all local: the argument
 could not be encoded, or the connection is closed or its server shutting
-down. The server drops a fire-and-forget request it cannot route, one
-whose argument does not decode, and one it reads after it starts shutting
-down, and no one hears what the handler returns, or if it panics.
+down. The server drops a fire-and-forget request it cannot route or whose
+argument does not decode, and no one hears what the handler returns, or if
+it panics. One the server reads after it starts shutting down still runs.
 
-The server starts handling a connection's requests, with or without a
-reply, in the order they were sent. The generated dispatcher then runs them
-concurrently, so two fire-and-forget calls from one client may run in
-either order, and so may one and the call after it. A hand-written
+The server starts handling a connection's requests to each service, with
+or without a reply, in the order they were sent. The generated dispatcher
+then runs them concurrently, so two fire-and-forget calls from one client
+may run in either order, and so may one and the call after it. A hand-written
 `ServiceDispatcher` that queues requests for a single worker while
 admitting them keeps them in order (see `ServiceDispatcher::dispatch`).
 `InMemoryTransport` runs the handler before `fire_and_forget` returns.
@@ -563,7 +567,7 @@ way.
 
 ## Wrapping a transport
 
-`Transport` has two methods, `call` and `fire_and_forget`, so adding
+`Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding
 cross-cutting behaviour such as logging, timing or retries is a matter of
 wrapping another transport:
 
@@ -594,6 +598,10 @@ impl<T: Transport> Transport for Timed<T> {
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         self.0.fire_and_forget(service, method, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.0.flush().await
     }
 }
 

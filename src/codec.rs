@@ -75,12 +75,12 @@ pub struct Call<'a, T, Resp, E> {
 }
 
 impl<T: Transport, Resp, E> Call<'_, T, Resp, E> {
-    /// Sends the request and returns once it is sent, without waiting for
-    /// the method to run. The server sends no reply.
+    /// Queues the request to be sent and returns, without waiting for the
+    /// method to run. The server sends no reply.
     ///
-    /// `Ok` means the request was sent, not that it ran: every error is
+    /// `Ok` means the request was queued, not that it ran: every error is
     /// local. The request could not be encoded, or the transport could not
-    /// send it.
+    /// send it. [`Transport::flush`] waits until it has been sent.
     pub async fn fire_and_forget(self) -> Result<(), TransportError> {
         let payload = self.payload?;
         self.transport

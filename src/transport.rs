@@ -19,13 +19,19 @@ pub trait Transport: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send + '_;
 
     /// Sends a fire-and-forget call, which gets no reply. `Ok` means it was
-    /// sent, not that it ran: the server drops one it cannot route.
+    /// queued to be sent, not that it ran: the server drops one it cannot
+    /// route. Waits while the transport's send queue is full.
     fn fire_and_forget(
         &self,
         service: &'static str,
         method: &'static str,
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// Waits until every request queued before it has been sent, failing if
+    /// the connection failed or was dropped before they all were. A wrapping
+    /// transport must forward this.
+    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 }
 
 /// Serializes and sends a single [`RequestFrame`] over some underlying channel.
@@ -33,10 +39,19 @@ pub trait Transport: Clone + Send + Sync + 'static {
 /// Implementations handle framing and I/O; the correlation/multiplexing layer
 /// lives in [`MultiplexedTransport`](crate::mux::MultiplexedTransport).
 pub trait RpcSink: Send + Sync + 'static {
+    /// Sends one frame. Returns once it is written, or at least once there is
+    /// room for it, so a caller sending in a loop keeps to the connection's
+    /// pace.
     fn send(
         &self,
         frame: RequestFrame,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// Waits until every frame sent before it has been written. A sink whose
+    /// `send` returns once the frame is written needs nothing here.
+    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_ {
+        std::future::ready(Ok(()))
+    }
 
     /// Closes the sending side once the frames already sent have gone, so the
     /// server sees that no more requests are coming.
@@ -71,11 +86,13 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     /// Dispatches a request in two steps. The returned future *admits* it,
     /// and the [`Reply`] it yields runs it.
     ///
-    /// Requests on one connection are admitted one at a time, in the order
-    /// they were sent; their replies then run concurrently. A dispatcher that
-    /// needs per-connection order, such as one that queues requests for a
-    /// single worker, enqueues them while admitting. One that doesn't can
-    /// return its `Reply` at once.
+    /// A connection's requests to this service are admitted one at a time,
+    /// in the order they were sent; their replies then run concurrently. A
+    /// dispatcher that needs per-connection order, such as one that queues
+    /// requests for a single worker, enqueues them while admitting. One that
+    /// doesn't can return its `Reply` at once. While admission waits, later
+    /// requests to this service on the connection wait too, but requests to
+    /// other services don't, up to a limit.
     ///
     /// The server sends the response to a call, and discards it for a
     /// fire-and-forget request.

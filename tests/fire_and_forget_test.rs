@@ -1,18 +1,20 @@
 //! Fire-and-forget calls: any method sent with `.fire_and_forget()` gets no
 //! reply.
 
+use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use rpc::{
-    CallError, InMemoryTransport, Server, TcpTransport, Transport, TransportError,
+    CallError, InMemoryTransport, Server, Shutdown, TcpTransport, Transport, TransportError,
+    WireResponse,
     frame::{RequestFrame, ResponseFrame},
     framing::{read_frame, write_frame},
     rpc,
 };
-use std::{future::IntoFuture, time::Duration};
+use std::{future::IntoFuture, pin::pin, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 
 /// Bounds every await so a regression fails the test rather than hanging it.
@@ -62,6 +64,21 @@ async fn serve(server: Server) -> std::net::SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(server.serve_listener(listener));
     addr
+}
+
+fn request(id: Option<u32>, service: &str, method: &str, payload: Vec<u8>) -> Vec<u8> {
+    let frame = RequestFrame {
+        id,
+        service: service.into(),
+        method: method.into(),
+        payload,
+    };
+    postcard::to_allocvec(&frame).unwrap()
+}
+
+async fn read_response(stream: &mut TcpStream) -> ResponseFrame {
+    let raw = within(read_frame(stream)).await.unwrap();
+    postcard::from_bytes(&raw).unwrap()
 }
 
 #[tokio::test]
@@ -121,33 +138,22 @@ async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
     let mut stream = TcpStream::connect(serve(server).await).await.unwrap();
 
-    let frame = |id, service: &str, method: &str, payload| {
-        let frame = RequestFrame {
-            id,
-            service: service.into(),
-            method: method.into(),
-            payload,
-        };
-        postcard::to_allocvec(&frame).unwrap()
-    };
     let text = postcard::to_allocvec("hi").unwrap();
-    for request in [
-        frame(None, "Notes", "note", text),
-        frame(None, "Notes", "ping", Vec::new()),
+    for frame in [
+        request(None, "Notes", "note", text),
+        request(None, "Notes", "ping", Vec::new()),
         // Ones the server cannot route are dropped too.
-        frame(None, "Nowhere", "note", Vec::new()),
-        frame(None, "Notes", "nothing", Vec::new()),
-        frame(None, "Notes", "note", vec![0xff]),
+        request(None, "Nowhere", "note", Vec::new()),
+        request(None, "Notes", "nothing", Vec::new()),
+        request(None, "Notes", "note", vec![0xff]),
     ] {
-        write_frame(&mut stream, &request).await.unwrap();
+        write_frame(&mut stream, &frame).await.unwrap();
     }
-    write_frame(&mut stream, &frame(Some(3), "Notes", "ping", Vec::new()))
+    write_frame(&mut stream, &request(Some(3), "Notes", "ping", Vec::new()))
         .await
         .unwrap();
 
-    let raw = within(read_frame(&mut stream)).await.unwrap();
-    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
-    assert_eq!(response.id, 3);
+    assert_eq!(read_response(&mut stream).await.id, 3);
     // Handlers run concurrently, so in any order. The call pings too.
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -205,6 +211,117 @@ async fn fails_after_the_connection_closes() {
         matches!(err, TransportError::ConnectionClosed),
         "got {err:?}"
     );
+}
+
+/// Once the server is shutting down it refuses calls, but still runs
+/// fire-and-forget requests, whose callers were told they were sent.
+#[tokio::test]
+async fn runs_when_read_after_shutdown_starts() {
+    let shutdown = Shutdown::new();
+    let (server, mut rx) = notes_server();
+    let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+
+    shutdown.trigger();
+    let going_away = read_response(&mut stream).await;
+    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
+
+    let text = postcard::to_allocvec("late").unwrap();
+    write_frame(&mut stream, &request(None, "Notes", "note", text))
+        .await
+        .unwrap();
+    write_frame(&mut stream, &request(Some(5), "Notes", "ping", Vec::new()))
+        .await
+        .unwrap();
+
+    let refusal = read_response(&mut stream).await;
+    assert_eq!(refusal.id, 5);
+    assert!(
+        matches!(refusal.payload, WireResponse::ShuttingDown),
+        "got {:?}",
+        refusal.payload
+    );
+    assert_eq!(within(rx.recv()).await.unwrap(), "late");
+}
+
+/// Over TCP, a fire-and-forget call returns once it is queued, and `flush`
+/// waits until it is written: it can't finish while the connection's driver
+/// isn't running, and fails if the driver is dropped first.
+#[tokio::test]
+async fn flush_waits_until_written_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (transport, driver) = TcpTransport::from_stream(stream);
+    let client = NotesClient::new(transport.clone());
+
+    client.note("hi".into()).fire_and_forget().await.unwrap();
+    let mut flushing = pin!(transport.flush());
+    tokio::task::yield_now().await;
+    assert!(flushing.as_mut().now_or_never().is_none());
+
+    drop(driver);
+    let err = within(flushing).await.unwrap_err();
+    assert!(
+        matches!(err, TransportError::ConnectionClosed),
+        "got {err:?}"
+    );
+}
+
+/// Once the server is going away the client stops sending, and a flush then
+/// succeeds: everything it sent before was written, and runs.
+#[tokio::test]
+async fn flush_succeeds_once_the_server_is_going_away() {
+    let shutdown = Shutdown::new();
+    let (server, mut rx) = notes_server();
+    let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
+    let transport = TcpTransport::connect(addr).await.unwrap();
+    let client = NotesClient::new(transport.clone());
+
+    client
+        .note("before".into())
+        .fire_and_forget()
+        .await
+        .unwrap();
+    shutdown.trigger();
+    within(async {
+        while client.note("after".into()).fire_and_forget().await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    within(transport.flush()).await.unwrap();
+    // Handlers run concurrently, so an "after" sent in time may come first.
+    while within(rx.recv()).await.unwrap() != "before" {}
+}
+
+/// Once its send queue is full, a fire-and-forget call waits until the driver
+/// takes what is queued, and everything queued reaches the server.
+#[tokio::test]
+async fn waits_while_the_send_queue_is_full() {
+    let (server, mut rx) = notes_server();
+    let stream = TcpStream::connect(serve(server).await).await.unwrap();
+    let (transport, driver) = TcpTransport::builder()
+        .send_queue_bytes(1)
+        .from_stream(stream);
+    let client = NotesClient::new(transport.clone());
+
+    client.note("first".into()).fire_and_forget().await.unwrap();
+    let mut second = pin!(client.note("second".into()).fire_and_forget());
+    tokio::task::yield_now().await;
+    assert!(second.as_mut().now_or_never().is_none());
+
+    tokio::spawn(driver);
+    within(second).await.unwrap();
+    within(transport.flush()).await.unwrap();
+    let mut seen = vec![
+        within(rx.recv()).await.unwrap(),
+        within(rx.recv()).await.unwrap(),
+    ];
+    seen.sort();
+    assert_eq!(seen, ["first", "second"]);
 }
 
 // ── A dispatcher that keeps a connection's requests in order ──────────────────
@@ -360,4 +477,99 @@ async fn many_in_a_row_keep_their_order() {
     let ops: Vec<Op> = (0..1000).map(Op::FireAndForget).collect();
     check_in_order(Via::Serve, ops.clone()).await;
     check_in_order(Via::ServeConnection, ops).await;
+}
+
+// ── A service whose admission waits ───────────────────────────────────────────
+
+/// Admits `Inbox` requests only once the gate opens, recording each number
+/// it admits.
+struct Gated {
+    gate: watch::Receiver<bool>,
+    admitted: mpsc::UnboundedSender<u32>,
+}
+
+impl rpc::ServiceDispatcher for Gated {
+    fn service_name(&self) -> &'static str {
+        "Inbox"
+    }
+
+    #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
+    fn dispatch<'a>(
+        &'a self,
+        _method: &'a str,
+        payload: &'a [u8],
+    ) -> rpc::BoxFuture<'a, rpc::Reply> {
+        Box::pin(async move {
+            let _ = self.gate.clone().wait_for(|&open| open).await;
+            let n = rpc::codec::decode_request(payload).unwrap_or(u32::MAX);
+            let _ = self.admitted.send(n);
+            rpc::codec::reply_now(rpc::codec::respond_ok(&n))
+        })
+    }
+}
+
+fn gated_server(
+    admission_queue_bytes: usize,
+) -> (Server, watch::Sender<bool>, mpsc::UnboundedReceiver<u32>) {
+    let (gate, gate_rx) = watch::channel(false);
+    let (admitted_tx, admitted) = mpsc::unbounded_channel();
+    let gated = Gated {
+        gate: gate_rx,
+        admitted: admitted_tx,
+    };
+    let (server, _notes) = notes_server();
+    let server = server
+        .register(gated)
+        .admission_queue_bytes(admission_queue_bytes);
+    (server, gate, admitted)
+}
+
+/// A service whose admission waits holds up only its own requests: another
+/// service on the same connection still answers, and the waiting requests
+/// are admitted in order once it catches up.
+#[tokio::test]
+async fn waiting_admission_holds_up_only_its_service() {
+    let (server, gate, mut admitted) = gated_server(1024);
+    let transport = TcpTransport::connect(serve(server).await).await.unwrap();
+    let inbox = InboxClient::new(transport.clone());
+    let notes = NotesClient::new(transport);
+
+    for n in 0..3 {
+        inbox.push(n).fire_and_forget().await.unwrap();
+    }
+    assert_eq!(within(notes.ping()).await.unwrap(), 7);
+    assert!(admitted.try_recv().is_err());
+
+    gate.send_replace(true);
+    for n in 0..3 {
+        assert_eq!(within(admitted.recv()).await.unwrap(), n);
+    }
+}
+
+/// Once the admission queue is full, the connection stops reading, holding
+/// up the other services too until the waiting service catches up.
+#[tokio::test]
+async fn full_admission_queue_stops_reading() {
+    full_admission_queue_stops_reading_with(1024).await;
+    full_admission_queue_stops_reading_with(0).await;
+}
+
+async fn full_admission_queue_stops_reading_with(admission_queue_bytes: usize) {
+    let (server, gate, _admitted) = gated_server(admission_queue_bytes);
+    let transport = TcpTransport::connect(serve(server).await).await.unwrap();
+    let notes = NotesClient::new(transport.clone());
+
+    // One being admitted, and more than the queue holds waiting behind it.
+    for _ in 0..4 {
+        transport
+            .fire_and_forget("Inbox", "push", vec![0; 512])
+            .await
+            .unwrap();
+    }
+    let mut ping = pin!(notes.ping().into_future());
+    let held_up = tokio::time::timeout(Duration::from_millis(200), &mut ping).await;
+    assert!(held_up.is_err(), "answered while the connection was full");
+
+    gate.send_replace(true);
+    assert_eq!(within(ping).await.unwrap(), 7);
 }

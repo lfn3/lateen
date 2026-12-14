@@ -4,10 +4,13 @@ use crate::{
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
     transport::{Reply, ServiceDispatcher},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{
+    StreamExt,
+    stream::{self, FuturesUnordered},
+};
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
     pin::{Pin, pin},
@@ -36,10 +39,13 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// embedded in each request frame. If a handler panics, its caller gets a
 /// protocol error and the connection keeps serving.
 ///
-/// Dispatch starts in frame order: on each connection, requests are admitted
-/// one at a time in the order they were sent, then run concurrently (see
-/// [`ServiceDispatcher::dispatch`]). A fire-and-forget request gets no
-/// response, even if it cannot be routed.
+/// Dispatch starts in frame order: on each connection, the requests to each
+/// service are admitted one at a time in the order they were sent, then run
+/// concurrently (see [`ServiceDispatcher::dispatch`]). A service that is slow
+/// to admit holds up only its own requests, until the connection's
+/// [admission queue](Self::admission_queue_bytes) is full; then the
+/// connection stops reading until it catches up. A fire-and-forget request
+/// gets no response, even if it cannot be routed.
 ///
 /// There are two ways to run it:
 ///
@@ -56,7 +62,9 @@ type Dispatchers = HashMap<String, Box<dyn ServiceDispatcher>>;
 /// Give the server a [`Shutdown`] with
 /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), and trigger it to
 /// shut down gracefully. The server stops accepting, tells each client it is
-/// going away and runs no new requests, but finishes the ones it is running.
+/// going away and runs no new calls, but finishes the ones it is running, and
+/// still runs fire-and-forget requests, whose callers were told they were
+/// sent.
 /// A client of this crate then fails later calls with
 /// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown)
 /// without sending them, and closes its sending side as soon as no call is
@@ -87,6 +95,7 @@ pub struct Server {
     dispatchers: Dispatchers,
     shutdown: Option<Shutdown>,
     grace: Option<Duration>,
+    admission_queue_bytes: usize,
 }
 
 impl Default for Server {
@@ -101,6 +110,7 @@ impl Server {
             dispatchers: HashMap::new(),
             shutdown: None,
             grace: None,
+            admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
         }
     }
 
@@ -126,6 +136,20 @@ impl Server {
     /// answered: this only needs to cover the longest call.
     pub fn grace_period(mut self, grace: Duration) -> Self {
         self.grace = Some(grace);
+        self
+    }
+
+    /// How many bytes of requests each connection may hold for services that
+    /// are still admitting earlier ones, before it stops reading. Defaults to
+    /// [`DEFAULT_ADMISSION_QUEUE_BYTES`].
+    ///
+    /// While a service's admission waits, its later requests queue here and
+    /// requests to other services carry on. Once the queue is full, every
+    /// service on the connection waits, and so does the client's sending.
+    /// With `0`, nothing waits in the queue: a request to a service that is
+    /// still admitting stops the connection reading until it is admitted.
+    pub fn admission_queue_bytes(mut self, bytes: usize) -> Self {
+        self.admission_queue_bytes = bytes;
         self
     }
 
@@ -157,6 +181,7 @@ impl Server {
             dispatchers,
             shutdown,
             grace,
+            admission_queue_bytes,
         } = self;
         // Without a `Shutdown` of the caller's, dropping this future is the
         // trigger.
@@ -173,7 +198,13 @@ impl Server {
 
         let spawn = |connections: &mut JoinSet<()>, io: L::Io| {
             let dispatchers = Arc::clone(&dispatchers);
-            connections.spawn(serve_spawning(io, dispatchers, shutdown.clone(), grace));
+            connections.spawn(serve_spawning(
+                io,
+                dispatchers,
+                shutdown.clone(),
+                grace,
+                admission_queue_bytes,
+            ));
         };
         loop {
             tokio::select! {
@@ -233,7 +264,13 @@ impl Server {
 
         let connection = async {
             tokio::join!(
-                read_requests(reader, shutdown.triggered(), resp_tx.clone(), admit_request),
+                read_requests(
+                    reader,
+                    shutdown.triggered(),
+                    self.admission_queue_bytes,
+                    resp_tx.clone(),
+                    admit_request,
+                ),
                 run_requests(req_rx, resp_tx),
                 write_responses(writer, &mut resp_rx),
             );
@@ -512,6 +549,7 @@ async fn serve_spawning<IO>(
     dispatchers: Arc<Dispatchers>,
     shutdown: Shutdown,
     grace: Option<Duration>,
+    admission_queue_bytes: usize,
 ) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -541,7 +579,13 @@ async fn serve_spawning<IO>(
 
     let connection = async {
         tokio::join!(
-            read_requests(reader, shutdown.triggered(), resp_tx, spawn_request),
+            read_requests(
+                reader,
+                shutdown.triggered(),
+                admission_queue_bytes,
+                resp_tx,
+                spawn_request,
+            ),
             write_responses(writer, &mut resp_rx),
         );
     };
@@ -553,47 +597,106 @@ async fn serve_spawning<IO>(
     }
 }
 
+/// The default for [`Server::admission_queue_bytes`].
+pub const DEFAULT_ADMISSION_QUEUE_BYTES: usize = 1024 * 1024;
+
+type Waiting = HashMap<String, VecDeque<(RequestFrame, usize)>>;
+
 /// Reads request frames until the connection closes or fails, passing each
-/// to `admit` and awaiting it before reading the next, so requests start in
-/// the order they were sent. A frame that does not decode is answered with a
-/// protocol error if it has a readable id, so its caller doesn't hang, and
-/// skipped otherwise.
+/// to `admit`, and completes once every request it read has been admitted.
+///
+/// Requests to one service are admitted one at a time, in the order they
+/// were sent. While one is being admitted, requests to other services are
+/// still read and admitted, and later ones to the same service wait, until
+/// `queue_bytes` of them are waiting.
+///
+/// A frame that does not decode is answered with a protocol error if it has a
+/// readable id, so its caller doesn't hang, and skipped otherwise.
 ///
 /// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
-/// refuses every call it reads from then on. Fire-and-forget requests it
-/// drops.
+/// refuses every call it reads from then on. Fire-and-forget requests are
+/// still admitted.
 async fn read_requests<Admit: Future<Output = ()>>(
-    mut reader: impl AsyncRead + Unpin,
+    reader: impl AsyncRead + Unpin,
     shutdown: impl Future,
+    queue_bytes: usize,
     responses: UnboundedSender<Vec<u8>>,
     mut admit: impl FnMut(RequestFrame) -> Admit,
 ) {
     let shutting_down = AtomicBool::new(false);
     let mut read = pin!(async {
-        while let Ok(raw) = read_frame(&mut reader).await {
-            match postcard::from_bytes::<RequestFrame>(&raw) {
-                Ok(frame) if shutting_down.load(Ordering::Relaxed) => {
-                    if let Some(id) = frame.id {
-                        let refusal = ResponseFrame {
-                            id,
-                            payload: WireResponse::ShuttingDown,
-                        };
-                        send_response(&responses, postcard::to_allocvec(&refusal).ok());
+        // Keeps an unfinished read for the next poll, so `select!` loses none.
+        let mut frames = pin!(stream::unfold(reader, |mut reader| async move {
+            let raw = read_frame(&mut reader).await.ok()?;
+            Some((raw, reader))
+        }));
+        // A service has an entry exactly while one of its requests is being
+        // admitted.
+        let mut waiting = Waiting::new();
+        let mut waiting_bytes = 0;
+        let mut admitting = FuturesUnordered::new();
+        let mut start = |frame: RequestFrame| {
+            let service = frame.service.clone();
+            let admitted = admit(frame);
+            async move {
+                admitted.await;
+                service
+            }
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                Some(service) = admitting.next() => {
+                    let service: String = service;
+                    if let Some((frame, len)) = next_waiting(&mut waiting, &service) {
+                        waiting_bytes -= len;
+                        admitting.push(start(frame));
                     }
                 }
-                Ok(frame) => admit(frame).await,
-                Err(e) => {
-                    // The id is the frame's first field.
-                    if let Ok((Some(id), _)) = postcard::take_from_bytes::<Option<u32>>(&raw) {
-                        let response = ResponseFrame {
-                            id,
-                            payload: WireResponse::ProtocolError(format!(
-                                "could not decode request frame: {e}"
-                            )),
-                        };
-                        send_response(&responses, postcard::to_allocvec(&response).ok());
+                raw = frames.next(), if waiting_bytes < queue_bytes.max(1) => {
+                    let Some(raw) = raw else { break };
+                    match postcard::from_bytes::<RequestFrame>(&raw) {
+                        Ok(RequestFrame { id: Some(id), .. })
+                            if shutting_down.load(Ordering::Relaxed) =>
+                        {
+                            let refusal = ResponseFrame {
+                                id,
+                                payload: WireResponse::ShuttingDown,
+                            };
+                            send_response(&responses, postcard::to_allocvec(&refusal).ok());
+                        }
+                        Ok(frame) => match waiting.get_mut(&frame.service) {
+                            Some(queue) => {
+                                waiting_bytes += raw.len();
+                                queue.push_back((frame, raw.len()));
+                            }
+                            None => {
+                                waiting.insert(frame.service.clone(), VecDeque::new());
+                                admitting.push(start(frame));
+                            }
+                        },
+                        Err(e) => {
+                            // The id is the frame's first field.
+                            let id = postcard::take_from_bytes::<Option<u32>>(&raw);
+                            if let Ok((Some(id), _)) = id {
+                                let response = ResponseFrame {
+                                    id,
+                                    payload: WireResponse::ProtocolError(format!(
+                                        "could not decode request frame: {e}"
+                                    )),
+                                };
+                                let response = postcard::to_allocvec(&response).ok();
+                                send_response(&responses, response);
+                            }
+                        }
                     }
                 }
+            }
+        }
+        while let Some(service) = admitting.next().await {
+            if let Some((frame, _)) = next_waiting(&mut waiting, &service) {
+                admitting.push(start(frame));
             }
         }
     });
@@ -611,6 +714,16 @@ async fn read_requests<Admit: Future<Output = ()>>(
         () = &mut read => {}
         () = announce => read.await,
     }
+}
+
+/// Takes the next request waiting for `service`, whose last one has just been
+/// admitted, or forgets the service if none is.
+fn next_waiting(waiting: &mut Waiting, service: &str) -> Option<(RequestFrame, usize)> {
+    let next = waiting.get_mut(service)?.pop_front();
+    if next.is_none() {
+        waiting.remove(service);
+    }
+    next
 }
 
 /// Runs admitted requests as they arrive, polling every in-flight one within

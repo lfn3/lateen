@@ -5,22 +5,61 @@ use crate::{
     mux::MultiplexedTransport,
     transport::{RpcSink, RpcSource},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::{
-    io::AsyncWriteExt,
-    net::{
-        TcpStream, ToSocketAddrs,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    sync::mpsc,
+    io::{AsyncWrite, AsyncWriteExt, BufWriter},
+    net::{TcpStream, ToSocketAddrs, tcp::OwnedReadHalf},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 
 pub type TcpTransport = MultiplexedTransport<TcpSink>;
 
+/// The default for [`TcpTransportBuilder::send_queue_bytes`].
+pub const DEFAULT_SEND_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// How many bytes of queued frames the driver gathers into one write.
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Sends length-prefixed frames over a TCP write half, through the
 /// connection's driver (see [`TcpTransport::from_stream`]).
+///
+/// `send` returns once its frame is queued, waiting while the queue is full,
+/// and the driver writes the frames queued together in as few writes as it
+/// can. [`flush`](RpcSink::flush) waits until the frames queued before it are
+/// written.
 pub struct TcpSink {
-    /// `None` closes the write half after the frames queued before it.
-    write_tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    write_tx: mpsc::UnboundedSender<Write>,
+    /// The queue's free space, one permit per byte.
+    room: Arc<Semaphore>,
+    capacity: u32,
+    /// Set once the sink has closed with every frame written.
+    wrote_all: Arc<AtomicBool>,
+}
+
+enum Write {
+    /// A framed request, holding its room in the queue until it is taken.
+    Frame(Vec<u8>, OwnedSemaphorePermit),
+    /// Answered once every frame queued before it is written.
+    Flush(oneshot::Sender<()>),
+    /// Closes the write half after the frames queued before it.
+    Close,
+}
+
+impl TcpSink {
+    fn new(write_tx: mpsc::UnboundedSender<Write>, queue_bytes: usize) -> Self {
+        // Permits are taken a u32 at a time, and an empty queue must still
+        // have room for a frame.
+        let capacity = u32::try_from(queue_bytes).unwrap_or(u32::MAX).max(1);
+        Self {
+            write_tx,
+            room: Arc::new(Semaphore::new(capacity as usize)),
+            capacity,
+            wrote_all: Arc::default(),
+        }
+    }
 }
 
 /// Reads length-prefixed frames from a TCP read half.
@@ -35,13 +74,35 @@ impl RpcSink for TcpSink {
         let mut framed = Vec::with_capacity(4 + encoded.len());
         framed.extend_from_slice(&prefix);
         framed.extend_from_slice(&encoded);
+        // A frame bigger than the whole queue waits for it to empty.
+        let size = u32::try_from(framed.len())
+            .unwrap_or(u32::MAX)
+            .min(self.capacity);
+        let room = Arc::clone(&self.room)
+            .acquire_many_owned(size)
+            .await
+            .map_err(|_| TransportError::SendError)?;
         self.write_tx
-            .send(Some(framed))
+            .send(Write::Frame(framed, room))
             .map_err(|_| TransportError::SendError)
     }
 
+    async fn flush(&self) -> Result<(), TransportError> {
+        let (flushed_tx, flushed) = oneshot::channel();
+        if self.write_tx.send(Write::Flush(flushed_tx)).is_ok() && flushed.await.is_ok() {
+            return Ok(());
+        }
+        // Unanswered because the driver stopped, which lost nothing if the
+        // sink had closed: nothing is sent after that.
+        if self.wrote_all.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(TransportError::ConnectionClosed)
+        }
+    }
+
     fn close(&self) {
-        let _ = self.write_tx.send(None);
+        let _ = self.write_tx.send(Write::Close);
     }
 }
 
@@ -53,17 +114,16 @@ impl RpcSource for TcpSource {
 }
 
 impl MultiplexedTransport<TcpSink> {
+    /// Settings for a connection other than the defaults.
+    pub fn builder() -> TcpTransportBuilder {
+        TcpTransportBuilder::default()
+    }
+
     /// Connects to `addr` and spawns the connection's driver onto the current
     /// tokio runtime. See [`from_stream`](Self::from_stream) to run the driver
     /// yourself.
     pub async fn connect(addr: impl ToSocketAddrs) -> std::io::Result<Self> {
-        let stream = TcpStream::connect(addr).await?;
-        // Send each request as soon as it is made, rather than holding it
-        // back until the server ACKs the one before.
-        stream.set_nodelay(true)?;
-        let (transport, driver) = Self::from_stream(stream);
-        tokio::spawn(driver);
-        Ok(transport)
+        Self::builder().connect(addr).await
     }
 
     /// Wraps a connected stream, returning the transport and the future that
@@ -80,13 +140,56 @@ impl MultiplexedTransport<TcpSink> {
     /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
     /// does.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
+        Self::builder().from_stream(stream)
+    }
+}
+
+/// Builds a [`TcpTransport`], from [`TcpTransport::builder`].
+#[derive(Clone, Debug)]
+pub struct TcpTransportBuilder {
+    send_queue_bytes: usize,
+}
+
+impl Default for TcpTransportBuilder {
+    fn default() -> Self {
+        Self {
+            send_queue_bytes: DEFAULT_SEND_QUEUE_BYTES,
+        }
+    }
+}
+
+impl TcpTransportBuilder {
+    /// How many bytes of requests may wait to be written before sending them
+    /// waits for room. Defaults to [`DEFAULT_SEND_QUEUE_BYTES`]. A request
+    /// bigger than this is still sent, once the queue is empty, so with `0`
+    /// each request waits for the one before it to be taken for writing.
+    pub fn send_queue_bytes(mut self, bytes: usize) -> Self {
+        self.send_queue_bytes = bytes;
+        self
+    }
+
+    /// As [`TcpTransport::connect`], with these settings.
+    pub async fn connect(self, addr: impl ToSocketAddrs) -> std::io::Result<TcpTransport> {
+        let stream = TcpStream::connect(addr).await?;
+        // Send each request as soon as it is made, rather than holding it
+        // back until the server ACKs the one before.
+        stream.set_nodelay(true)?;
+        let (transport, driver) = self.from_stream(stream);
+        tokio::spawn(driver);
+        Ok(transport)
+    }
+
+    /// As [`TcpTransport::from_stream`], with these settings.
+    pub fn from_stream(self, stream: TcpStream) -> (TcpTransport, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
         let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let (transport, read) = Self::with_driver(TcpSink { write_tx }, TcpSource { read_half });
+        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
+        let wrote_all = Arc::clone(&sink.wrote_all);
+        let (transport, read) = TcpTransport::with_driver(sink, TcpSource { read_half });
 
         let driver = async move {
             let write = async {
-                write_requests(write_half, write_rx).await;
+                write_requests(write_half, write_rx, &wrote_all).await;
                 // The write half is closed now. Keep reading until the server
                 // closes its side, so calls already sent still get answers.
                 std::future::pending::<()>().await;
@@ -103,30 +206,127 @@ impl MultiplexedTransport<TcpSink> {
     }
 }
 
-/// Writes framed requests until every sender is gone, the sink is closed or
+/// Writes queued frames until every sender is gone, the sink is closed or
 /// writing fails, then drops the write half, which shuts down the sending side
-/// of the stream.
+/// of the stream. Sets `wrote_all` if the sink closed with every frame
+/// written.
 async fn write_requests(
-    mut write_half: OwnedWriteHalf,
-    mut frames: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
-) {
-    while let Some(Some(bytes)) = frames.recv().await {
-        if write_half.write_all(&bytes).await.is_err() {
-            break;
+    write_half: impl AsyncWrite + Unpin,
+    mut queue: mpsc::UnboundedReceiver<Write>,
+    wrote_all: &AtomicBool,
+) -> Option<()> {
+    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, write_half);
+    let mut flushes = Vec::new();
+    while let Some(first) = queue.recv().await {
+        // Take everything already queued before flushing, so frames sent
+        // together share writes, with no timer holding any back.
+        let mut next = Some(first);
+        while let Some(write) = next {
+            match write {
+                Write::Frame(bytes, _room) => writer.write_all(&bytes).await.ok()?,
+                Write::Flush(flushed) => flushes.push(flushed),
+                Write::Close => {
+                    writer.flush().await.ok()?;
+                    wrote_all.store(true, Ordering::Release);
+                    answer(&mut flushes);
+                    return Some(());
+                }
+            }
+            next = queue.try_recv().ok();
         }
+        writer.flush().await.ok()?;
+        answer(&mut flushes);
+    }
+    None
+}
+
+fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
+    for flushed in flushes.drain(..) {
+        let _ = flushed.send(());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use std::{
+        io,
+        pin::Pin,
+        sync::Mutex,
+        task::{Context, Poll},
+    };
+
+    /// Records each write it is given.
+    #[derive(Clone, Default)]
+    struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Requests queued while the driver is busy go out together, in order,
+    /// and a flush queued after them is answered once they have.
+    #[tokio::test]
+    async fn requests_queued_together_are_written_together() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        let sink = TcpSink::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
+        let frame = |id| RequestFrame {
+            id,
+            service: "S".into(),
+            method: "m".into(),
+            payload: vec![0; 8],
+        };
+        for id in 0..100 {
+            sink.send(frame(Some(id))).await.unwrap();
+        }
+        // Polled once, so the flush is queued before the close.
+        let mut flushed = std::pin::pin!(sink.flush());
+        assert!(flushed.as_mut().now_or_never().is_none());
+        sink.close();
+
+        let writes = Writes::default();
+        let wrote_all = AtomicBool::default();
+        let (_, flushed) = tokio::join!(
+            write_requests(writes.clone(), write_rx, &wrote_all),
+            flushed
+        );
+        flushed.unwrap();
+        assert!(wrote_all.load(Ordering::Acquire));
+
+        let writes = writes.0.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let mut written = writes[0].as_slice();
+        for id in 0..100 {
+            let len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
+            let decoded: RequestFrame = postcard::from_bytes(&written[4..4 + len]).unwrap();
+            assert_eq!(decoded.id, Some(id));
+            written = &written[4 + len..];
+        }
+        assert!(written.is_empty());
+    }
 
     /// A request whose encoding is over the frame limit is refused with an
     /// IO error and never handed to the driver to write.
     #[tokio::test]
     async fn send_refuses_oversized_frame() {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink { write_tx };
+        let sink = TcpSink::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
         let frame = RequestFrame {
             id: Some(1),
             service: "S".into(),

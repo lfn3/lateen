@@ -160,6 +160,10 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
         self.inner.start_sending(None)?;
         self.inner.send(None, service, method, payload).await
     }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.inner.sink.flush().await
+    }
 }
 
 impl<Si: RpcSink> Inner<Si> {

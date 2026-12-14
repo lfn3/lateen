@@ -80,4 +80,9 @@ impl Transport for InMemoryTransport {
         }
         Ok(())
     }
+
+    /// Nothing is queued, so this returns at once.
+    async fn flush(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
 }
