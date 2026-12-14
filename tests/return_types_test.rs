@@ -141,7 +141,8 @@ mod infallible {
 }
 
 /// A client for a method that cannot fail reports a service error from a
-/// server built against a fallible version of the trait as a protocol error.
+/// server built against a fallible version of the trait as a protocol error,
+/// rather than misreading it as a value.
 #[tokio::test]
 async fn service_error_for_infallible_method_is_a_protocol_error() {
     let transport = InMemoryTransport::builder()
@@ -150,7 +151,48 @@ async fn service_error_for_infallible_method_is_a_protocol_error() {
     let client = infallible::MismatchClient::new(transport);
 
     match client.go().await {
-        Err(CallError::Protocol(msg)) => assert!(msg.contains("cannot fail"), "got {msg}"),
+        Err(CallError::Protocol(msg)) => assert!(msg.contains("disagree"), "got {msg}"),
         other => panic!("expected a protocol error, got {other:?}"),
     }
+}
+
+mod not_send {
+    use std::marker::PhantomData;
+
+    /// A reply that is not `Send`, as a value tied to one thread might be.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub struct Local(pub u32, PhantomData<*const ()>);
+
+    #[rpc::rpc]
+    pub trait Pinned {
+        async fn get(&self, n: u32) -> Local;
+    }
+
+    pub struct Handler;
+
+    impl Pinned for Handler {
+        async fn get(&self, n: u32) -> Local {
+            Local(n, PhantomData)
+        }
+    }
+}
+
+/// A reply need not be `Send`, in memory or over TCP.
+#[tokio::test]
+async fn replies_need_not_be_send() {
+    use not_send::{Handler, PinnedClient, PinnedDispatcher};
+
+    let in_memory = PinnedClient::new(
+        InMemoryTransport::builder()
+            .register(PinnedDispatcher::new(Handler))
+            .build(),
+    );
+    assert_eq!(in_memory.get(1).await.unwrap().0, 1);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new().register(PinnedDispatcher::new(Handler));
+    tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
+    let tcp = PinnedClient::new(TcpTransport::connect(addr).await.unwrap());
+    assert_eq!(tcp.get(2).await.unwrap().0, 2);
 }
