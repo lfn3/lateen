@@ -18,7 +18,7 @@ use std::{
 /// # Writing one by hand
 ///
 /// ```rust
-/// use rpc::{BoxFuture, InMemoryTransport, ServiceDispatcher, ServiceRequest, Transport};
+/// use rpc::{BoxFuture, InMemoryTransport, Reply, ServiceDispatcher, ServiceRequest, Transport};
 /// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Serialize, Deserialize)]
@@ -47,12 +47,14 @@ use std::{
 /// impl ServiceDispatcher for Greeter {
 ///     type Request = GreeterRequest;
 ///
-///     fn dispatch(&self, req: GreeterRequest) -> BoxFuture<'_, GreeterResponse> {
-///         Box::pin(async move {
+///     fn dispatch(&self, req: GreeterRequest) -> BoxFuture<'_, Reply<GreeterRequest>> {
+///         let reply: Reply<GreeterRequest> = Box::pin(async move {
 ///             match req {
 ///                 GreeterRequest::Greet(name) => GreeterResponse::Greet(format!("hello, {name}")),
 ///             }
-///         })
+///         });
+///         // Nothing to wait for before it runs.
+///         Box::pin(std::future::ready(reply))
 ///     }
 /// }
 ///
@@ -78,7 +80,7 @@ pub trait ServiceRequest: Serialize + DeserializeOwned + Send + 'static {
     fn method(&self) -> &'static str;
 }
 
-/// Sends a single RPC call and returns the service's reply.
+/// Sends RPC calls, with or without a reply.
 ///
 /// Implementations are responsible for framing, routing, and (for TCP)
 /// multiplexing concurrent in-flight requests.
@@ -91,15 +93,29 @@ pub trait Transport: Clone + Send + Sync + 'static {
         &self,
         req: R,
     ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send + '_;
+
+    /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
+    /// means it was queued to be sent, not that it ran: the server drops one
+    /// it cannot route. Waits while the transport's send queue is full.
+    fn fire_and_forget<R: ServiceRequest>(
+        &self,
+        req: R,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// Waits until every request queued before it has been sent, failing if
+    /// the connection failed or was dropped before they all were. A wrapping
+    /// transport must forward this.
+    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 }
 
-/// Sends a call already encoded with [`codec::encode_request`] to the named
-/// service and returns its reply, still encoded.
+/// Sends requests already encoded with [`codec::encode_request`] to a named
+/// service, with replies still encoded.
 ///
-/// Every `EncodedTransport` is a [`Transport`]: its `call` encodes the
-/// request, sends it with [`call_encoded`](Self::call_encoded) and decodes the
-/// reply with [`codec::decode_reply`]. Implement this, rather than
-/// `Transport`, to wrap a transport whose calls go over the wire, such as
+/// Every `EncodedTransport` is a [`Transport`]: it encodes each request and
+/// sends it with [`call_encoded`](Self::call_encoded) or
+/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
+/// call's reply with [`codec::decode_reply`]. Implement this, rather than
+/// `Transport`, to wrap a transport whose requests go over the wire, such as
 /// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
 /// send the same bytes more than once, which it cannot do with a request it
 /// was given by value.
@@ -112,12 +128,25 @@ pub trait Transport: Clone + Send + Sync + 'static {
 /// The crate docs' [Wrapping a transport](crate#wrapping-a-transport)
 /// section has a wrapper that retries calls that did not run.
 pub trait EncodedTransport: Clone + Send + Sync + 'static {
-    /// Sends `payload` to `service` and waits for its reply.
+    /// Sends `payload` to `service` and waits for its reply, as
+    /// [`Transport::call`] does.
     fn call_encoded(
         &self,
         service: &str,
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send;
+
+    /// Sends `payload` to `service` as a fire-and-forget request, as
+    /// [`Transport::fire_and_forget`] does.
+    fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
+
+    /// Waits until every request queued before it has been sent, as
+    /// [`Transport::flush`] does. A wrapping transport must forward this.
+    fn flush_encoded(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
 }
 
 impl<T: EncodedTransport> Transport for T {
@@ -126,6 +155,15 @@ impl<T: EncodedTransport> Transport for T {
         let wire = self.call_encoded(R::SERVICE, payload).await?;
         codec::decode_reply(wire)
     }
+
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.flush_encoded().await
+    }
 }
 
 /// Serializes and sends a single [`RequestFrame`] over some underlying channel.
@@ -133,10 +171,19 @@ impl<T: EncodedTransport> Transport for T {
 /// Implementations handle framing and I/O; the correlation/multiplexing layer
 /// lives in [`MultiplexedTransport`](crate::mux::MultiplexedTransport).
 pub trait RpcSink: Send + Sync + 'static {
+    /// Sends one frame. Returns once it is written, or at least once there is
+    /// room for it, so a caller sending in a loop keeps to the connection's
+    /// pace.
     fn send(
         &self,
         frame: RequestFrame,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// Waits until every frame sent before it has been written. A sink whose
+    /// `send` returns once the frame is written needs nothing here.
+    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_ {
+        std::future::ready(Ok(()))
+    }
 
     /// Closes the sending side once the frames already sent have gone, so the
     /// server sees that no more requests are coming.
@@ -166,16 +213,34 @@ pub trait RpcSource: Send + 'static {
 pub trait ServiceDispatcher: Send + Sync + 'static {
     type Request: ServiceRequest;
 
-    fn dispatch(&self, req: Self::Request) -> BoxFuture<'_, Response<Self::Request>>;
+    /// Dispatches a request in two steps. The returned future *admits* it,
+    /// and the [`Reply`] it yields runs it.
+    ///
+    /// A connection's requests to this service are admitted one at a time,
+    /// in the order they were sent; their replies then run concurrently. A
+    /// dispatcher that needs per-connection order, such as one that queues
+    /// requests for a single worker, enqueues them while admitting. One that
+    /// doesn't can return its `Reply` at once. While admission waits, later
+    /// requests to this service on the connection wait too, but requests to
+    /// other services don't, up to a limit.
+    ///
+    /// The server sends the reply to a call, and discards it for a
+    /// fire-and-forget request.
+    fn dispatch(&self, req: Self::Request) -> BoxFuture<'_, Reply<Self::Request>>;
 }
 
 /// The reply type of request `R`.
 pub type Response<R> = <R as ServiceRequest>::Response;
 
-/// A dispatched call whose request has been decoded.
-pub(crate) struct Call<'a> {
+/// Runs request `R` to completion, producing its reply.
+pub type Reply<R> = BoxFuture<'static, Response<R>>;
+
+/// A request that has been decoded, ready to admit.
+pub(crate) struct Decoded<'a> {
     pub method: &'static str,
-    pub reply: BoxFuture<'a, WireResponse>,
+    /// Admits the request, yielding the future that runs it to its encoded
+    /// reply.
+    pub admit: BoxFuture<'a, BoxFuture<'static, WireResponse>>,
 }
 
 /// A [`ServiceDispatcher`] that takes and returns encoded messages, so
@@ -183,20 +248,20 @@ pub(crate) struct Call<'a> {
 pub(crate) trait ErasedDispatcher: Send + Sync + 'static {
     /// Decodes `payload` as a request, or returns the reply saying it could
     /// not.
-    fn dispatch(&self, payload: &[u8]) -> Result<Call<'_>, WireResponse>;
+    fn dispatch(&self, payload: &[u8]) -> Result<Decoded<'_>, WireResponse>;
 }
 
 impl<D: ServiceDispatcher> ErasedDispatcher for D {
-    fn dispatch(&self, payload: &[u8]) -> Result<Call<'_>, WireResponse> {
+    fn dispatch(&self, payload: &[u8]) -> Result<Decoded<'_>, WireResponse> {
         let req: D::Request = codec::decode_whole(payload)
             .map_err(|e| WireResponse::ProtocolError(undecodable::<D::Request>(payload, e)))?;
         let method = req.method();
-        let reply = Box::pin(EncodedReply {
+        let admit = Box::pin(EncodedAdmit {
             dispatcher: self,
             req: Some(req),
-            running: None,
+            admitting: None,
         });
-        Ok(Call { method, reply })
+        Ok(Decoded { method, admit })
     }
 }
 
@@ -229,36 +294,54 @@ fn undecodable<R: ServiceRequest>(payload: &[u8], e: codec::Undecodable) -> Stri
     }
 }
 
-/// Dispatches a request on its first poll and encodes the reply.
+/// Dispatches a request on its first poll, yielding its reply, encoded.
 //
 // Not an `async` block: that would drop the dispatcher's future as soon as it
 // finished, inside `poll`, so a panic from its destructor would lose the
 // reply. Holding it until this is dropped lets the server catch that panic
 // and keep the reply. Dispatching on the first poll means a panic in
 // `dispatch` itself is caught the same way, with the method known.
-struct EncodedReply<'a, D: ServiceDispatcher> {
+struct EncodedAdmit<'a, D: ServiceDispatcher> {
     dispatcher: &'a D,
     req: Option<D::Request>,
-    running: Option<BoxFuture<'a, Response<D::Request>>>,
+    admitting: Option<BoxFuture<'a, Reply<D::Request>>>,
 }
 
-// Nothing is pinned structurally: `req` is moved out, and the running future
-// is already boxed.
-impl<D: ServiceDispatcher> Unpin for EncodedReply<'_, D> {}
+// Nothing is pinned structurally: `req` is moved out, and the admitting
+// future is already boxed.
+impl<D: ServiceDispatcher> Unpin for EncodedAdmit<'_, D> {}
 
-impl<D: ServiceDispatcher> Future for EncodedReply<'_, D> {
+impl<D: ServiceDispatcher> Future for EncodedAdmit<'_, D> {
+    type Output = BoxFuture<'static, WireResponse>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(req) = this.req.take() {
+            this.admitting = Some(ServiceDispatcher::dispatch(this.dispatcher, req));
+        }
+        // Unset only if `dispatch` panicked on an earlier poll.
+        let Some(admitting) = &mut this.admitting else {
+            panic!("EncodedAdmit polled after its dispatch panicked");
+        };
+        admitting
+            .as_mut()
+            .poll(cx)
+            .map(|reply| -> BoxFuture<'static, WireResponse> {
+                Box::pin(EncodedReply::<D::Request>(reply))
+            })
+    }
+}
+
+/// Runs a reply and encodes it.
+// Not an `async` block, for the same reason as `EncodedAdmit`.
+struct EncodedReply<R: ServiceRequest>(Reply<R>);
+
+impl<R: ServiceRequest> Future for EncodedReply<R> {
     type Output = WireResponse;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<WireResponse> {
-        let this = self.get_mut();
-        if let Some(req) = this.req.take() {
-            this.running = Some(ServiceDispatcher::dispatch(this.dispatcher, req));
-        }
-        // Unset only if `dispatch` panicked on an earlier poll.
-        let Some(running) = &mut this.running else {
-            panic!("EncodedReply polled after its dispatch panicked");
-        };
-        running
+        self.get_mut()
+            .0
             .as_mut()
             .poll(cx)
             .map(|resp| codec::encode_reply(&resp))

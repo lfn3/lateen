@@ -46,6 +46,18 @@ impl<T: EncodedTransport> EncodedTransport for Retry<T> {
         }
         self.inner.call_encoded(service, payload).await
     }
+
+    async fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.inner.fire_and_forget_encoded(service, payload).await
+    }
+
+    async fn flush_encoded(&self) -> Result<(), TransportError> {
+        self.inner.flush_encoded().await
+    }
 }
 
 /// Fails calls with scripted outcomes, without running them, then answers
@@ -86,6 +98,18 @@ impl EncodedTransport for Scripted {
             Some(outcome) => outcome,
             None => Ok(self.dispatchers.answer(service, &payload).await),
         }
+    }
+
+    async fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.call_encoded(service, payload).await.map(drop)
+    }
+
+    async fn flush_encoded(&self) -> Result<(), TransportError> {
+        Ok(())
     }
 }
 

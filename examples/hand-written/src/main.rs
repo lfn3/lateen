@@ -17,7 +17,7 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    BoxFuture, CallError, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -99,13 +99,17 @@ pub struct CounterDispatcher {
 impl ServiceDispatcher for CounterDispatcher {
     type Request = CounterRequest;
 
-    fn dispatch(&self, req: CounterRequest) -> BoxFuture<'_, CounterResponse> {
-        Box::pin(async move {
+    /// Admits each call at once, so calls on a connection run concurrently.
+    fn dispatch(&self, req: CounterRequest) -> BoxFuture<'_, Reply<CounterRequest>> {
+        // The `Reply` outlives `self`, so it needs its own handle.
+        let handler = Arc::clone(&self.handler);
+        let reply: Reply<CounterRequest> = Box::pin(async move {
             match req {
-                CounterRequest::Add(amount) => CounterResponse::Add(self.handler.add(amount).await),
-                CounterRequest::Total => CounterResponse::Total(self.handler.total().await),
+                CounterRequest::Add(amount) => CounterResponse::Add(handler.add(amount).await),
+                CounterRequest::Total => CounterResponse::Total(handler.total().await),
             }
-        })
+        });
+        Box::pin(std::future::ready(reply))
     }
 }
 

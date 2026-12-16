@@ -1,6 +1,6 @@
 use crate::{
-    WireResponse,
-    transport::{ErasedDispatcher, ServiceDispatcher, ServiceRequest},
+    BoxFuture, WireResponse,
+    transport::{Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
 };
 use std::{
     any::Any,
@@ -14,14 +14,15 @@ use std::{
 /// name.
 ///
 /// [`Server`](crate::Server) and [`InMemoryTransport`](crate::InMemoryTransport)
-/// hold one each. Use one directly to serve calls over a channel of your own:
-/// hand each request's service name and payload to
-/// [`answer`](Self::answer), and send back the [`WireResponse`] it returns.
+/// hold one each. Use one directly to serve requests over a channel of your
+/// own: pass each request's service name and payload to
+/// [`admit`](Self::admit) or [`answer`](Self::answer), and send a call's
+/// [`WireResponse`] back to its caller.
 ///
 /// # Example
 ///
 /// ```rust
-/// use rpc::{BoxFuture, Dispatchers, ServiceDispatcher, ServiceRequest, WireResponse, codec};
+/// use rpc::{BoxFuture, Dispatchers, Reply, ServiceDispatcher, ServiceRequest, WireResponse, codec};
 /// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Serialize, Deserialize)]
@@ -48,9 +49,10 @@ use std::{
 /// impl ServiceDispatcher for Echo {
 ///     type Request = EchoRequest;
 ///
-///     fn dispatch(&self, req: EchoRequest) -> BoxFuture<'_, EchoResponse> {
+///     fn dispatch(&self, req: EchoRequest) -> BoxFuture<'_, Reply<EchoRequest>> {
 ///         let EchoRequest::Echo(s) = req;
-///         Box::pin(async move { EchoResponse::Echo(s) })
+///         let reply: Reply<EchoRequest> = Box::pin(async move { EchoResponse::Echo(s) });
+///         Box::pin(std::future::ready(reply))
 ///     }
 /// }
 ///
@@ -84,21 +86,60 @@ impl Dispatchers {
         self
     }
 
-    /// Runs the request encoded in `payload` on `service`'s dispatcher and
-    /// returns its encoded reply.
+    /// Admits the request encoded in `payload` to `service`'s dispatcher, and
+    /// returns the future that runs it to its encoded reply.
+    ///
+    /// Dispatchers rely on a connection's requests to one service being
+    /// admitted one at a time, in the order they were sent (see
+    /// [`ServiceDispatcher::dispatch`]): await each admission before starting
+    /// the next for that service. The returned futures can run concurrently.
+    /// A fire-and-forget request runs the same way; drop its reply.
     ///
     /// Every failure is a [`WireResponse::ProtocolError`] for the caller: an
     /// unknown service, a payload that does not decode, a reply that cannot
-    /// be encoded, or a panic in the dispatcher or its future.
+    /// be encoded, or a panic in the dispatcher or its futures.
+    pub async fn admit(
+        &self,
+        service: &str,
+        payload: &[u8],
+    ) -> impl Future<Output = WireResponse> + Send + use<> {
+        let (method, reply) = self.admit_catching(service, payload).await;
+        let service = service.to_string();
+        async move {
+            // A panicking handler must still produce a reply, or its caller
+            // waits forever.
+            CatchUnwind(Some(reply))
+                .await
+                .unwrap_or_else(|_panic| panicked(&service, method))
+        }
+    }
+
+    /// Admits the request encoded in `payload` and runs it, returning its
+    /// encoded reply: [`admit`](Self::admit) for a channel that handles one
+    /// request at a time.
     pub async fn answer(&self, service: &str, payload: &[u8]) -> WireResponse {
-        let Some(dispatcher) = self.get(service) else {
-            return WireResponse::ProtocolError(format!("unknown service: {service}"));
+        self.admit(service, payload).await.await
+    }
+
+    pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher> {
+        self.by_service.get(service).map(|d| &**d)
+    }
+
+    /// Routes one request to its service's dispatcher and admits it, turning
+    /// a panic in the dispatcher or its admission into a protocol error.
+    /// Returns the method, if the request decoded, and the future that runs
+    /// it.
+    async fn admit_catching(
+        &self,
+        service: &str,
+        payload: &[u8],
+    ) -> (Option<&'static str>, BoxFuture<'static, WireResponse>) {
+        let now = |response| -> BoxFuture<'static, WireResponse> {
+            Box::pin(std::future::ready(response))
         };
-        let panicked = |method: Option<&str>| {
-            WireResponse::ProtocolError(match method {
-                Some(method) => format!("handler panicked: {service}.{method}"),
-                None => format!("decoding a request for {service} panicked"),
-            })
+        let Some(dispatcher) = self.get(service) else {
+            let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
+            return (None, now(unknown));
         };
 
         // The dispatcher's future goes straight into `CatchUnwind`, not behind
@@ -106,19 +147,23 @@ impl Dispatchers {
         // `poll` would drop it while unwinding, and a second panic from its
         // destructor would abort the process.
         match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(payload))) {
-            Ok(Ok(call)) => CatchUnwind(Some(call.reply))
-                .await
-                .unwrap_or_else(|_panic| panicked(Some(call.method))),
-            Ok(Err(refusal)) => refusal,
+            Ok(Ok(Decoded { method, admit })) => match CatchUnwind(Some(admit)).await {
+                Ok(reply) => (Some(method), reply),
+                Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
+            },
+            Ok(Err(refusal)) => (None, now(refusal)),
             // The request type's own `Deserialize`, or its `method`, panicked:
             // no handler has run.
-            Err(_panic) => panicked(None),
+            Err(_panic) => (None, now(panicked(service, None))),
         }
     }
+}
 
-    pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher> {
-        self.by_service.get(service).map(|d| &**d)
-    }
+fn panicked(service: &str, method: Option<&str>) -> WireResponse {
+    WireResponse::ProtocolError(match method {
+        Some(method) => format!("handler panicked: {service}.{method}"),
+        None => format!("decoding a request for {service} panicked"),
+    })
 }
 
 /// Polls a future, turning a panic during any poll into `Err` with the panic

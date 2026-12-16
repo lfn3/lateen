@@ -4,7 +4,7 @@
 //! [`WireResponse`] decoded with [`decode_reply`]. An
 //! [`EncodedTransport`](crate::EncodedTransport) gets both from its
 //! [`Transport`](crate::Transport) impl, and
-//! [`Dispatchers::answer`](crate::Dispatchers::answer) decodes the request and
+//! [`Dispatchers::admit`](crate::Dispatchers::admit) decodes the request and
 //! encodes the reply on the server. Use these directly to call a service from
 //! a transport of your own that implements `Transport`.
 

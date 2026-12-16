@@ -1,5 +1,5 @@
 use crate::{
-    CallError, Dispatchers, codec,
+    CallError, Dispatchers, TransportError, codec,
     transport::{ServiceDispatcher, ServiceRequest, Transport},
 };
 use std::sync::Arc;
@@ -63,13 +63,33 @@ impl Transport for InMemoryTransport {
             )));
         };
         // Encoding both ways, though both ends are here, keeps tests honest
-        // about what would cross the wire. Not `Dispatchers::answer`, so a
+        // about what would cross the wire. Not `Dispatchers::admit`, so a
         // handler's panic reaches the caller.
         let payload = codec::encode_request(&req)?;
         let wire = match dispatcher.dispatch(&payload) {
-            Ok(call) => call.reply.await,
+            Ok(decoded) => decoded.admit.await.await,
             Err(refusal) => refusal,
         };
         codec::decode_reply(wire)
+    }
+
+    /// Runs the handler before returning, so fire-and-forget calls from one
+    /// task run in order. One the server would drop, to an unknown service or
+    /// method, is dropped here too.
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        if let Some(Ok(decoded)) = self
+            .dispatchers
+            .get(R::SERVICE)
+            .map(|dispatcher| dispatcher.dispatch(&payload))
+        {
+            decoded.admit.await.await;
+        }
+        Ok(())
+    }
+
+    /// Nothing is queued, so this returns at once.
+    async fn flush(&self) -> Result<(), TransportError> {
+        Ok(())
     }
 }
