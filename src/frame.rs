@@ -2,7 +2,9 @@
 //! and sent as one length-prefixed frame (see [`crate::framing`]).
 //!
 //! - A request is a [`RequestFrame`], where `payload` is the postcard-encoded
-//!   argument (empty for methods without one).
+//!   [`ServiceRequest`](crate::ServiceRequest): the method's variant index,
+//!   then its argument. A fire-and-forget request has no `id`, and gets no
+//!   response.
 //! - A response is a [`ResponseFrame`], where `id` matches the request and
 //!   `payload` is a [`WireResponse`].
 //! - When the server starts shutting down it sends [`ResponseFrame::GOING_AWAY`]
@@ -13,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestFrame {
-    pub id: u32,
+    /// `None` for a fire-and-forget request, which expects no reply.
+    pub id: Option<u32>,
     pub service: String,
-    pub method: String,
     pub payload: Vec<u8>,
 }
 
@@ -42,30 +44,12 @@ impl ResponseFrame {
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum WireResponse {
-    /// Handler returned `Ok(T)` — bytes are postcard-serialized `T`.
+    /// The postcard-encoded reply: the service's response, which holds the
+    /// handler's `Ok` or `Err` for a method that can fail.
     Ok(Vec<u8>),
-    /// Handler returned `Err(E)` — bytes are postcard-serialized `E`.
-    ServiceError(Vec<u8>),
-    /// Protocol-level failure (unknown service/method, deserialization error,
-    /// handler panic).
+    /// Protocol-level failure (unknown service or method, deserialization
+    /// error, handler panic).
     ProtocolError(String),
-    /// The server is shutting down and did not run the call. Only the server
-    /// sends this: one returned by a [`ServiceDispatcher`] reaches its caller
-    /// as a `ProtocolError`.
-    ///
-    /// [`ServiceDispatcher`]: crate::ServiceDispatcher
+    /// The server is shutting down and did not run the call.
     ShuttingDown,
-}
-
-impl WireResponse {
-    /// Checks a response a dispatcher returned. `ShuttingDown` would tell the
-    /// caller its call did not run, and so was safe to retry, after it had.
-    pub(crate) fn into_handler_reply(self, service: &str, method: &str) -> Self {
-        match self {
-            Self::ShuttingDown => Self::ProtocolError(format!(
-                "{service}.{method} returned ShuttingDown, which only the server may send"
-            )),
-            other => other,
-        }
-    }
 }

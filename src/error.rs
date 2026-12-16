@@ -44,7 +44,8 @@ pub enum CallError<E> {
     Serialization(postcard::Error),
     /// The handler returned `Err(E)`.
     Service(E),
-    /// The server reported a protocol-level failure (unknown method, etc.).
+    /// The server reported a protocol-level failure (unknown method, etc.), or
+    /// answered with the reply to a different method.
     Protocol(String),
 }
 
@@ -66,6 +67,18 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for CallError<E> 
             Self::Transport(e) => Some(e),
             Self::Serialization(e) => Some(e),
             _ => None,
+        }
+    }
+}
+
+impl CallError<!> {
+    /// Converts this into the error of a method that can fail with `E`.
+    pub fn widen<E>(self) -> CallError<E> {
+        match self {
+            Self::Transport(e) => CallError::Transport(e),
+            Self::Serialization(e) => CallError::Serialization(e),
+            Self::Protocol(msg) => CallError::Protocol(msg),
+            Self::Service(never) => never,
         }
     }
 }
@@ -185,6 +198,12 @@ mod tests {
 
         let protocol: E = CallError::Protocol("bad".into());
         assert!(protocol.source().is_none());
+    }
+
+    #[test]
+    fn widen_keeps_the_variant() {
+        let err: E = CallError::<!>::Protocol("bad".into()).widen();
+        assert!(matches!(err, CallError::Protocol(msg) if msg == "bad"));
     }
 
     /// A TransportError converts into CallError::Transport.

@@ -1,8 +1,8 @@
 use crate::{
-    WireResponse,
+    CallError, WireResponse, codec,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    transport::{RpcSink, RpcSource, Transport},
+    transport::{RpcSink, RpcSource, ServiceRequest, Transport},
 };
 use std::{
     collections::HashMap,
@@ -125,24 +125,38 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
 }
 
 impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    async fn call(
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let payload = codec::encode_request(&req)?;
+        let wire = self.call_encoded(R::SERVICE, payload).await?;
+        codec::decode_reply(wire)
+    }
+
+    /// Fails at once if no reply could arrive, as a call would: the
+    /// connection is closed, or the server is going away.
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.inner.sink.flush().await
+    }
+}
+
+impl<Si: RpcSink> MultiplexedTransport<Si> {
+    /// Sends a request already encoded with
+    /// [`codec::encode_request`] and returns the server's reply, still
+    /// encoded.
+    pub async fn call_encoded(
         &self,
-        service: &'static str,
-        method: &'static str,
+        service: &str,
         payload: Vec<u8>,
     ) -> Result<WireResponse, TransportError> {
         let (reply_tx, reply) = oneshot::channel();
         let id = {
-            let mut pending = lock(&self.inner.pending)?;
-            if pending.going_away {
-                return Err(TransportError::ShuttingDown);
-            }
-            if pending.closed {
-                return Err(TransportError::ConnectionClosed);
-            }
+            let mut pending = self.inner.start_sending()?;
             let id = self.inner.next_call_id(&pending.waiters);
             pending.waiters.insert(id, reply_tx);
-            pending.sending += 1;
             id
         };
         let mut waiting = Waiting {
@@ -151,17 +165,7 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
             reply,
         };
 
-        let frame = RequestFrame {
-            id,
-            service: service.to_string(),
-            method: method.to_string(),
-            payload,
-        };
-
-        let sent = {
-            let _sending = Sending(&self.inner);
-            self.inner.sink.send(frame).await
-        };
+        let sent = self.inner.send(Some(id), service, payload).await;
         if let Err(e) = sent {
             // A missing waiter means the driver stopped while this call was
             // sending, which is likely why the send failed, and has already
@@ -177,6 +181,17 @@ impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
             .await
             .map_err(|_| TransportError::ConnectionClosed)?
     }
+
+    /// Sends a fire-and-forget request already encoded with
+    /// [`codec::encode_request`], as [`Transport::fire_and_forget`] does.
+    pub async fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        drop(self.inner.start_sending()?);
+        self.inner.send(None, service, payload).await
+    }
 }
 
 impl<Si: RpcSink> Inner<Si> {
@@ -189,6 +204,36 @@ impl<Si: RpcSink> Inner<Si> {
                 return id;
             }
         }
+    }
+
+    /// Admits a request for sending, returning the still-held lock so a call
+    /// can register its waiter. Each admitted request must then go through
+    /// [`send`](Self::send).
+    fn start_sending(&self) -> Result<MutexGuard<'_, Pending>, TransportError> {
+        let mut pending = lock(&self.pending)?;
+        if pending.going_away {
+            return Err(TransportError::ShuttingDown);
+        }
+        if pending.closed {
+            return Err(TransportError::ConnectionClosed);
+        }
+        pending.sending += 1;
+        Ok(pending)
+    }
+
+    async fn send(
+        &self,
+        id: Option<u32>,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let frame = RequestFrame {
+            id,
+            service: service.to_string(),
+            payload,
+        };
+        let _sending = Sending(self);
+        self.sink.send(frame).await
     }
 }
 
@@ -357,7 +402,7 @@ mod tests {
         let (t, _requests, _responses) = transport();
         poison(&t.inner.pending);
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::LockPoisoned), "got {err:?}");
     }
 
@@ -368,7 +413,7 @@ mod tests {
         let (t, mut requests, responses) = transport();
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
 
@@ -394,7 +439,7 @@ mod tests {
 
         let call = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         requests.recv().await.unwrap();
         drop(driver);
@@ -409,7 +454,7 @@ mod tests {
             "got {err:?}"
         );
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -441,7 +486,7 @@ mod tests {
         );
         *slot.lock().unwrap() = Some(Box::pin(driver));
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(
             matches!(err, TransportError::ConnectionClosed),
             "got {err:?}"
@@ -463,7 +508,10 @@ mod tests {
     impl RpcSink for GatedSink {
         async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
             let _ = self.gate.clone().wait_for(|&open| open).await;
-            self.events.lock().unwrap().push(SinkEvent::Sent(frame.id));
+            self.events
+                .lock()
+                .unwrap()
+                .push(SinkEvent::Sent(frame.id.unwrap()));
             Ok(())
         }
 
@@ -498,13 +546,13 @@ mod tests {
 
         let sending = tokio::spawn({
             let t = t.clone();
-            async move { t.call("Svc", "m", vec![]).await }
+            async move { t.call_encoded("Svc", vec![]).await }
         });
         until(|| pending.lock().unwrap().sending == 1).await;
         responses.send(ResponseFrame::GOING_AWAY).unwrap();
         until(|| pending.lock().unwrap().going_away).await;
 
-        let err = t.call("Svc", "m", vec![]).await.unwrap_err();
+        let err = t.call_encoded("Svc", vec![]).await.unwrap_err();
         assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
         assert!(events.lock().unwrap().is_empty());
 
@@ -528,7 +576,7 @@ mod tests {
         t: &MultiplexedTransport<Si>,
     ) -> tokio::task::JoinHandle<Result<WireResponse, TransportError>> {
         let t = t.clone();
-        tokio::spawn(async move { t.call("Svc", "m", vec![]).await })
+        tokio::spawn(async move { t.call_encoded("Svc", vec![]).await })
     }
 
     fn waiter_count<Si: RpcSink>(t: &MultiplexedTransport<Si>) -> usize {
@@ -570,12 +618,12 @@ mod tests {
     async fn wrapped_ids_skip_calls_still_waiting() {
         let (t, mut requests, responses) = transport();
         let first = spawn_call(&t);
-        assert_eq!(requests.recv().await.unwrap().id, 1);
+        assert_eq!(requests.recv().await.unwrap().id, Some(1));
 
         t.inner.next_id.store(u32::MAX, Ordering::Relaxed);
         for expected in [u32::MAX, 2] {
             let _later = spawn_call(&t);
-            assert_eq!(requests.recv().await.unwrap().id, expected);
+            assert_eq!(requests.recv().await.unwrap().id, Some(expected));
         }
 
         let reply = ResponseFrame {
@@ -607,9 +655,9 @@ mod tests {
         let (responses, resp_rx) = mpsc::unbounded_channel();
         let t = MultiplexedTransport::new(ChannelSink(req_tx), ResultSource(resp_rx));
         let bad = spawn_call(&t);
-        let bad_id = requests.recv().await.unwrap().id;
+        let bad_id = requests.recv().await.unwrap().id.unwrap();
         let good = spawn_call(&t);
-        let good_id = requests.recv().await.unwrap().id;
+        let good_id = requests.recv().await.unwrap().id.unwrap();
 
         let source = postcard::from_bytes::<String>(&[]).unwrap_err();
         responses

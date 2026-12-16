@@ -26,6 +26,7 @@ TCP or, for tests, entirely in memory.
 - [Choosing where it runs](#choosing-where-it-runs)
 - [Handling errors](#handling-errors)
 - [Making concurrent calls](#making-concurrent-calls)
+- [Fire-and-forget calls](#fire-and-forget-calls)
 - [Several services on one server](#several-services-on-one-server)
 - [Wrapping a transport](#wrapping-a-transport)
 - [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
@@ -44,9 +45,10 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-The client and dispatcher that `#[rpc]` writes are thin wrappers around the
-functions in `rpc::codec`. To write them by hand instead, call those
-functions yourself; the `codec` module docs show how.
+A service's calls are a request enum with one variant per method, and its
+replies a matching response enum. `#[rpc]` generates both, with a client
+and dispatcher around them. To write them by hand instead, see the
+`ServiceRequest` docs.
 
 For complete programs to copy from, see the
 [`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
@@ -56,8 +58,8 @@ the dependencies above:
 - [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
   the key-value store from this guide, served and called over TCP.
 - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
-  a service whose client and dispatcher are written with `rpc::codec`
-  instead of `#[rpc]`.
+  a service whose messages, client and dispatcher are written by hand
+  instead of with `#[rpc]`.
 - [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
   a single-threaded server shut down gracefully, with a grace period for a
   call that runs too long.
@@ -153,13 +155,18 @@ impl KvStore for MemoryKv {
 }
 ```
 
-`#[rpc]` keeps the trait and generates two more types next to it:
+`#[rpc]` keeps the trait and generates four more types next to it:
 
 | Generated type | Used on | What it does |
 | --- | --- | --- |
 | `KvStore` (the trait itself) | server | Implement it to handle calls. |
 | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
-| `KvStoreClient<T>` | client | Has one `async fn` per method, sent over transport `T`. |
+| `KvStoreClient<T>` | client | Has one method per trait method, returning a `Call` to await, sent over transport `T`. |
+| `KvStoreRequest` | both | A call: one variant per method, such as `Put(Put)` or `Count`. |
+| `KvStoreResponse` | both | The reply to a call, in the variant of the same name. |
+
+The client and dispatcher are all most code needs. The two enums are what
+a transport carries.
 
 Handler futures must be `Send`, because the server runs them on a
 multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
@@ -400,7 +407,7 @@ Dropping anything out of turn fails the calls waiting on it with
 
 ## Handling errors
 
-Every client method returns `Result<T, rpc::CallError<E>>`, where `E` is the
+Awaiting a client method gives `Result<T, rpc::CallError<E>>`, where `E` is the
 error type from the trait. Your handler's `Err(e)` arrives as
 `CallError::Service(e)`; the other variants mean the call itself failed.
 
@@ -442,7 +449,7 @@ async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
 | `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the response frame itself would not decode (`UndecodableResponse`; other calls carry on). |
-| `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler panicked. In memory, a handler's panic reaches the caller instead. |
+| `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
 | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 
 If a TCP connection drops, every call waiting on it fails with
@@ -479,6 +486,49 @@ async fn fill<T: rpc::Transport>(
     Ok(())
 }
 ```
+
+## Fire-and-forget calls
+
+A client method returns an `rpc::Call`. Awaiting it calls the method and
+waits for the reply. To send it without waiting, call `fire_and_forget` on
+it instead: the client returns once the request is sent, and the server
+runs the handler but sends nothing back. This suits notifications and
+logging, where the caller has nothing to wait for. The caller decides,
+so any method can be sent either way.
+
+```rust
+#[rpc::rpc]
+pub trait Audit {
+    async fn record(&self, line: String);
+}
+
+async fn login<T: rpc::Transport>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError> {
+    audit.record("alice logged in".into()).fire_and_forget().await
+}
+```
+
+`fire_and_forget` returns `Result<(), TransportError>`, and `Ok` means the
+request was queued to be sent, not that it ran. Requests queued together
+are written together, and sending waits while the queue is full (see
+`TcpTransport::builder` to size it). Before exiting, or wherever a request
+must have left, call `Transport::flush`, which waits until everything
+queued has been written. Its errors are all local: the argument
+could not be encoded, or the connection is closed or its server shutting
+down. The server drops a fire-and-forget request it cannot route or whose
+argument does not decode, and no one hears what the handler returns, or if
+it panics. One the server reads after it starts shutting down still runs.
+
+The server starts handling a connection's requests to each service, with
+or without a reply, in the order they were sent. The generated dispatcher
+then runs them concurrently, so two fire-and-forget calls from one client
+may run in either order, and so may one and the call after it. A hand-written
+`ServiceDispatcher` that queues requests for a single worker while
+admitting them keeps them in order (see `ServiceDispatcher::dispatch`).
+`InMemoryTransport` runs the handler before `fire_and_forget` returns.
+
+A `Call` is awaited through `IntoFuture`, so a function that takes
+`impl Future` needs `.into_future()` on it first. `tokio::join!` and
+`tokio::time::timeout` take it as it is.
 
 ## Several services on one server
 
@@ -523,27 +573,32 @@ way.
 
 ## Wrapping a transport
 
-`Transport` has a single method, so adding cross-cutting behaviour such as
-logging, timing or retries is a matter of wrapping another transport:
+`Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding
+cross-cutting behaviour such as logging, timing or retries is a matter of
+wrapping another transport:
 
 ```rust
-use rpc::{Transport, TransportError, WireResponse};
+use rpc::{CallError, ServiceRequest, Transport, TransportError};
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Timed<T>(pub T);
 
 impl<T: Transport> Transport for Timed<T> {
-    async fn call(
-        &self,
-        service: &'static str,
-        method: &'static str,
-        payload: Vec<u8>,
-    ) -> Result<WireResponse, TransportError> {
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let method = req.method();
         let start = Instant::now();
-        let result = self.0.call(service, method, payload).await;
-        println!("{service}.{method} took {:?}", start.elapsed());
+        let result = self.0.call(req).await;
+        println!("{}.{method} took {:?}", R::SERVICE, start.elapsed());
         result
+    }
+
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        self.0.fire_and_forget(req).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.0.flush().await
     }
 }
 
@@ -568,15 +623,20 @@ spawning, returning the driver for you to run. `TcpTransport` is
   as `!` or `Infallible` for a method that cannot fail.
 - A method can be `async fn` or a plain `fn`. A plain `fn` suits handlers
   that never wait: the server calls it directly, on the task handling the
-  request, so it should not block. The client method is `async` either way.
+  request, so it should not block. The client method returns a `Call`
+  either way.
 - The argument, `T` and `E` must all implement `Serialize` and
   `DeserializeOwned`.
 - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
   or later.
 - Implementations must be `Send + Sync + 'static`, and their futures `Send`.
-- The trait name is the service name on the wire, and method names are sent as
-  written. Renaming either is a breaking change for clients built against the
-  old name.
+- The trait name is the service name on the wire, and renaming it is a
+  breaking change. Methods are sent by their position in the trait, not their
+  name: renaming one is safe, as is adding one at the end, but reordering
+  methods or inserting one before others breaks clients built against the
+  old order.
+- Each method's variant is its name in UpperCamelCase, so `#[rpc]` rejects
+  two methods that would share one, such as `get_all` and `getAll`.
 
 <!-- generated from src/lib.rs: end -->
 

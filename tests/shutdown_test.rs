@@ -251,21 +251,19 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
     let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     tokio::spawn(server.serve_listener(listener));
 
-    let request = |id, method: &str, payload| {
+    let request = |id, req: JobRequest| {
         let frame = RequestFrame {
-            id,
+            id: Some(id),
             service: "Job".into(),
-            method: method.into(),
-            payload,
+            payload: postcard::to_allocvec(&req).unwrap(),
         };
         postcard::to_allocvec(&frame).unwrap()
     };
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    write_frame(&mut stream, &request(1, "run", Vec::new()))
+    write_frame(&mut stream, &request(1, JobRequest::Run))
         .await
         .unwrap();
-    let ms = postcard::to_allocvec(&50u64).unwrap();
-    write_frame(&mut stream, &request(2, "sleep", ms))
+    write_frame(&mut stream, &request(2, JobRequest::Sleep(50)))
         .await
         .unwrap();
     until(|| state.started.load(SeqCst) == 2).await;
