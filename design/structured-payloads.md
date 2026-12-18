@@ -55,7 +55,8 @@ let local = DirectTransport::new();
 ```
 
 The same service definition runs over all of them; the compiler checks that
-its message types support the transport's format. One format per connection.
+its message types support the transport's format. A server supports exactly
+one format, and its clients use the same one.
 
 | Format | Messages | Notes |
 |---|---|---|
@@ -88,6 +89,9 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   variable-size, naming the field. A transport using the `Fixed` format
   refuses non-fixed messages at compile time, so fixed can be required per
   message or per transport.
+- A `Fixed` type's flat encoding is just its fixed block, the same bytes the
+  `Fixed` format writes, so fixed and flat messages mix freely on a `Flat`
+  server. The `Fixed` format exists only to require fixed messages.
 - `Fixed` types read in place as `&T` and expose `const SIZE`, so a transport
   can check at compile time that a message fits (for example Aeron's `tryClaim`
   limit).
@@ -197,8 +201,9 @@ order; peers can disappear mid-call.
 - **Client replies.** Awaiting a `Call` copies the reply out; `.in_place()`
   yields a `Received` guard instead, as the caller already chooses
   `fire_and_forget`.
-- **Layout check.** Transports compare size, alignment, endianness and type
-  name when connecting, refusing mismatched peers.
+- **Peer check.** When connecting, transports check only what can never be
+  compatible: the format and endianness. Whether two versions of a message
+  are compatible is for versioning (below), not a layout comparison.
 
 ### iceoryx2
 
@@ -221,6 +226,21 @@ fragment until its handler completes.
 - Guards must not outlive the image: when a publisher goes away the client
   unmaps the log buffer after a linger period, so held messages are copied
   out or their handlers cancelled first.
+
+## Later: versioning
+
+Versioning will be handled at the server level, in a later design. It must
+support backwards compatibility: a server keeps serving clients built against
+older versions of its messages. A layout hash compared when connecting can't
+do that, since any change to a message would refuse every older peer.
+
+Until then, the formats must not rule it out. Options to keep open:
+
+- `Flat` could record each struct's fixed-block length, so new fields can be
+  appended and an older reader skips them to find the variable data.
+- A `Fixed` message that only gains fields at the end keeps its earlier fields
+  at the same offsets (`repr(C)`), so an older reader can read the prefix as
+  `&T` if the size check accepts a longer message.
 
 ## Later: release a handler's outgoing messages when it completes
 
@@ -254,7 +274,3 @@ completes.
   settle.
 - Do the Rust Aeron bindings expose controlled peek and setting the image
   position? The C client has both.
-- Is size, alignment, endianness and type name a strong enough layout check
-  across separate builds, or is a schema hash needed?
-- Should one server port serve several formats, via a format byte in the
-  handshake?
