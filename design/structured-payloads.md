@@ -1,0 +1,260 @@
+# Structured payloads and zero-copy transports
+
+Status: agreed design, not yet implemented. Written 2026-12-18.
+
+## Goal
+
+Pass structured data, not `Vec<u8>`, between client and server, so that:
+
+- in-process actors can pass values without encoding them, including values
+  that can't leave the process (channels, `Arc`s);
+- shared-memory and network transports (iceoryx2, Aeron, TCP, later others
+  such as Kafka) can carry messages with true zero-copy: senders write into
+  buffers the transport lends them, and handlers read requests in place.
+
+## Where bytes are built in today
+
+The client API is already typed (`Transport::call<R>`, `ServiceDispatcher`).
+Bytes appear where the core erases the message type:
+
+- `ServiceRequest: Serialize + DeserializeOwned`, and `#[rpc]` derives serde
+  on the request and response enums.
+- `ErasedDispatcher::dispatch(&[u8])` and the public `Dispatchers`
+  (`admit`/`answer` take `&[u8]`), shared by `Server` and
+  `InMemoryTransport`.
+- `EncodedTransport` takes `Vec<u8>` payloads; `Transport` is blanket
+  implemented over it with postcard.
+- `RequestFrame.payload` and `WireResponse::Ok` are `Vec<u8>`; `RpcSink` and
+  `RpcSource` move whole owned frames; TCP frames are postcard-encoded.
+- `CallError::Serialization` holds a `postcard::Error`.
+
+## Decisions
+
+### Two kinds of service
+
+- `#[rpc]` is **portable**: it runs over every transport, in-process
+  included. Its messages are data only.
+- `#[rpc(local)]` runs **in-process only**. Handlers take arguments by value,
+  and any `Send + 'static` type is allowed. The actor layer builds on this.
+
+Both share the client, `Call`, admission and shutdown machinery; they differ
+in the bounds on messages and in what handlers receive. Using a local service
+with a cross-process transport is a compile error.
+
+Neither form names a wire format. Nothing on a service or a message refers to
+a transport or wire format (iceoryx2, Aeron, TCP, serde, Kafka). General
+libraries such as zerocopy may appear on messages.
+
+### The format is chosen per transport
+
+```rust
+let tcp   = TcpTransport::<Postcard>::connect(addr).await?;
+let fast  = TcpTransport::<Flat>::connect(addr).await?;
+let shm   = Iceoryx2Transport::<Fixed>::open("kv")?;
+let local = DirectTransport::new();
+```
+
+The same service definition runs over all of them; the compiler checks that
+its message types support the transport's format. One format per connection.
+
+| Format | Messages | Notes |
+|---|---|---|
+| `Postcard` | serde types | Own crate, behind the `serde` feature. Always copies. |
+| `Flat` | `#[derive(rpc::Flat)]` | Variable-length data, read in place. |
+| `Fixed` | `#[derive(rpc::Fixed)]` | No variable data; size known at compile time. |
+| Direct | anything `Send + 'static` | In-process only; moves values, no encoding. |
+
+### Messages are plain Rust
+
+```rust
+#[derive(rpc::Fixed)]
+#[repr(C)]
+pub struct Tick { pub instrument: u32, pub price: i64, pub qty: u32 }
+
+#[derive(rpc::Flat)]
+pub struct Order<'a> {
+    pub id: u64,
+    pub customer: &'a str,
+    pub ticks: &'a [Tick],        // fixed-size elements: points into the buffer
+    pub lines: &'a [Line<'a>],    // variable-size elements: built on receive
+}
+
+#[derive(rpc::Flat)]
+pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
+```
+
+- Every `Fixed` type is `Flat`. `#[derive(rpc::Fixed)]` builds on zerocopy's
+  checks (no padding, validated enum tags) and fails to compile if a field is
+  variable-size, naming the field. A transport using the `Fixed` format
+  refuses non-fixed messages at compile time, so fixed can be required per
+  message or per transport.
+- `Fixed` types read in place as `&T` and expose `const SIZE`, so a transport
+  can check at compile time that a message fits (for example Aeron's `tryClaim`
+  limit).
+- Variable fields may be `&'a str`, `&'a [T]`, `Cow`, `String` or `Vec`, per
+  field. Borrowed fields are zero-copy on receive. Plain borrows can't outlive
+  the data they point at, so they suit requests; replies built at runtime,
+  messages held before encoding (the outbox, batching), and values moved to
+  other tasks need `Cow::Owned` or owned fields. Misuse is a lifetime error.
+- No rpc container types (such as a lazy list) appear in message fields.
+
+### Flat layout
+
+- A struct is its fixed block, then its variable fields in declaration order,
+  depth-first. Each is a `u32` length, padding to the element's alignment,
+  then the data.
+- A list of variable-size items is a count, then each item laid out the same
+  way. Nesting is unlimited, including `Option` and enums with data.
+- Every receive buffer starts aligned (iceoryx2 payload alignment, Aeron's
+  32-byte-aligned frames, an aligned TCP read buffer), so `&[u32]` and
+  `&[Tick]` can be borrowed in place.
+- Receiving walks the message once, checking every length, as it must before
+  handing out references. Lists of variable-size items are built as views in
+  scratch memory held with the buffer's guard; their size is known from the
+  counts, and the scratch memory is pooled. Strings and fixed-size slices still
+  point into the buffer. Messages without such lists need no scratch memory.
+- Encoding measures the size, borrows a buffer of that size, and writes into it.
+- Not SBE-compatible: no SBE header or schema IDs.
+
+### Frames carry one argument
+
+Requests have a fixed-layout header (`id`, `service`, `method`); replies have a
+status (`Ok`, `Err`, protocol error, shutting down). The body is a single
+argument, `T` or `E`. So:
+
+- the generated request and response enums are never encoded as a whole;
+  `#[rpc]` derives nothing on messages, and the dispatcher reads the argument
+  for the method in the header;
+- `Result` needs no layout of its own;
+- the typed enums remain for local services and the direct transport;
+- TCP framing no longer depends on postcard.
+
+### Core traits (sketch)
+
+```rust
+pub trait Format: 'static {
+    /// A received message, possibly borrowed from the transport's buffer.
+    type Incoming<'a>;
+    /// Where an outgoing message is written: a Vec, a claimed or loaned buffer.
+    type Outgoing<'a>;
+    type Error: std::error::Error + Send + Sync + 'static;
+}
+
+pub trait Carry<F: Format>: Sized {
+    fn write(self, out: F::Outgoing<'_>) -> Result<(), F::Error>;
+    fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error>;
+}
+
+pub trait Transport: Clone + Send + Sync + 'static {
+    type Format: Format;
+    // call / fire_and_forget bound on R: Carry<Self::Format> and
+    // R::Response: Carry<Self::Format>; flush unchanged.
+}
+```
+
+- `ServiceRequest` loses its serde bound; generated clients carry
+  `where Arg: Carry<T::Format>` (likewise `T`, `E`).
+- `EncodedTransport`, `Dispatchers`, `RpcSink` and `RpcSource` become generic
+  over the format instead of `Vec<u8>` and `&[u8]`.
+- `CallError::Serialization` becomes format-agnostic.
+- Messages may be non-`'static`, so sending encodes before its future completes.
+
+### Crate layout
+
+- `rpc-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
+  transports. Depends on zerocopy; not on serde or postcard.
+- `rpc-serde`: the `Postcard` format and its blanket `Carry` impl.
+- `rpc`: re-exports `rpc-core`, plus `rpc-serde` behind a default-on `serde`
+  feature. Users depend only on this; the macro generates `::rpc::…` paths.
+- `rpc-iceoryx2`, `rpc-aeron`: depend only on `rpc-core`.
+
+### What every transport supports
+
+Messages: `Flat`, `Fixed` or serde, with a maximum size per service declared
+up front.
+Handlers: see the request in place, and may hold it across `.await`.
+Operations: `call`, `fire_and_forget`, `flush`, the going-away signal, and
+lending a buffer to fill.
+Guarantees: a call gets one reply or fails with `Transport`; fire-and-forget
+may be lost; requests to one service on one connection are admitted in
+order; peers can disappear mid-call.
+
+| | Direct | Serialized in-mem | TCP | Aeron UDP | Aeron IPC | iceoryx2 |
+|---|---|---|---|---|---|---|
+| Local services | yes | no | no | no | no | no |
+| Read in place | owned | copy | copy | yes | yes | yes |
+| Zero-copy send | move | no | no | up to MTU | up to max payload | yes |
+| Serde | yes | yes | yes | copy | copy | copy |
+
+### Zero-copy in practice
+
+- **Sending.** `client.get(&req)` copies once into the transport's buffer. A
+  generated `client.get_in_place(|req| …)` fills a zeroed buffer directly.
+- **Receiving.** The generated dispatcher holds the transport's guard in its
+  own future and passes the handler the message borrowed from it, so the
+  borrow lives across `.await`. Held guards count towards the server's
+  admission limit, since each pins transport memory.
+- **Client replies.** Awaiting a `Call` copies the reply out; `.in_place()`
+  yields a `Received` guard instead, as the caller already chooses
+  `fire_and_forget`.
+- **Layout check.** Transports compare size, alignment, endianness and type
+  name when connecting, refusing mismatched peers.
+
+### iceoryx2
+
+The transport carries byte-slice payloads with the payload alignment set to
+the message's, so iceoryx2's `ZeroCopySend` never appears on user types. Its
+queues must be configured to block, not overwrite, or calls can be lost.
+
+### Aeron
+
+Async handlers read in place: the subscriber position is not advanced past a
+fragment until its handler completes.
+
+- Read ahead with the image's controlled peek, without consuming.
+- As handlers finish, set the image position to the start of the oldest
+  fragment still held (a low-water mark). Fragments can be handled out of
+  order but are released in order.
+- A slow handler holds back its whole stream until the publisher is
+  back-pressured. Past a threshold of held bytes, copy the oldest held message
+  out and advance.
+- Guards must not outlive the image: when a publisher goes away the client
+  unmaps the log buffer after a linger period, so held messages are copied
+  out or their handlers cancelled first.
+
+## Later: release a handler's outgoing messages when it completes
+
+Not in scope yet, but the design keeps room for it: several async handlers run
+concurrently, and each one's downstream messages are released only once it
+completes.
+
+- An `Outbox<T: Transport>` wrapper queues fire-and-forget sends and passes
+  calls straight through (a handler awaiting a reply can't wait for itself).
+- It holds typed values and encodes them on release: holding an Aeron claim
+  would stall the publication for everyone. Borrowed messages must be encoded
+  when queued, or the outbox requires `'static` ones.
+- Publishing outputs before advancing the input position means a message
+  counts as consumed only once its outputs are out.
+
+## Stages
+
+1. **Structure.** Crate split; fixed-layout frame headers with the method
+   index; `Format` and `Carry`; `Postcard`; `#[rpc]` and `#[rpc(local)]`.
+   Existing tests and examples move to `TcpTransport::<Postcard>` and
+   `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
+2. **Flat and Fixed.** The derives and layout, borrowed message types,
+   `Received` for replies, lent buffers, and the direct transport.
+3. **Transports.** iceoryx2, then Aeron with peek-ahead and the low-water mark.
+4. **Later.** The per-handler outbox.
+
+## Open questions
+
+- Do handlers reach their clients through a context argument or a
+  task-local? Needed for the outbox; decide before the handler signatures
+  settle.
+- Do the Rust Aeron bindings expose controlled peek and setting the image
+  position? The C client has both.
+- Is size, alignment, endianness and type name a strong enough layout check
+  across separate builds, or is a schema hash needed?
+- Should one server port serve several formats, via a format byte in the
+  handshake?
