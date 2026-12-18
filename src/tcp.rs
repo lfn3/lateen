@@ -258,6 +258,7 @@ fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::EncodedTransport;
     use futures_util::FutureExt;
     use std::{
         io,
