@@ -22,7 +22,7 @@ use std::{
 /// # Example
 ///
 /// ```rust
-/// use rpc::{BoxFuture, Dispatchers, Reply, ServiceDispatcher, ServiceRequest, WireResponse, codec};
+/// use rpc_core::{BoxFuture, Dispatchers, Reply, ServiceDispatcher, ServiceRequest, WireResponse, codec};
 /// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Serialize, Deserialize)]

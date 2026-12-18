@@ -367,9 +367,21 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "hegeltest",
+ "postcard",
+ "rpc-core",
+ "rpc-macros",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "rpc-core"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "hegeltest",
  "libc",
  "postcard",
- "rpc-macros",
  "serde",
  "thiserror",
  "tokio",

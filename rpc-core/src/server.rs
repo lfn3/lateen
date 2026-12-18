@@ -289,7 +289,7 @@ impl Server {
 ///
 /// ```rust,no_run
 /// # async fn f() -> std::io::Result<()> {
-/// let shutdown = rpc::Shutdown::new();
+/// let shutdown = rpc_core::Shutdown::new();
 /// // Give `shutdown` to the server and start it, then:
 /// tokio::signal::ctrl_c().await?;
 /// shutdown.trigger();

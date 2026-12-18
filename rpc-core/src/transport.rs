@@ -18,7 +18,7 @@ use std::{
 /// # Writing one by hand
 ///
 /// ```rust
-/// use rpc::{BoxFuture, InMemoryTransport, Reply, ServiceDispatcher, ServiceRequest, Transport};
+/// use rpc_core::{BoxFuture, InMemoryTransport, Reply, ServiceDispatcher, ServiceRequest, Transport};
 /// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Serialize, Deserialize)]

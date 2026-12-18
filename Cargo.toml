@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rpc-macros", "examples/*"]
+members = [".", "rpc-core", "rpc-macros", "examples/*"]
 resolver = "2"
 
 [workspace.package]
@@ -30,19 +30,13 @@ include = ["/src", "/tests", "/docs", "/README.md"]
 workspace = true
 
 [dependencies]
+rpc-core = { path = "rpc-core", version = "0.1.0" }
 rpc-macros = { path = "rpc-macros", version = "0.1.0" }
-tokio = { version = "1", features = ["full"] }
-postcard = { version = "1", features = ["alloc"] }
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-
-# Accept-error codes with no stable io::ErrorKind. Already a dependency of tokio.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 # test-util pauses time, so backoff tests don't sleep.
 tokio = { version = "1", features = ["full", "test-util"] }
 hegeltest = "0.54"
+postcard = { version = "1", features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
