@@ -1,8 +1,8 @@
 use crate::{
-    CallError, WireResponse, codec,
+    WireResponse,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
-    transport::{RpcSink, RpcSource, ServiceRequest, Transport},
+    transport::{EncodedTransport, RpcSink, RpcSource},
 };
 use std::{
     collections::HashMap,
@@ -50,8 +50,8 @@ fn lock(pending: &Mutex<Pending>) -> Result<MutexGuard<'_, Pending>, TransportEr
     pending.lock().map_err(|_| TransportError::LockPoisoned)
 }
 
-/// A [`Transport`] that handles request multiplexing over any [`RpcSink`] +
-/// [`RpcSource`] pair.
+/// An [`EncodedTransport`], and so a [`Transport`](crate::Transport), that
+/// handles request multiplexing over any [`RpcSink`] + [`RpcSource`] pair.
 ///
 /// Assigns a correlation ID to each in-flight call and routes responses back
 /// to their caller from a driver future that reads `source`. The sink and
@@ -124,30 +124,8 @@ impl<Si: RpcSink> Clone for MultiplexedTransport<Si> {
     }
 }
 
-impl<Si: RpcSink> Transport for MultiplexedTransport<Si> {
-    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        let payload = codec::encode_request(&req)?;
-        let wire = self.call_encoded(R::SERVICE, payload).await?;
-        codec::decode_reply(wire)
-    }
-
-    /// Fails at once if no reply could arrive, as a call would: the
-    /// connection is closed, or the server is going away.
-    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
-        let payload = postcard::to_allocvec(&req)?;
-        self.fire_and_forget_encoded(R::SERVICE, payload).await
-    }
-
-    async fn flush(&self) -> Result<(), TransportError> {
-        self.inner.sink.flush().await
-    }
-}
-
-impl<Si: RpcSink> MultiplexedTransport<Si> {
-    /// Sends a request already encoded with
-    /// [`codec::encode_request`] and returns the server's reply, still
-    /// encoded.
-    pub async fn call_encoded(
+impl<Si: RpcSink> EncodedTransport for MultiplexedTransport<Si> {
+    async fn call_encoded(
         &self,
         service: &str,
         payload: Vec<u8>,
@@ -182,15 +160,19 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             .map_err(|_| TransportError::ConnectionClosed)?
     }
 
-    /// Sends a fire-and-forget request already encoded with
-    /// [`codec::encode_request`], as [`Transport::fire_and_forget`] does.
-    pub async fn fire_and_forget_encoded(
+    /// Fails at once if no reply could arrive, as a call would: the
+    /// connection is closed, or the server is going away.
+    async fn fire_and_forget_encoded(
         &self,
         service: &str,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         drop(self.inner.start_sending()?);
         self.inner.send(None, service, payload).await
+    }
+
+    async fn flush_encoded(&self) -> Result<(), TransportError> {
+        self.inner.sink.flush().await
     }
 }
 

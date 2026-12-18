@@ -108,6 +108,64 @@ pub trait Transport: Clone + Send + Sync + 'static {
     fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 }
 
+/// Sends requests already encoded with [`codec::encode_request`] to a named
+/// service, with replies still encoded.
+///
+/// Every `EncodedTransport` is a [`Transport`]: it encodes each request and
+/// sends it with [`call_encoded`](Self::call_encoded) or
+/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
+/// call's reply with [`codec::decode_reply`]. Implement this, rather than
+/// `Transport`, to wrap a transport whose requests go over the wire, such as
+/// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
+/// send the same bytes more than once, which it cannot do with a request it
+/// was given by value.
+///
+/// A call that fails with [`TransportError::ShuttingDown`], or is answered
+/// with [`WireResponse::ShuttingDown`], was not run. Any other failure, such
+/// as [`TransportError::ConnectionClosed`], may come after the server
+/// received the call, so it may have run.
+///
+/// The crate docs' [Wrapping a transport](crate#wrapping-a-transport)
+/// section has a wrapper that retries calls that did not run.
+pub trait EncodedTransport: Clone + Send + Sync + 'static {
+    /// Sends `payload` to `service` and waits for its reply, as
+    /// [`Transport::call`] does.
+    fn call_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send;
+
+    /// Sends `payload` to `service` as a fire-and-forget request, as
+    /// [`Transport::fire_and_forget`] does.
+    fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        payload: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
+
+    /// Waits until every request queued before it has been sent, as
+    /// [`Transport::flush`] does. A wrapping transport must forward this.
+    fn flush_encoded(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
+}
+
+impl<T: EncodedTransport> Transport for T {
+    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+        let payload = codec::encode_request(&req)?;
+        let wire = self.call_encoded(R::SERVICE, payload).await?;
+        codec::decode_reply(wire)
+    }
+
+    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+        let payload = postcard::to_allocvec(&req)?;
+        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    }
+
+    async fn flush(&self) -> Result<(), TransportError> {
+        self.flush_encoded().await
+    }
+}
+
 /// Serializes and sends a single [`RequestFrame`] over some underlying channel.
 ///
 /// Implementations handle framing and I/O; the correlation/multiplexing layer

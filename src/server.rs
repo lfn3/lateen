@@ -1,24 +1,21 @@
 use crate::{
-    BoxFuture, WireResponse,
+    Dispatchers, WireResponse,
     frame::{RequestFrame, ResponseFrame},
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::{Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
+    transport::ServiceDispatcher,
 };
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
 use std::{
-    any::Any,
     collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
-    panic::{self, AssertUnwindSafe},
-    pin::{Pin, pin},
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -30,8 +27,6 @@ use tokio::{
     },
     task::JoinSet,
 };
-
-type Dispatchers = HashMap<String, Box<dyn ErasedDispatcher>>;
 
 /// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
 ///
@@ -104,19 +99,24 @@ impl Default for Server {
     }
 }
 
-impl Server {
-    pub fn new() -> Self {
+impl From<Dispatchers> for Server {
+    fn from(dispatchers: Dispatchers) -> Self {
         Self {
-            dispatchers: HashMap::new(),
+            dispatchers,
             shutdown: None,
             grace: None,
             admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
         }
     }
+}
+
+impl Server {
+    pub fn new() -> Self {
+        Dispatchers::new().into()
+    }
 
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
-        self.dispatchers
-            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
+        self.dispatchers = self.dispatchers.register(dispatcher);
         self
     }
 
@@ -792,8 +792,7 @@ async fn write_responses(
 
 /// Admits one request, returning the future that runs it to its encoded
 /// response frame. That future yields `None` for a fire-and-forget request,
-/// whose response is dropped, or if the response cannot be encoded. A panic
-/// in the handler becomes a protocol error.
+/// whose response is dropped, or if the response cannot be encoded.
 async fn admit(
     dispatchers: &Dispatchers,
     frame: RequestFrame,
@@ -803,87 +802,10 @@ async fn admit(
         service,
         payload,
     } = frame;
-    let (method, reply) = admit_frame(dispatchers, &service, &payload).await;
+    let run = dispatchers.admit(&service, &payload).await;
     async move {
-        // A panicking handler must still produce a response, or its caller
-        // waits forever; under `serve_connection` the panic would also unwind
-        // through the whole connection, and every request on it.
-        let payload = CatchUnwind(Some(reply))
-            .await
-            .unwrap_or_else(|_panic| panicked(&service, method));
-        let response = ResponseFrame { id: id?, payload };
-        encode_response(&response)
-    }
-}
-
-/// Routes one request to its service's dispatcher and admits it, turning a
-/// panic in the dispatcher or its future into a protocol error. Returns the
-/// method, if the request decoded, and the future that runs it.
-async fn admit_frame(
-    dispatchers: &Dispatchers,
-    service: &str,
-    payload: &[u8],
-) -> (Option<&'static str>, BoxFuture<'static, WireResponse>) {
-    let now =
-        |response| -> BoxFuture<'static, WireResponse> { Box::pin(std::future::ready(response)) };
-    let Some(dispatcher) = dispatchers.get(service) else {
-        let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
-        return (None, now(unknown));
-    };
-
-    // The dispatcher's future goes straight into `CatchUnwind`, not behind an
-    // `.await` in this function: if it were awaited here, a panic in its
-    // `poll` would drop it while unwinding, and a second panic from its
-    // destructor would abort the process.
-    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(payload))) {
-        Ok(Ok(Decoded { method, admit })) => match CatchUnwind(Some(admit)).await {
-            Ok(reply) => (Some(method), reply),
-            Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
-        },
-        Ok(Err(refusal)) => (None, now(refusal)),
-        // The request type's own `Deserialize`, or its `method`, panicked:
-        // no handler has run.
-        Err(_panic) => (None, now(panicked(service, None))),
-    }
-}
-
-fn panicked(service: &str, method: Option<&str>) -> WireResponse {
-    WireResponse::ProtocolError(match method {
-        Some(method) => format!("handler panicked: {service}.{method}"),
-        None => format!("decoding a request for {service} panicked"),
-    })
-}
-
-/// Polls a future, turning a panic during any poll into `Err` with the panic
-/// payload, as `std::panic::catch_unwind` does for a closure.
-///
-/// Once the future finishes or panics, it is dropped inside `catch_unwind`
-/// too, so a destructor that panics is caught rather than taking down the
-/// task (or, during an unwind, the process). A finished future's output is
-/// kept even if its destructor then panics.
-///
-/// The future is not polled again after it panics. Whatever state the panic
-/// left behind (a handler's half-updated data, say) is not repaired, which is
-/// what `AssertUnwindSafe` accepts.
-struct CatchUnwind<F>(Option<F>);
-
-impl<F: Future + Unpin> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, Box<dyn Any + Send>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let slot = &mut self.get_mut().0;
-        let Some(inner) = slot.as_mut() else {
-            panic!("CatchUnwind polled after completion");
-        };
-        let output = match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(cx))) {
-            Ok(Poll::Pending) => return Poll::Pending,
-            Ok(Poll::Ready(output)) => Ok(output),
-            Err(payload) => Err(payload),
-        };
-        let finished = slot.take();
-        // The panic hook has already reported a destructor's panic.
-        let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(finished)));
-        Poll::Ready(output)
+        let payload = run.await;
+        encode_response(&ResponseFrame { id: id?, payload })
     }
 }
 
@@ -907,7 +829,11 @@ fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
+    use std::{
+        collections::VecDeque,
+        pin::Pin,
+        task::{Context, Poll},
+    };
     use tokio::time::Instant;
 
     /// Records what `write_responses` does to its writer. Writes are held in

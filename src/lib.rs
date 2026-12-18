@@ -552,8 +552,8 @@
 //! ## Wrapping a transport
 //!
 //! `Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding
-//! cross-cutting behaviour such as logging, timing or retries is a matter of
-//! wrapping another transport:
+//! cross-cutting behaviour such as logging or timing is a matter of wrapping
+//! another transport:
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
@@ -589,12 +589,83 @@
 //! # }
 //! ```
 //!
+//! `Transport` takes each request by value, so a wrapper like this can send it
+//! only once. To send a request more than once, wrap an `EncodedTransport`
+//! instead: it takes the service name and the request already encoded to
+//! bytes, and returns a call's reply still encoded. Every `EncodedTransport`
+//! is a `Transport` too. `TcpTransport` and
+//! `MultiplexedTransport` are encoded transports; `InMemoryTransport`
+//! implements only `Transport`.
+//!
+//! This wrapper retries calls that did not run because the server was
+//! shutting down. A call that failed any other way may have run, so it is not
+//! retried.
+//!
+//! ```rust
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
+//! use rpc::{EncodedTransport, TransportError, WireResponse};
+//!
+//! #[derive(Clone)]
+//! pub struct Retry<T> {
+//!     pub inner: T,
+//!     pub attempts: usize,
+//! }
+//!
+//! impl<T: EncodedTransport> EncodedTransport for Retry<T> {
+//!     async fn call_encoded(
+//!         &self,
+//!         service: &str,
+//!         payload: Vec<u8>,
+//!     ) -> Result<WireResponse, TransportError> {
+//!         for _ in 1..self.attempts {
+//!             match self.inner.call_encoded(service, payload.clone()).await {
+//!                 Err(TransportError::ShuttingDown) | Ok(WireResponse::ShuttingDown) => {}
+//!                 done => return done,
+//!             }
+//!         }
+//!         self.inner.call_encoded(service, payload).await
+//!     }
+//!
+//!     async fn fire_and_forget_encoded(
+//!         &self,
+//!         service: &str,
+//!         payload: Vec<u8>,
+//!     ) -> Result<(), TransportError> {
+//!         self.inner.fire_and_forget_encoded(service, payload).await
+//!     }
+//!
+//!     async fn flush_encoded(&self) -> Result<(), TransportError> {
+//!         self.inner.flush_encoded().await
+//!     }
+//! }
+//!
+//! // let client = KvStoreClient::new(Retry { inner: reconnecting, attempts: 3 });
+//! # #[tokio::main]
+//! # async fn main() {
+//! #     let client = KvStoreClient::new(Retry { inner: tcp_transport().await, attempts: 3 });
+//! #     assert_eq!(client.count().await.unwrap(), 0);
+//! # }
+//! ```
+//!
+//! A connection that is going away fails every call the same way, so retrying
+//! on it does not help: wrap a transport that picks a connection for each
+//! call, such as one that reconnects.
+//!
 //! To carry calls over something other than TCP, implement `RpcSink` (send a
 //! request frame) and `RpcSource` (receive a response frame) for your channel and
 //! pass them to `MultiplexedTransport::new`, which handles call IDs and matching
 //! replies to callers. `MultiplexedTransport::with_driver` does the same without
 //! spawning, returning the driver for you to run. `TcpTransport` is
 //! `MultiplexedTransport<TcpSink>`.
+//!
+//! On the server side, `Dispatchers` holds registered dispatchers and answers
+//! an encoded request, given its service name and payload, with the
+//! `WireResponse` to send back. `Server` serves byte streams with one. To
+//! serve another kind of channel, read each request from it and pass it to
+//! `Dispatchers::admit`, which admits it and returns the future that runs it;
+//! then send a call's reply back to its caller. Admit a connection's requests
+//! to one service one at a time, in the order they were sent, as `Server`
+//! does: dispatchers rely on that order.
 //!
 //! ## Rules for `#[rpc]` traits
 //!
@@ -628,6 +699,7 @@
 
 mod call;
 pub mod codec;
+pub mod dispatch;
 pub mod error;
 pub mod frame;
 pub mod framing;
@@ -638,6 +710,7 @@ pub mod tcp;
 pub mod transport;
 
 pub use call::Call;
+pub use dispatch::Dispatchers;
 pub use error::{CallError, TransportError};
 pub use frame::WireResponse;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
@@ -646,7 +719,8 @@ pub use rpc_macros::rpc;
 pub use server::{Listener, Server, Shutdown};
 pub use tcp::{TcpSink, TcpSource, TcpTransport, TcpTransportBuilder};
 pub use transport::{
-    Reply, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Transport,
+    EncodedTransport, Reply, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest,
+    Transport,
 };
 
 #[doc(hidden)]

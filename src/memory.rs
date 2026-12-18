@@ -1,8 +1,8 @@
 use crate::{
-    CallError, TransportError, codec,
-    transport::{ErasedDispatcher, ServiceDispatcher, ServiceRequest, Transport},
+    CallError, Dispatchers, TransportError, codec,
+    transport::{ServiceDispatcher, ServiceRequest, Transport},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 /// An in-process [`Transport`] that dispatches calls directly to registered
 /// handlers without any networking.
@@ -18,25 +18,30 @@ use std::{collections::HashMap, sync::Arc};
 /// ```
 #[derive(Clone)]
 pub struct InMemoryTransport {
-    dispatchers: Arc<HashMap<String, Box<dyn ErasedDispatcher>>>,
+    dispatchers: Arc<Dispatchers>,
 }
 
 /// Builder for [`InMemoryTransport`].
 #[derive(Default)]
 pub struct InMemoryBuilder {
-    dispatchers: HashMap<String, Box<dyn ErasedDispatcher>>,
+    dispatchers: Dispatchers,
 }
 
 impl InMemoryBuilder {
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
-        self.dispatchers
-            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
+        self.dispatchers = self.dispatchers.register(dispatcher);
         self
     }
 
     pub fn build(self) -> InMemoryTransport {
-        InMemoryTransport {
-            dispatchers: Arc::new(self.dispatchers),
+        self.dispatchers.into()
+    }
+}
+
+impl From<Dispatchers> for InMemoryTransport {
+    fn from(dispatchers: Dispatchers) -> Self {
+        Self {
+            dispatchers: Arc::new(dispatchers),
         }
     }
 }
@@ -58,7 +63,8 @@ impl Transport for InMemoryTransport {
             )));
         };
         // Encoding both ways, though both ends are here, keeps tests honest
-        // about what would cross the wire.
+        // about what would cross the wire. Not `Dispatchers::admit`, so a
+        // handler's panic reaches the caller.
         let payload = codec::encode_request(&req)?;
         let wire = match dispatcher.dispatch(&payload) {
             Ok(decoded) => decoded.admit.await.await,
