@@ -142,6 +142,10 @@ pub trait RpcSink: Send + Sync + 'static {
 /// Only the driver of a
 /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
 /// call at a time, so no external synchronization is needed.
+///
+/// For a frame that arrived whole but would not decode, return
+/// [`TransportError::UndecodableResponse`] if its call id can still be read:
+/// only that call fails. Any other error ends the connection.
 pub trait RpcSource: Send + 'static {
     fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
 }

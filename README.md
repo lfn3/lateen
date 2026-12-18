@@ -448,7 +448,7 @@ async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
 | Variant | When you get it |
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
-| `Transport(TransportError)` | The connection failed or closed, or the server is shutting down (`ShuttingDown`, and the call did not run). |
+| `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the response frame itself would not decode (`UndecodableResponse`; other calls carry on). |
 | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
 | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
 

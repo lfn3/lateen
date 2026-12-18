@@ -108,9 +108,18 @@ impl RpcSink for TcpSink {
 
 impl RpcSource for TcpSource {
     async fn recv(&mut self) -> Result<ResponseFrame, TransportError> {
-        let bytes = read_frame(&mut self.read_half).await?;
-        postcard::from_bytes::<ResponseFrame>(&bytes).map_err(Into::into)
+        decode_response(&read_frame(&mut self.read_half).await?)
     }
+}
+
+fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, TransportError> {
+    postcard::from_bytes(bytes).map_err(|source| {
+        // The id is the frame's first field.
+        match postcard::take_from_bytes::<u32>(bytes) {
+            Ok((id, _)) => TransportError::UndecodableResponse { id, source },
+            Err(_) => source.into(),
+        }
+    })
 }
 
 impl MultiplexedTransport<TcpSink> {
@@ -338,5 +347,77 @@ mod tests {
         };
         assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(write_rx.try_recv().is_err());
+    }
+
+    fn garbled_response(id: u32) -> Vec<u8> {
+        let mut bytes = postcard::to_allocvec(&id).unwrap();
+        bytes.extend([0xFF; 5]);
+        bytes
+    }
+
+    #[test]
+    fn decode_names_the_call_when_only_the_body_is_bad() {
+        let err = decode_response(&garbled_response(42)).unwrap_err();
+        assert!(
+            matches!(err, TransportError::UndecodableResponse { id: 42, .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_without_a_readable_id_is_a_serialization_error() {
+        let err = decode_response(&[0xFF; 5]).unwrap_err();
+        assert!(
+            matches!(err, TransportError::Serialization(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_response_fails_only_its_call() {
+        use crate::{WireResponse, framing::write_frame};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = TcpTransport::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut next_request_id = async || {
+            let raw = read_frame(&mut server).await.unwrap();
+            postcard::from_bytes::<RequestFrame>(&raw)
+                .unwrap()
+                .id
+                .unwrap()
+        };
+
+        let bad = tokio::spawn({
+            let t = t.clone();
+            async move { t.call_encoded("S", vec![]).await }
+        });
+        let bad_id = next_request_id().await;
+        let good = tokio::spawn({
+            let t = t.clone();
+            async move { t.call_encoded("S", vec![]).await }
+        });
+        let good_id = next_request_id().await;
+
+        write_frame(&mut server, &garbled_response(bad_id))
+            .await
+            .unwrap();
+        let reply = ResponseFrame {
+            id: good_id,
+            payload: WireResponse::Ok(vec![]),
+        };
+        write_frame(&mut server, &postcard::to_allocvec(&reply).unwrap())
+            .await
+            .unwrap();
+
+        let err = bad.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, TransportError::UndecodableResponse { .. }),
+            "got {err:?}"
+        );
+        let got = good.await.unwrap();
+        assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
     }
 }

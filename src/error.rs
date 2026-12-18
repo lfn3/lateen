@@ -11,6 +11,14 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("serialization error")]
     Serialization(#[from] postcard::Error),
+    /// The reply to call `id` arrived but would not decode. Other calls on the
+    /// connection are unaffected.
+    #[error("undecodable response")]
+    UndecodableResponse {
+        id: u32,
+        #[source]
+        source: postcard::Error,
+    },
     #[error("connection closed")]
     ConnectionClosed,
     /// The server is shutting down, so the call was not run. Retrying it on a
