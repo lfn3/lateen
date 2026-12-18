@@ -20,7 +20,7 @@
 //!
 //! Run it with `cargo run -p example-clean-shutdown`.
 
-use rpc::{CallError, Server, Shutdown, TcpTransport, TransportError};
+use rpc::{CallError, Postcard, Server, Shutdown, TcpTransport, TransportError};
 use std::{
     io,
     net::SocketAddr,
@@ -60,7 +60,7 @@ impl Worker for Sleeper {
 
 /// Serves connections until `shutdown` is triggered, then waits for them to
 /// close. Each closes by itself within the server's grace period.
-async fn serve(server: Server, listener: TcpListener, shutdown: Shutdown) {
+async fn serve(server: Server<Postcard>, listener: TcpListener, shutdown: Shutdown) {
     let server = Rc::new(server);
     let mut connections = JoinSet::new();
     let spawn = |connections: &mut JoinSet<()>, stream| {
@@ -106,8 +106,9 @@ async fn serve(server: Server, listener: TcpListener, shutdown: Shutdown) {
     println!("server: shut down");
 }
 
-async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport>> {
-    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
+async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport<Postcard>>> {
+    let (transport, driver) =
+        TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await?);
     task::spawn_local(driver);
     Ok(WorkerClient::new(transport))
 }
@@ -121,7 +122,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let addr = listener.local_addr()?;
             let shutdown = Shutdown::new();
             let sleeper = Sleeper::default();
-            let server = Server::new()
+            let server = Server::<Postcard>::new()
                 .register(WorkerDispatcher::new(sleeper.clone()))
                 .with_graceful_shutdown(&shutdown)
                 .grace_period(Duration::from_millis(200));

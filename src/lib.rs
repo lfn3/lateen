@@ -1,7 +1,8 @@
 //! A small, typed RPC library for async Rust. You describe a service as a trait,
 //! put `#[rpc]` on it, and get a client and a server-side dispatcher generated for
-//! you. Messages are encoded with [postcard](https://docs.rs/postcard) and run over
-//! TCP or, for tests, entirely in memory.
+//! you. Calls run over TCP or, for tests, entirely in memory, with messages in
+//! the format each transport is given, such as
+//! [postcard](https://docs.rs/postcard).
 //!
 //! - **Define once:** one trait is the contract for both client and server.
 //! - **Typed errors:** a method that can fail returns `Result<T, E>`, and your
@@ -24,14 +25,16 @@
 //! - [Fire-and-forget calls](#fire-and-forget-calls)
 //! - [Several services on one server](#several-services-on-one-server)
 //! - [Wrapping a transport](#wrapping-a-transport)
+//! - [Formats](#formats)
+//! - [Local services](#local-services)
 //! - [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
 //!
 //! ## Setup
 //!
 //! The crate is not on crates.io yet, so depend on it from git. You also need
-//! `serde` to derive `Serialize` and `Deserialize` for your messages. The code
-//! `#[rpc]` generates refers to this crate as `rpc`, so keep the dependency
-//! named `rpc`.
+//! `serde` to derive `Serialize` and `Deserialize` for your messages, which the
+//! `Postcard` format sends. The code `#[rpc]` generates refers to this crate as
+//! `rpc`, so keep the dependency named `rpc`.
 //!
 //! ```toml
 //! [dependencies]
@@ -39,6 +42,10 @@
 //! serde = { version = "1", features = ["derive"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
+//!
+//! `Postcard` comes from the `serde` feature, which is on by default. The crate
+//! itself is split into `rpc-core`, which has no serde in it, and `rpc-serde`;
+//! `rpc` re-exports both, so depend only on `rpc`.
 //!
 //! A service's calls are a request enum with one variant per method, and its
 //! replies a matching response enum. `#[rpc]` generates both, with a client
@@ -66,8 +73,9 @@
 //!
 //! The examples below build a small key-value store. A service has three parts:
 //!
-//! - **Message types** for its requests, replies and errors. Anything that
-//!   implements `Serialize` and `Deserialize` can be sent.
+//! - **Message types** for its requests, replies and errors. With the
+//!   `Postcard` format, anything that implements `Serialize` and `Deserialize`
+//!   can be sent.
 //! - **A trait** marked `#[rpc]`, with one `async fn` per method.
 //! - **A handler:** your own type that implements the trait, which answers calls
 //!   on the server.
@@ -91,7 +99,9 @@
 //! | `KvStoreResponse` | both | The reply to a call, in the variant of the same name. |
 //!
 //! The client and dispatcher are all most code needs. The two enums are what
-//! a transport carries.
+//! the dispatcher handles; on the wire, each frame carries just one value, the
+//! method's argument or its result, with the method's index in the frame's
+//! header.
 //!
 //! Handler futures must be `Send`, because the server runs them on a
 //! multithreaded runtime. `MemoryKv` uses `tokio::sync::Mutex`, whose guard can
@@ -101,17 +111,17 @@
 //! ## Calling it in memory
 //!
 //! `InMemoryTransport` hands each call straight to the dispatcher. Nothing is
-//! bound or spawned, but requests and responses still go through postcard, so
-//! tests that use it exercise the same encoding as production. The same code
-//! works inside a `#[tokio::test]`.
+//! bound or spawned, but requests and responses still go through the format it
+//! is given, here postcard, so tests that use it exercise the same encoding as
+//! production. The same code works inside a `#[tokio::test]`.
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::InMemoryTransport;
+//! use rpc::{InMemoryTransport, Postcard};
 //!
 //! #[tokio::main]
 //! async fn main() {
-//!     let transport = InMemoryTransport::builder()
+//!     let transport = InMemoryTransport::<Postcard>::builder()
 //!         .register(KvStoreDispatcher::new(MemoryKv::default()))
 //!         .build();
 //!     let client = KvStoreClient::new(transport);
@@ -132,14 +142,15 @@
 //! On the server, register dispatchers with a `Server` and call `serve`. It
 //! serves until it is dropped or shut down, or hits an accept error it can't
 //! recover from. Implement `Listener` to handle accept errors differently.
+//! A server uses one format, and its clients use the same one.
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::Server;
+//! use rpc::{Postcard, Server};
 //!
 //! #[tokio::main]
 //! async fn main() -> std::io::Result<()> {
-//!     Server::new()
+//!     Server::<Postcard>::new()
 //!         .register(KvStoreDispatcher::new(MemoryKv::default()))
 //!         .serve("127.0.0.1:9000")
 //!         .await
@@ -152,11 +163,11 @@
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::TcpTransport;
+//! use rpc::{Postcard, TcpTransport};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let transport = TcpTransport::connect("127.0.0.1:9000").await?;
+//!     let transport = TcpTransport::<Postcard>::connect("127.0.0.1:9000").await?;
 //!     let client = KvStoreClient::new(transport);
 //!
 //!     client
@@ -170,13 +181,13 @@
 //! ```
 //!
 //! To pick the transport at the call site, write your code against the
-//! `Transport` trait:
+//! `Transport` trait, naming the format your messages use:
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::Transport;
+//! use rpc::{Postcard, Transport};
 //!
-//! async fn copy_key<T: Transport>(
+//! async fn copy_key<T: Transport<Format = Postcard>>(
 //!     client: &KvStoreClient<T>,
 //!     from: &str,
 //!     to: &str,
@@ -207,13 +218,13 @@
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Server, Shutdown};
+//! use rpc::{Postcard, Server, Shutdown};
 //! use std::time::Duration;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let shutdown = Shutdown::new();
-//!     let server = Server::new()
+//!     let server = Server::<Postcard>::new()
 //!         .register(KvStoreDispatcher::new(MemoryKv::default()))
 //!         .with_graceful_shutdown(&shutdown)
 //!         .grace_period(Duration::from_secs(30));
@@ -252,7 +263,7 @@
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Server, Shutdown};
+//! use rpc::{Postcard, Server, Shutdown};
 //! use std::{io, rc::Rc, time::Duration};
 //! use tokio::{net::TcpListener, runtime, task};
 //!
@@ -263,7 +274,7 @@
 //!     let connections = task::LocalSet::new();
 //!     let accepting = connections.block_on(&runtime, async {
 //!         let server = Rc::new(
-//!             Server::new()
+//!             Server::<Postcard>::new()
 //!                 .register(KvStoreDispatcher::new(MemoryKv::default()))
 //!                 .with_graceful_shutdown(&shutdown)
 //!                 .grace_period(Duration::from_secs(30)),
@@ -298,11 +309,12 @@
 //!
 //! ```rust,no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::TcpTransport;
+//! use rpc::{Postcard, TcpTransport};
 //! use tokio::net::TcpStream;
 //!
 //! async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
-//!     let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await?);
+//!     let stream = TcpStream::connect(addr).await?;
+//!     let (transport, driver) = TcpTransport::<Postcard>::from_stream(stream);
 //!     let client = KvStoreClient::new(transport);
 //!     let calls = async move {
 //!         let count = client.count().await;
@@ -363,7 +375,10 @@
 //!     async fn tick(&self);
 //! }
 //!
-//! async fn read<T: rpc::Transport>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>> {
+//! async fn read<T>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>>
+//! where
+//!     T: rpc::Transport<Format = rpc::Postcard>,
+//! {
 //!     client.tick().await?;
 //!     client.now_millis().await
 //! }
@@ -374,7 +389,7 @@
 //! # }
 //! # #[tokio::main]
 //! # async fn main() {
-//! #     let transport = rpc::InMemoryTransport::builder()
+//! #     let transport = rpc::InMemoryTransport::<rpc::Postcard>::builder()
 //! #         .register(ClockDispatcher::new(Fixed))
 //! #         .build();
 //! #     assert_eq!(read(&ClockClient::new(transport)).await.unwrap(), 42);
@@ -385,7 +400,7 @@
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::CallError;
 //!
-//! async fn show<T: rpc::Transport>(client: &KvStoreClient<T>, key: &str) {
+//! async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<T>, key: &str) {
 //!     match client.get(Get { key: key.into() }).await {
 //!         Ok(value) => println!("{key} = {value}"),
 //!         Err(CallError::Service(KvError::NotFound(key))) => {
@@ -406,8 +421,8 @@
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
 //! | `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the response frame itself would not decode (`UndecodableResponse`; other calls carry on). |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
-//! | `Serialization(postcard::Error)` | The request could not be encoded, or the reply could not be decoded. |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
+//! | `Serialization(BoxError)` | The transport's format could not write the request or read the reply. With `Postcard`, the error is a `PostcardError`. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with
 //! `CallError::Transport`, and so does every later call on that transport.
@@ -426,7 +441,7 @@
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use tokio::task::JoinSet;
 //!
-//! async fn fill<T: rpc::Transport>(
+//! async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
 //!     client: &KvStoreClient<T>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut tasks = JoinSet::new();
@@ -466,7 +481,10 @@
 //!     async fn record(&self, line: String);
 //! }
 //!
-//! async fn login<T: rpc::Transport>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError> {
+//! async fn login<T>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError>
+//! where
+//!     T: rpc::Transport<Format = rpc::Postcard>,
+//! {
 //!     audit.record("alice logged in".into()).fire_and_forget().await
 //! }
 //! # struct Stdout;
@@ -475,7 +493,7 @@
 //! # }
 //! # #[tokio::main]
 //! # async fn main() {
-//! #     let transport = rpc::InMemoryTransport::builder()
+//! #     let transport = rpc::InMemoryTransport::<rpc::Postcard>::builder()
 //! #         .register(AuditDispatcher::new(Stdout))
 //! #         .build();
 //! #     login(&AuditClient::new(transport)).await.unwrap();
@@ -528,26 +546,28 @@
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/health.rs"));
-//! use rpc::{Server, TcpTransport};
+//! use rpc::{Postcard, Server, TcpTransport};
 //!
 //! async fn serve() -> std::io::Result<()> {
-//!     Server::new()
+//!     Server::<Postcard>::new()
 //!         .register(KvStoreDispatcher::new(MemoryKv::default()))
 //!         .register(HealthDispatcher::new(AlwaysOk))
 //!         .serve("127.0.0.1:9000")
 //!         .await
 //! }
 //!
-//! async fn connect() -> std::io::Result<(KvStoreClient<TcpTransport>, HealthClient<TcpTransport>)> {
-//!     let transport = TcpTransport::connect("127.0.0.1:9000").await?;
+//! type Tcp = TcpTransport<Postcard>;
+//!
+//! async fn connect() -> std::io::Result<(KvStoreClient<Tcp>, HealthClient<Tcp>)> {
+//!     let transport = Tcp::connect("127.0.0.1:9000").await?;
 //!     // Both clients share the one connection.
 //!     Ok((KvStoreClient::new(transport.clone()), HealthClient::new(transport)))
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! `InMemoryTransport::builder()` takes several `register` calls in the same
-//! way.
+//! `InMemoryTransport::<Postcard>::builder()` takes several `register` calls in
+//! the same way.
 //!
 //! ## Wrapping a transport
 //!
@@ -557,14 +577,19 @@
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{CallError, ServiceRequest, Transport, TransportError};
+//! use rpc::{CallError, CarryRequest, Transport, TransportError};
 //! use std::time::Instant;
 //!
 //! #[derive(Clone)]
 //! pub struct Timed<T>(pub T);
 //!
 //! impl<T: Transport> Transport for Timed<T> {
-//!     async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
+//!     type Format = T::Format;
+//!
+//!     async fn call<R>(&self, req: R) -> Result<R::Response, CallError<!>>
+//!     where
+//!         R: CarryRequest<Self::Format>,
+//!     {
 //!         let method = req.method();
 //!         let start = Instant::now();
 //!         let result = self.0.call(req).await;
@@ -572,7 +597,10 @@
 //!         result
 //!     }
 //!
-//!     async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
+//!     async fn fire_and_forget<R>(&self, req: R) -> Result<(), TransportError>
+//!     where
+//!         R: CarryRequest<Self::Format>,
+//!     {
 //!         self.0.fire_and_forget(req).await
 //!     }
 //!
@@ -581,7 +609,7 @@
 //!     }
 //! }
 //!
-//! // let client = KvStoreClient::new(Timed(TcpTransport::connect(addr).await?));
+//! // let client = KvStoreClient::new(Timed(TcpTransport::<Postcard>::connect(addr).await?));
 //! # #[tokio::main]
 //! # async fn main() {
 //! #     let client = KvStoreClient::new(Timed(in_memory_transport()));
@@ -591,9 +619,9 @@
 //!
 //! `Transport` takes each request by value, so a wrapper like this can send it
 //! only once. To send a request more than once, wrap an `EncodedTransport`
-//! instead: it takes the service name and the request already encoded to
-//! bytes, and returns a call's reply still encoded. Every `EncodedTransport`
-//! is a `Transport` too. `TcpTransport` and
+//! instead: it takes the service name, the method's index and its argument
+//! already encoded in the transport's format, and returns a call's reply still
+//! encoded. Every `EncodedTransport` is a `Transport` too. `TcpTransport` and
 //! `MultiplexedTransport` are encoded transports; `InMemoryTransport`
 //! implements only `Transport`.
 //!
@@ -603,7 +631,7 @@
 //!
 //! ```rust
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{EncodedTransport, TransportError, WireResponse};
+//! use rpc::{Body, EncodedTransport, TransportError, WireResponse};
 //!
 //! #[derive(Clone)]
 //! pub struct Retry<T> {
@@ -611,27 +639,35 @@
 //!     pub attempts: usize,
 //! }
 //!
-//! impl<T: EncodedTransport> EncodedTransport for Retry<T> {
+//! // Retrying sends the body again, so it must be cloneable.
+//! impl<T: EncodedTransport> EncodedTransport for Retry<T>
+//! where
+//!     Body<T::Format>: Clone,
+//! {
+//!     type Format = T::Format;
+//!
 //!     async fn call_encoded(
 //!         &self,
 //!         service: &str,
-//!         payload: Vec<u8>,
-//!     ) -> Result<WireResponse, TransportError> {
+//!         method: u32,
+//!         body: Body<T::Format>,
+//!     ) -> Result<WireResponse<Body<T::Format>>, TransportError> {
 //!         for _ in 1..self.attempts {
-//!             match self.inner.call_encoded(service, payload.clone()).await {
+//!             match self.inner.call_encoded(service, method, body.clone()).await {
 //!                 Err(TransportError::ShuttingDown) | Ok(WireResponse::ShuttingDown) => {}
 //!                 done => return done,
 //!             }
 //!         }
-//!         self.inner.call_encoded(service, payload).await
+//!         self.inner.call_encoded(service, method, body).await
 //!     }
 //!
 //!     async fn fire_and_forget_encoded(
 //!         &self,
 //!         service: &str,
-//!         payload: Vec<u8>,
+//!         method: u32,
+//!         body: Body<T::Format>,
 //!     ) -> Result<(), TransportError> {
-//!         self.inner.fire_and_forget_encoded(service, payload).await
+//!         self.inner.fire_and_forget_encoded(service, method, body).await
 //!     }
 //!
 //!     async fn flush_encoded(&self) -> Result<(), TransportError> {
@@ -655,17 +691,80 @@
 //! request frame) and `RpcSource` (receive a response frame) for your channel and
 //! pass them to `MultiplexedTransport::new`, which handles call IDs and matching
 //! replies to callers. `MultiplexedTransport::with_driver` does the same without
-//! spawning, returning the driver for you to run. `TcpTransport` is
-//! `MultiplexedTransport<TcpSink>`.
+//! spawning, returning the driver for you to run. `TcpTransport<F>` is
+//! `MultiplexedTransport<TcpSink<F>>`. A channel that carries bytes can lay
+//! frames out with `RequestFrame::to_bytes` and `ResponseFrame::from_bytes`, as
+//! TCP does.
 //!
 //! On the server side, `Dispatchers` holds registered dispatchers and answers
-//! an encoded request, given its service name and payload, with the
+//! an encoded request, given its service name, method index and body, with the
 //! `WireResponse` to send back. `Server` serves byte streams with one. To
 //! serve another kind of channel, read each request from it and pass it to
 //! `Dispatchers::admit`, which admits it and returns the future that runs it;
 //! then send a call's reply back to its caller. Admit a connection's requests
 //! to one service one at a time, in the order they were sent, as `Server`
 //! does: dispatchers rely on that order.
+//!
+//! ## Formats
+//!
+//! A transport is given its format when it is made, as in
+//! `TcpTransport::<Postcard>`, and a server likewise, as in
+//! `Server::<Postcard>`. Nothing about a format appears on a service or its
+//! messages: the same trait runs over any transport whose format carries its
+//! types, and the compiler checks that it does when you call a method.
+//!
+//! | Format | Carries | Feature |
+//! | --- | --- | --- |
+//! | `Postcard` | any type that implements serde's `Serialize` and `DeserializeOwned` | `serde` (default) |
+//! | `Direct` | any `Send + 'static` type, moved rather than encoded; in-process only | always |
+//!
+//! A type is carried by format `F` if it implements `Carry<F>`, which follows
+//! from the format implementing `Encodes<T>`. Code generic over the transport
+//! names the format it needs, as in `T: Transport<Format = Postcard>`.
+//!
+//! ## Local services
+//!
+//! `#[rpc(local)]` makes a service that runs only in-process. Its messages can
+//! be any `Send + 'static` type, such as a channel or an `Arc`, since they are
+//! never encoded. Its client needs a transport whose format is `Direct`, such
+//! as `InMemoryTransport::<Direct>`; using it with a transport that leaves the
+//! process is a compile error.
+//!
+//! ```rust
+//! use rpc::{Direct, InMemoryTransport};
+//! use std::sync::Arc;
+//! use tokio::sync::oneshot;
+//!
+//! #[rpc::rpc(local)]
+//! pub trait Jobs {
+//!     /// Runs `job` later, and sends `done` when it has.
+//!     async fn submit(&self, job: (Arc<str>, oneshot::Sender<()>));
+//! }
+//!
+//! struct RunAtOnce;
+//!
+//! impl Jobs for RunAtOnce {
+//!     async fn submit(&self, (name, done): (Arc<str>, oneshot::Sender<()>)) {
+//!         println!("running {name}");
+//!         let _ = done.send(());
+//!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() {
+//!     let transport = InMemoryTransport::<Direct>::builder()
+//!         .register(JobsDispatcher::new(RunAtOnce))
+//!         .build();
+//!     let client = JobsClient::new(transport);
+//!
+//!     let (done, finished) = oneshot::channel();
+//!     client.submit(("backup".into(), done)).await.unwrap();
+//!     finished.await.unwrap();
+//! }
+//! ```
+//!
+//! A portable service runs over `InMemoryTransport::<Direct>` too, without
+//! encoding its messages.
 //!
 //! ## Rules for `#[rpc]` traits
 //!
@@ -680,16 +779,17 @@
 //!   that never wait: the server calls it directly, on the task handling the
 //!   request, so it should not block. The client method returns a `Call`
 //!   either way.
-//! - The argument, `T` and `E` must all implement `Serialize` and
-//!   `DeserializeOwned`.
+//! - The argument, `T` and `E` must all be carried by the transport's format:
+//!   for `Postcard`, implement `Serialize` and `DeserializeOwned`. Those of an
+//!   `#[rpc(local)]` service can be any `Send + 'static` type.
 //! - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
 //!   or later.
 //! - Implementations must be `Send + Sync + 'static`, and their futures `Send`.
 //! - The trait name is the service name on the wire, and renaming it is a
-//!   breaking change. Methods are sent by their position in the trait, not their
-//!   name: renaming one is safe, as is adding one at the end, but reordering
-//!   methods or inserting one before others breaks clients built against the
-//!   old order.
+//!   breaking change. Methods are sent by their index, their position in the
+//!   trait, not their name: renaming one is safe, as is adding one at the end,
+//!   but reordering methods or inserting one before others breaks clients built
+//!   against the old order.
 //! - Each method's variant is its name in UpperCamelCase, so `#[rpc]` rejects
 //!   two methods that would share one, such as `get_all` and `getAll`.
 
@@ -699,3 +799,5 @@
 
 pub use rpc_core::*;
 pub use rpc_macros::rpc;
+#[cfg(feature = "serde")]
+pub use rpc_serde::{Postcard, PostcardError};

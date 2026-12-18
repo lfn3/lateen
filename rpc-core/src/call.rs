@@ -1,4 +1,6 @@
-use crate::{BoxFuture, CallError, Response, ServiceRequest, Transport, TransportError};
+use crate::{
+    BoxFuture, CallError, CarryRequest, Response, ServiceRequest, Transport, TransportError,
+};
 use std::future::IntoFuture;
 
 /// A request to one method. Awaiting it calls the method and returns the
@@ -27,7 +29,9 @@ impl<'a, T: Transport, R: ServiceRequest, Resp, E> Call<'a, T, R, Resp, E> {
             decode,
         }
     }
+}
 
+impl<T: Transport, R: CarryRequest<T::Format>, Resp, E> Call<'_, T, R, Resp, E> {
     /// Queues the request to be sent and returns, without waiting for the
     /// method to run. The server sends no reply.
     ///
@@ -39,7 +43,9 @@ impl<'a, T: Transport, R: ServiceRequest, Resp, E> Call<'a, T, R, Resp, E> {
     }
 }
 
-impl<'a, T: Transport, R: ServiceRequest, Resp: 'a, E: 'a> IntoFuture for Call<'a, T, R, Resp, E> {
+impl<'a, T: Transport, R: CarryRequest<T::Format>, Resp: 'a, E: 'a> IntoFuture
+    for Call<'a, T, R, Resp, E>
+{
     type Output = Result<Resp, CallError<E>>;
     // Boxed: the transport's future has no name to put here on stable Rust.
     type IntoFuture = BoxFuture<'a, Self::Output>;

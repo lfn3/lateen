@@ -12,7 +12,7 @@
 mod kv;
 
 use kv::{Get, KvError, KvStoreClient, KvStoreDispatcher, MemoryKv, Put};
-use rpc::{CallError, Server, TcpTransport};
+use rpc::{CallError, Postcard, Server, TcpTransport};
 use tokio::net::TcpListener;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,10 +20,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // anything else running.
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let server = Server::new().register(KvStoreDispatcher::new(MemoryKv::default()));
+    let server = Server::<Postcard>::new().register(KvStoreDispatcher::new(MemoryKv::default()));
     tokio::spawn(server.serve_listener(listener));
 
-    let client = KvStoreClient::new(TcpTransport::connect(addr).await?);
+    let client = KvStoreClient::new(TcpTransport::<Postcard>::connect(addr).await?);
 
     client
         .put(Put {

@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use rpc::{CallError, InMemoryTransport, Server, TcpTransport, rpc};
+use rpc::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, rpc};
 
 #[rpc]
 pub trait Counter {
@@ -61,9 +61,9 @@ impl Counter for Count {
     }
 }
 
-fn in_memory_client() -> CounterClient<InMemoryTransport> {
+fn in_memory_client() -> CounterClient<InMemoryTransport<Postcard>> {
     CounterClient::new(
-        InMemoryTransport::builder()
+        InMemoryTransport::<Postcard>::builder()
             .register(CounterDispatcher::new(Count::default()))
             .build(),
     )
@@ -109,10 +109,10 @@ async fn infallible_methods_over_tcp() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let server = Server::new().register(CounterDispatcher::new(Count::default()));
+    let server = Server::<Postcard>::new().register(CounterDispatcher::new(Count::default()));
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
 
-    let client = CounterClient::new(TcpTransport::connect(addr).await.unwrap());
+    let client = CounterClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
     client.bump().await.unwrap();
     assert_eq!(client.add(2).await.unwrap(), 3);
     assert_eq!(client.get().await.unwrap(), 3);
@@ -145,7 +145,7 @@ mod infallible {
 /// rather than misreading it as a value.
 #[tokio::test]
 async fn service_error_for_infallible_method_is_a_protocol_error() {
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(fallible::MismatchDispatcher::new(fallible::AlwaysFails))
         .build();
     let client = infallible::MismatchClient::new(transport);
@@ -183,7 +183,7 @@ async fn replies_need_not_be_send() {
     use not_send::{Handler, PinnedClient, PinnedDispatcher};
 
     let in_memory = PinnedClient::new(
-        InMemoryTransport::builder()
+        InMemoryTransport::<Postcard>::builder()
             .register(PinnedDispatcher::new(Handler))
             .build(),
     );
@@ -191,8 +191,8 @@ async fn replies_need_not_be_send() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(PinnedDispatcher::new(Handler));
+    let server = Server::<Postcard>::new().register(PinnedDispatcher::new(Handler));
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let tcp = PinnedClient::new(TcpTransport::connect(addr).await.unwrap());
+    let tcp = PinnedClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
     assert_eq!(tcp.get(2).await.unwrap().0, 2);
 }

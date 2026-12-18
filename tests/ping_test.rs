@@ -1,5 +1,42 @@
-use rpc::{InMemoryTransport, Server, TcpTransport, rpc};
+use rpc::{CarryRequest, InMemoryTransport, Postcard, Server, ServiceRequest, TcpTransport, rpc};
 use serde::{Deserialize, Serialize};
+
+/// Implements `CarryRequest` for a hand-written request type whose replies
+/// are all `()`, by sending the whole request as the method's argument.
+macro_rules! carry_whole_request {
+    ($request:ty) => {
+        impl<F: rpc::Format> rpc::CarryRequest<F> for $request
+        where
+            $request: rpc::Carry<F>,
+            (): rpc::Carry<F>,
+        {
+            fn write_request(self) -> Result<F::Body, F::Error> {
+                F::encode(self)
+            }
+
+            fn read_request(_: u32, body: F::Body) -> Result<Self, rpc::CarryError<F::Error>> {
+                F::decode(body).map_err(rpc::CarryError::Format)
+            }
+
+            fn write_reply(
+                _: u32,
+                reply: (),
+            ) -> Result<Result<F::Body, F::Body>, rpc::CarryError<F::Error>> {
+                F::encode(reply).map(Ok).map_err(rpc::CarryError::Format)
+            }
+
+            fn read_reply(
+                _: u32,
+                reply: Result<F::Body, F::Body>,
+            ) -> Result<(), rpc::CarryError<F::Error>> {
+                match reply {
+                    Ok(body) => F::decode(body).map_err(rpc::CarryError::Format),
+                    Err(_) => Err(rpc::CarryError::WrongReply),
+                }
+            }
+        }
+    };
+}
 
 // ── Message types ─────────────────────────────────────────────────────────────
 
@@ -54,7 +91,7 @@ impl PingService for EchoHandler {
 
 #[tokio::test]
 async fn inmemory_ping_ok() {
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(PingServiceDispatcher::new(EchoHandler))
         .build();
 
@@ -76,7 +113,7 @@ async fn inmemory_ping_ok() {
 
 #[tokio::test]
 async fn inmemory_service_error_propagates() {
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(PingServiceDispatcher::new(EchoHandler))
         .build();
 
@@ -95,7 +132,7 @@ async fn inmemory_service_error_propagates() {
 #[tokio::test]
 async fn inmemory_unknown_service_error() {
     // Transport with no registered services.
-    let transport = InMemoryTransport::builder().build();
+    let transport = InMemoryTransport::<Postcard>::builder().build();
     let client = PingServiceClient::new(transport);
 
     let err = client
@@ -111,7 +148,7 @@ async fn inmemory_unknown_service_error() {
 
 #[tokio::test]
 async fn inmemory_concurrent_calls() {
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(PingServiceDispatcher::new(EchoHandler))
         .build();
 
@@ -154,8 +191,8 @@ mod drifted {
     }
 }
 
-fn drifted_client() -> drifted::PingServiceClient<InMemoryTransport> {
-    let transport = InMemoryTransport::builder()
+fn drifted_client() -> drifted::PingServiceClient<InMemoryTransport<Postcard>> {
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(PingServiceDispatcher::new(EchoHandler))
         .build();
     drifted::PingServiceClient::new(transport)
@@ -189,7 +226,7 @@ async fn inmemory_undecodable_request_is_protocol_error() {
         panic!("expected CallError::Protocol, got {err:?}");
     };
     assert!(
-        msg.starts_with("could not decode the arguments of PingService method #0 (Ping): "),
+        msg.starts_with("could not decode the arguments of PingService method #0 (ping): "),
         "got {msg:?}"
     );
 }
@@ -197,10 +234,11 @@ async fn inmemory_undecodable_request_is_protocol_error() {
 // ── TCP end-to-end tests ──────────────────────────────────────────────────────
 
 async fn start_server() -> u16 {
-    start_server_with(Server::new().register(PingServiceDispatcher::new(EchoHandler))).await
+    start_server_with(Server::<Postcard>::new().register(PingServiceDispatcher::new(EchoHandler)))
+        .await
 }
 
-async fn start_server_with(server: Server) -> u16 {
+async fn start_server_with(server: Server<Postcard>) -> u16 {
     // Bind to port 0 to get an OS-assigned free port, and hand the listener to
     // the server rather than dropping it, so nothing else can take the port in
     // between. Connections made before the server task first runs wait in the
@@ -217,7 +255,7 @@ async fn start_server_with(server: Server) -> u16 {
 #[tokio::test]
 async fn tcp_ping_ok() {
     let port = start_server().await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
 
@@ -235,7 +273,7 @@ async fn tcp_ping_ok() {
 #[tokio::test]
 async fn tcp_service_error_propagates() {
     let port = start_server().await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
 
@@ -256,8 +294,8 @@ async fn tcp_service_error_propagates() {
 #[tokio::test]
 async fn tcp_unknown_service_is_protocol_error() {
     // A server with no services registered.
-    let port = start_server_with(Server::default()).await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let port = start_server_with(Server::<Postcard>::default()).await;
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
     let client = PingServiceClient::new(transport);
@@ -274,7 +312,7 @@ async fn tcp_unknown_service_is_protocol_error() {
 
 #[tokio::test]
 async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
-    use rpc::frame::{RequestFrame, ResponseFrame};
+    use rpc::frame::ResponseFrame;
     use rpc::framing::{read_frame, write_frame};
 
     let port = start_server().await;
@@ -282,20 +320,11 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .unwrap();
 
-    // The leading varint overflows u32, so there is no id to reply to.
-    write_frame(&mut stream, &[0xFF; 8]).await.unwrap();
+    // Too short to hold an id, so there is no one to reply to.
+    write_frame(&mut stream, &[0xFF; 3]).await.unwrap();
 
     // A valid request on the same connection must still be answered.
-    let payload = postcard::to_allocvec(&PingServiceRequest::Ping(PingRequest {
-        text: "after".into(),
-    }))
-    .unwrap();
-    let request = RequestFrame {
-        id: Some(7),
-        service: "PingService".into(),
-        payload,
-    };
-    write_frame(&mut stream, &postcard::to_allocvec(&request).unwrap())
+    write_frame(&mut stream, &ping_frame(7, "after"))
         .await
         .unwrap();
 
@@ -303,15 +332,32 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .expect("server did not answer after a malformed frame")
         .unwrap();
-    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    let response = ResponseFrame::from_bytes(raw).unwrap();
     assert_eq!(response.id, 7);
-    let rpc::WireResponse::Ok(bytes) = response.payload else {
+    assert_eq!(ping_reply(response).echo, "pong: after");
+}
+
+/// The frame a client sends to ping with `text`, as call `id`.
+fn ping_frame(id: u32, text: &str) -> Vec<u8> {
+    let req = PingServiceRequest::Ping(PingRequest { text: text.into() });
+    let frame = rpc::frame::RequestFrame {
+        id: Some(id),
+        service: "PingService".into(),
+        method: req.method_index(),
+        body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+    };
+    frame.to_bytes().unwrap()
+}
+
+/// The reply in a response to a ping.
+fn ping_reply(response: rpc::frame::ResponseFrame<Vec<u8>>) -> PingResponse {
+    let rpc::WireResponse::Ok(body) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    let PingServiceResponse::Ping(Ok(resp)) = postcard::from_bytes(&bytes).unwrap() else {
-        panic!("expected the reply to ping");
-    };
-    assert_eq!(resp.echo, "pong: after");
+    rpc::codec::decode_reply::<Postcard, PingServiceRequest>(0, rpc::WireResponse::Ok(body))
+        .map(|(PingServiceResponse::Ping(reply) | PingServiceResponse::Reject(reply))| reply)
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -324,8 +370,8 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .await
         .unwrap();
 
-    // Unterminated service-name length.
-    let mut body = postcard::to_allocvec(&Some(42u32)).unwrap();
+    // An id, then too few bytes for a method index.
+    let mut body = 42u32.to_le_bytes().to_vec();
     body.extend_from_slice(&[0xFF; 3]);
     write_frame(&mut stream, &body).await.unwrap();
 
@@ -333,7 +379,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .await
         .expect("server did not answer an undecodable frame with a readable id")
         .unwrap();
-    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
+    let response = ResponseFrame::from_bytes(raw).unwrap();
     assert_eq!(response.id, 42);
     assert!(
         matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
@@ -374,7 +420,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
     conn_tx.send(server_end).unwrap();
 
     let server = tokio::spawn(
-        Server::new()
+        Server::<Postcard>::new()
             .register(PingServiceDispatcher::new(EchoHandler))
             .with_graceful_shutdown(&shutdown)
             .serve_listener(ChannelListener(conn_rx)),
@@ -384,8 +430,8 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
         .await
         .expect("queued connection was not told the server is going away")
         .unwrap();
-    let going_away: ResponseFrame = postcard::from_bytes(&raw).unwrap();
-    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
+    let going_away = ResponseFrame::from_bytes(raw).unwrap();
+    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
     assert!(matches!(
         going_away.payload,
         rpc::WireResponse::ShuttingDown
@@ -401,38 +447,24 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
 
 #[tokio::test]
 async fn serve_listener_serves_a_custom_listener_until_it_fails() {
-    use rpc::frame::{RequestFrame, ResponseFrame};
+    use rpc::frame::ResponseFrame;
     use rpc::framing::{read_frame, write_frame};
 
     let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(
-        Server::new()
+        Server::<Postcard>::new()
             .register(PingServiceDispatcher::new(EchoHandler))
             .serve_listener(ChannelListener(conn_rx)),
     );
 
     let (mut client, server_end) = tokio::io::duplex(1024);
     conn_tx.send(server_end).unwrap();
-    let request = RequestFrame {
-        id: Some(1),
-        service: "PingService".into(),
-        payload: postcard::to_allocvec(&PingServiceRequest::Ping(PingRequest {
-            text: "duplex".into(),
-        }))
-        .unwrap(),
-    };
-    write_frame(&mut client, &postcard::to_allocvec(&request).unwrap())
+    write_frame(&mut client, &ping_frame(1, "duplex"))
         .await
         .unwrap();
     let raw = read_frame(&mut client).await.unwrap();
-    let response: ResponseFrame = postcard::from_bytes(&raw).unwrap();
-    let rpc::WireResponse::Ok(bytes) = response.payload else {
-        panic!("expected WireResponse::Ok, got {:?}", response.payload);
-    };
-    let PingServiceResponse::Ping(Ok(resp)) = postcard::from_bytes(&bytes).unwrap() else {
-        panic!("expected the reply to ping");
-    };
-    assert_eq!(resp.echo, "pong: duplex");
+    let response = ResponseFrame::from_bytes(raw).unwrap();
+    assert_eq!(ping_reply(response).echo, "pong: duplex");
 
     drop(conn_tx);
     let err = tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -454,7 +486,7 @@ async fn tcp_pending_call_fails_when_server_disconnects() {
         let _ = rpc::framing::read_frame(&mut stream).await;
     });
 
-    let transport = TcpTransport::connect(addr).await.unwrap();
+    let transport = TcpTransport::<Postcard>::connect(addr).await.unwrap();
     let client = PingServiceClient::new(transport);
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -477,7 +509,7 @@ async fn tcp_pending_call_fails_when_server_disconnects() {
 #[tokio::test]
 async fn tcp_multiplexed_concurrent_calls() {
     let port = start_server().await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
 
@@ -523,7 +555,7 @@ async fn tcp_server_drops_connection_with_oversized_prefix() {
     assert_eq!(n, 0, "expected EOF from the server");
 
     // Other connections are still served.
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
     let client = PingServiceClient::new(transport);
@@ -556,11 +588,11 @@ mod crashy {
 async fn tcp_handler_panic_is_protocol_error() {
     use crashy::{CrashyClient, CrashyDispatcher, Panics};
 
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
         .register(CrashyDispatcher::new(Panics));
     let port = start_server_with(server).await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
 
@@ -610,17 +642,21 @@ mod drop_panics {
 
     impl ServiceRequest for Request {
         const SERVICE: &'static str = "DropPanics";
+        const METHODS: &'static [&'static str] =
+            &["ok", "panic_in_poll", "admit_ok", "admit_panic_in_poll"];
         type Response = ();
 
-        fn method(&self) -> &'static str {
+        fn method_index(&self) -> u32 {
             match self {
-                Self::Ok => "ok",
-                Self::PanicInPoll => "panic_in_poll",
-                Self::AdmitOk => "admit_ok",
-                Self::AdmitPanicInPoll => "admit_panic_in_poll",
+                Self::Ok => 0,
+                Self::PanicInPoll => 1,
+                Self::AdmitOk => 2,
+                Self::AdmitPanicInPoll => 3,
             }
         }
     }
+
+    carry_whole_request!(Request);
 
     pub struct Dispatcher;
 
@@ -676,11 +712,11 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
     use drop_panics::Request;
     use rpc::{CallError, ServiceRequest, Transport};
 
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
         .register(drop_panics::Dispatcher);
     let port = start_server_with(server).await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
 
@@ -726,15 +762,18 @@ mod dispatch_panics {
 
     impl ServiceRequest for Request {
         const SERVICE: &'static str = "DispatchPanics";
+        const METHODS: &'static [&'static str] = &["boom", "admit"];
         type Response = ();
 
-        fn method(&self) -> &'static str {
+        fn method_index(&self) -> u32 {
             match self {
-                Self::Boom => "boom",
-                Self::Admit => "admit",
+                Self::Boom => 0,
+                Self::Admit => 1,
             }
         }
     }
+
+    carry_whole_request!(Request);
 
     pub struct Dispatcher;
 
@@ -752,7 +791,7 @@ mod dispatch_panics {
     }
 }
 
-/// A request whose `Deserialize` panics, before the method is known.
+/// A request whose `Deserialize` panics, before the handler is known.
 mod decode_panics {
     use rpc::{ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Deserializer, Serialize};
@@ -768,12 +807,15 @@ mod decode_panics {
 
     impl ServiceRequest for Request {
         const SERVICE: &'static str = "DecodePanics";
+        const METHODS: &'static [&'static str] = &["m"];
         type Response = ();
 
-        fn method(&self) -> &'static str {
-            "m"
+        fn method_index(&self) -> u32 {
+            0
         }
     }
+
+    carry_whole_request!(Request);
 
     pub struct Dispatcher;
 
@@ -791,12 +833,12 @@ mod decode_panics {
 async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
     use rpc::{CallError, ServiceRequest, Transport};
 
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
         .register(dispatch_panics::Dispatcher)
         .register(decode_panics::Dispatcher);
     let port = start_server_with(server).await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
     fn within<F: Future>(call: F) -> tokio::time::Timeout<F> {
@@ -856,9 +898,11 @@ impl BlobService for BlobHandler {
 
 #[tokio::test]
 async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
-    let port =
-        start_server_with(Server::new().register(BlobServiceDispatcher::new(BlobHandler))).await;
-    let transport = TcpTransport::connect(format!("127.0.0.1:{port}"))
+    let port = start_server_with(
+        Server::<Postcard>::new().register(BlobServiceDispatcher::new(BlobHandler)),
+    )
+    .await;
+    let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
     let client = BlobServiceClient::new(transport);
@@ -904,7 +948,9 @@ impl rpc::ServiceDispatcher for WrongReply {
 
 #[tokio::test]
 async fn reply_to_another_method_is_protocol_error() {
-    let transport = InMemoryTransport::builder().register(WrongReply).build();
+    let transport = InMemoryTransport::<Postcard>::builder()
+        .register(WrongReply)
+        .build();
     let err = PingServiceClient::new(transport)
         .ping(PingRequest { text: "x".into() })
         .await

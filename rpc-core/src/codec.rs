@@ -1,6 +1,6 @@
 //! The encoding of requests and replies.
 //!
-//! A request is encoded with [`encode_request`], and the service's
+//! A request's argument is encoded with [`encode_request`], and the service's
 //! [`WireResponse`] decoded with [`decode_reply`]. An
 //! [`EncodedTransport`](crate::EncodedTransport) gets both from its
 //! [`Transport`](crate::Transport) impl, and
@@ -8,150 +8,213 @@
 //! encodes the reply on the server. Use these directly to call a service from
 //! a transport of your own that implements `Transport`.
 
-use crate::{CallError, TransportError, WireResponse};
-use serde::{
-    Serialize,
-    de::{self, DeserializeOwned},
+use crate::{
+    CallError, Format, TransportError, WireResponse,
+    transport::{CarryError, CarryRequest, method_name},
 };
-use std::fmt;
 
-/// Encodes a request as the payload of a [`RequestFrame`](crate::frame::RequestFrame).
-pub fn encode_request<Req>(req: &Req) -> Result<Vec<u8>, CallError<!>>
-where
-    Req: Serialize + ?Sized,
-{
-    postcard::to_allocvec(req).map_err(CallError::Serialization)
+/// Encodes a request's argument as the body of a
+/// [`RequestFrame`](crate::frame::RequestFrame). Its method's index, for the
+/// frame's header, is [`req.method_index()`](crate::ServiceRequest::method_index).
+pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, CallError<!>> {
+    req.write_request()
+        .map_err(|e| CallError::Serialization(Box::new(e)))
 }
 
-/// Decodes a service's reply.
+/// Decodes the reply to a call of method `method` of `R`'s service.
 ///
-/// A reply with bytes left over is a [`CallError::Protocol`]: client and
-/// server disagree on its type.
-pub fn decode_reply<Resp>(wire: WireResponse) -> Result<Resp, CallError<!>>
-where
-    Resp: DeserializeOwned,
-{
-    match wire {
-        WireResponse::Ok(bytes) => match decode_whole(&bytes) {
-            Ok(reply) => Ok(reply),
-            Err(Undecodable::Invalid(e)) => Err(CallError::Serialization(e)),
-            Err(Undecodable::LeftOver(n)) => Err(CallError::Protocol(format!(
-                "the reply had {n} bytes left over, so client and server disagree on its type"
-            ))),
-        },
-        WireResponse::ProtocolError(msg) => Err(CallError::Protocol(msg)),
-        WireResponse::ShuttingDown => Err(CallError::Transport(TransportError::ShuttingDown)),
+/// A reply that is not one the method gives, such as an error from a method
+/// that cannot fail, is a [`CallError::Protocol`]: client and server disagree
+/// on the service.
+pub fn decode_reply<F: Format, R: CarryRequest<F>>(
+    method: u32,
+    wire: WireResponse<F::Body>,
+) -> Result<R::Response, CallError<!>> {
+    let reply = match wire {
+        WireResponse::Ok(body) => Ok(body),
+        WireResponse::Err(body) => Err(body),
+        WireResponse::ProtocolError(msg) => return Err(CallError::Protocol(msg)),
+        WireResponse::ShuttingDown => {
+            return Err(CallError::Transport(TransportError::ShuttingDown));
+        }
+    };
+    R::read_reply(method, reply).map_err(|e| match e {
+        CarryError::Format(e) => CallError::Serialization(Box::new(e)),
+        CarryError::UnknownMethod => CallError::Protocol(unknown_method::<F, R>(method)),
+        // Only an error can be the wrong reply to a method, when it cannot fail.
+        CarryError::WrongReply => CallError::Protocol(format!(
+            "the server answered `{}`, which cannot fail, with an error, \
+             so client and server disagree on the service",
+            method_name::<R>(method)
+        )),
+    })
+}
+
+/// Decodes the argument of method `method`, or returns the reply saying why
+/// it could not.
+pub(crate) fn decode_request<F: Format, R: CarryRequest<F>>(
+    method: u32,
+    body: F::Body,
+) -> Result<R, WireResponse<F::Body>> {
+    R::read_request(method, body).map_err(|e| {
+        WireResponse::ProtocolError(match e {
+            CarryError::Format(e) => format!(
+                "could not decode the arguments of {} method #{method} ({}): {e}",
+                R::SERVICE,
+                method_name::<R>(method),
+            ),
+            CarryError::UnknownMethod | CarryError::WrongReply => unknown_method::<F, R>(method),
+        })
+    })
+}
+
+/// Encodes a dispatcher's reply to method `method`. If it cannot be encoded,
+/// the reply is a [`WireResponse::ProtocolError`] saying so.
+pub(crate) fn encode_reply<F: Format, R: CarryRequest<F>>(
+    method: u32,
+    resp: R::Response,
+) -> WireResponse<F::Body> {
+    match R::write_reply(method, resp) {
+        Ok(Ok(body)) => WireResponse::Ok(body),
+        Ok(Err(body)) => WireResponse::Err(body),
+        Err(CarryError::Format(e)) => {
+            WireResponse::ProtocolError(format!("could not encode the reply: {e}"))
+        }
+        Err(CarryError::WrongReply | CarryError::UnknownMethod) => {
+            WireResponse::ProtocolError(wrong_reply::<F, R>(method))
+        }
     }
 }
 
-pub(crate) enum Undecodable {
-    Invalid(postcard::Error),
-    LeftOver(usize),
+fn unknown_method<F: Format, R: CarryRequest<F>>(method: u32) -> String {
+    format!(
+        "{} has no method #{method}; it has {}",
+        R::SERVICE,
+        R::METHODS.len()
+    )
 }
 
-/// Decodes all of `bytes` as one `T`.
-// Postcard isn't self-describing, so a sender with a different `T` can
-// produce bytes that decode as the wrong value. Left-over bytes are the one
-// sign of that it leaves.
-pub(crate) fn decode_whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Undecodable> {
-    let (value, rest) = postcard::take_from_bytes(bytes).map_err(Undecodable::Invalid)?;
-    match rest.len() {
-        0 => Ok(value),
-        n => Err(Undecodable::LeftOver(n)),
-    }
-}
-
-/// The variant names of `T`, if it deserializes as an enum, in the order of
-/// their indexes on the wire.
-pub(crate) fn enum_variants<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
-    let mut probe = VariantsProbe(None);
-    // Fails by design: the probe stops `T` at its first request for data.
-    let _ = T::deserialize(&mut probe);
-    probe.0
-}
-
-/// A deserializer that holds no data and records the variants of an enum
-/// asked of it.
-struct VariantsProbe(Option<&'static [&'static str]>);
-
-impl<'de> de::Deserializer<'de> for &mut VariantsProbe {
-    type Error = ProbeStopped;
-
-    fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> Result<V::Value, ProbeStopped> {
-        Err(ProbeStopped)
-    }
-
-    fn deserialize_enum<V: de::Visitor<'de>>(
-        self,
-        _name: &'static str,
-        variants: &'static [&'static str],
-        _: V,
-    ) -> Result<V::Value, ProbeStopped> {
-        self.0 = Some(variants);
-        Err(ProbeStopped)
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct identifier ignored_any
-    }
-}
-
-#[derive(Debug)]
-struct ProbeStopped;
-
-impl fmt::Display for ProbeStopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the variants probe holds no data")
-    }
-}
-
-impl std::error::Error for ProbeStopped {}
-
-impl de::Error for ProbeStopped {
-    fn custom<T: fmt::Display>(_: T) -> Self {
-        ProbeStopped
-    }
-}
-
-/// Encodes a dispatcher's reply. If it cannot be encoded, the reply is a
-/// [`WireResponse::ProtocolError`] saying so.
-pub(crate) fn encode_reply<Resp: Serialize>(resp: &Resp) -> WireResponse {
-    match postcard::to_allocvec(resp) {
-        Ok(bytes) => WireResponse::Ok(bytes),
-        Err(e) => WireResponse::ProtocolError(format!("could not encode the reply: {e}")),
-    }
+fn wrong_reply<F: Format, R: CarryRequest<F>>(method: u32) -> String {
+    format!(
+        "the server did not answer `{}` with its reply",
+        method_name::<R>(method)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Serializer;
+    use crate::{Carry, Direct, ServiceRequest};
 
-    /// A value postcard refuses to encode: it reports an error from
-    /// `Serialize` itself.
-    struct Unencodable;
+    /// A service with one method that can fail and one that cannot.
+    enum Req {
+        Div(u32),
+        Ping,
+    }
 
-    impl Serialize for Unencodable {
-        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("refused"))
+    enum Resp {
+        Div(Result<u32, String>),
+        Ping(()),
+    }
+
+    impl ServiceRequest for Req {
+        const SERVICE: &'static str = "Calc";
+        const METHODS: &'static [&'static str] = &["div", "ping"];
+        type Response = Resp;
+
+        fn method_index(&self) -> u32 {
+            match self {
+                Self::Div(_) => 0,
+                Self::Ping => 1,
+            }
+        }
+    }
+
+    impl<F: Format> CarryRequest<F> for Req
+    where
+        u32: Carry<F>,
+        String: Carry<F>,
+        (): Carry<F>,
+    {
+        fn write_request(self) -> Result<F::Body, F::Error> {
+            match self {
+                Self::Div(n) => F::encode(n),
+                Self::Ping => F::encode(()),
+            }
+        }
+
+        fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>> {
+            match method {
+                0 => F::decode(body).map(Self::Div).map_err(CarryError::Format),
+                1 => F::decode(body)
+                    .map(|()| Self::Ping)
+                    .map_err(CarryError::Format),
+                _ => Err(CarryError::UnknownMethod),
+            }
+        }
+
+        fn write_reply(
+            method: u32,
+            reply: Resp,
+        ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>> {
+            let written = match (method, reply) {
+                (0, Resp::Div(Ok(n))) => F::encode(n).map(Ok),
+                (0, Resp::Div(Err(e))) => F::encode(e).map(Err),
+                (1, Resp::Ping(())) => F::encode(()).map(Ok),
+                _ => return Err(CarryError::WrongReply),
+            };
+            written.map_err(CarryError::Format)
+        }
+
+        fn read_reply(
+            method: u32,
+            reply: Result<F::Body, F::Body>,
+        ) -> Result<Resp, CarryError<F::Error>> {
+            let read = match (method, reply) {
+                (0, Ok(body)) => F::decode(body).map(|n| Resp::Div(Ok(n))),
+                (0, Err(body)) => F::decode(body).map(|e| Resp::Div(Err(e))),
+                (1, Ok(body)) => F::decode(body).map(Resp::Ping),
+                (1, Err(_)) => return Err(CarryError::WrongReply),
+                _ => return Err(CarryError::UnknownMethod),
+            };
+            read.map_err(CarryError::Format)
         }
     }
 
     #[test]
-    fn reply_round_trips() {
-        let wire = encode_reply(&(7u32, "x"));
-        let decoded: (u32, String) = decode_reply(wire).unwrap();
-        assert_eq!(decoded, (7, "x".to_string()));
+    fn replies_round_trip() {
+        let wire = encode_reply::<Direct, Req>(0, Resp::Div(Err("by zero".into())));
+        assert!(matches!(wire, WireResponse::Err(_)));
+        let Resp::Div(Err(e)) = decode_reply::<Direct, Req>(0, wire).unwrap() else {
+            panic!("expected the error back");
+        };
+        assert_eq!(e, "by zero");
     }
 
     #[test]
-    fn reply_with_bytes_left_over_is_a_protocol_error() {
-        let wire = encode_reply(&(7u32, 8u32));
+    fn an_error_from_a_method_that_cannot_fail_is_a_protocol_error() {
+        let wire = WireResponse::Err(Direct::encode(()).unwrap());
         assert!(matches!(
-            decode_reply::<u32>(wire),
-            Err(CallError::Protocol(msg)) if msg.contains("1 bytes left over")
+            decode_reply::<Direct, Req>(1, wire),
+            Err(CallError::Protocol(msg)) if msg.starts_with("the server answered `ping`, which cannot fail")
+        ));
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_type_is_a_serialization_error() {
+        let wire = WireResponse::Ok(Direct::encode("not a u32").unwrap());
+        assert!(matches!(
+            decode_reply::<Direct, Req>(0, wire),
+            Err(CallError::Serialization(_))
+        ));
+    }
+
+    #[test]
+    fn another_methods_reply_is_refused_by_the_server() {
+        let wire = encode_reply::<Direct, Req>(1, Resp::Div(Ok(1)));
+        assert!(matches!(
+            wire,
+            WireResponse::ProtocolError(msg) if msg == "the server did not answer `ping` with its reply"
         ));
     }
 
@@ -159,7 +222,7 @@ mod tests {
     fn protocol_error_reaches_the_client() {
         let wire = WireResponse::ProtocolError("boom".into());
         assert!(matches!(
-            decode_reply::<u32>(wire),
+            decode_reply::<Direct, Req>(0, wire),
             Err(CallError::Protocol(msg)) if msg == "boom"
         ));
     }
@@ -167,40 +230,31 @@ mod tests {
     #[test]
     fn shutting_down_is_a_transport_error() {
         assert!(matches!(
-            decode_reply::<u32>(WireResponse::ShuttingDown),
+            decode_reply::<Direct, Req>(0, WireResponse::ShuttingDown),
             Err(CallError::Transport(TransportError::ShuttingDown))
         ));
     }
 
     #[test]
-    fn unencodable_reply_is_a_protocol_error() {
-        assert!(matches!(
-            encode_reply(&Unencodable),
-            WireResponse::ProtocolError(_)
-        ));
+    fn an_unknown_method_names_how_many_there_are() {
+        let Err(WireResponse::ProtocolError(msg)) =
+            decode_request::<Direct, Req>(5, Direct::encode(()).unwrap())
+        else {
+            panic!("expected a protocol error");
+        };
+        assert_eq!(msg, "Calc has no method #5; it has 2");
     }
 
     #[test]
-    fn enum_variants_lists_an_enums_variants_in_order() {
-        #[derive(serde::Deserialize)]
-        #[allow(dead_code)]
-        enum Methods {
-            First(u32),
-            Second,
-        }
-        assert_eq!(enum_variants::<Methods>(), Some(&["First", "Second"][..]));
-    }
-
-    #[test]
-    fn enum_variants_of_a_non_enum_is_none() {
-        assert_eq!(enum_variants::<(u32, String)>(), None);
-    }
-
-    #[test]
-    fn unencodable_request_is_a_serialization_error() {
-        assert!(matches!(
-            encode_request(&Unencodable),
-            Err(CallError::Serialization(_))
-        ));
+    fn an_undecodable_argument_names_its_method() {
+        let Err(WireResponse::ProtocolError(msg)) =
+            decode_request::<Direct, Req>(0, Direct::encode("x").unwrap())
+        else {
+            panic!("expected a protocol error");
+        };
+        assert!(
+            msg.starts_with("could not decode the arguments of Calc method #0 (div): "),
+            "got {msg:?}"
+        );
     }
 }

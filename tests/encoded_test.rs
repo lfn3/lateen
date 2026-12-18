@@ -1,7 +1,10 @@
 // Tests for the encoded layer: wrapping an `EncodedTransport`, and answering
 // encoded requests with `Dispatchers`.
 
-use rpc::{CallError, Dispatchers, EncodedTransport, TransportError, WireResponse, codec, rpc};
+use rpc::{
+    Body, CallError, Dispatchers, EncodedTransport, Postcard, ServiceRequest, TransportError,
+    WireResponse, codec, rpc,
+};
 use std::{
     collections::VecDeque,
     sync::{
@@ -32,27 +35,36 @@ struct Retry<T> {
     attempts: usize,
 }
 
-impl<T: EncodedTransport> EncodedTransport for Retry<T> {
+impl<T: EncodedTransport> EncodedTransport for Retry<T>
+where
+    Body<T::Format>: Clone,
+{
+    type Format = T::Format;
+
     async fn call_encoded(
         &self,
         service: &str,
-        payload: Vec<u8>,
-    ) -> Result<WireResponse, TransportError> {
+        method: u32,
+        body: Body<T::Format>,
+    ) -> Result<WireResponse<Body<T::Format>>, TransportError> {
         for _ in 1..self.attempts {
-            match self.inner.call_encoded(service, payload.clone()).await {
+            match self.inner.call_encoded(service, method, body.clone()).await {
                 Err(TransportError::ShuttingDown) | Ok(WireResponse::ShuttingDown) => {}
                 done => return done,
             }
         }
-        self.inner.call_encoded(service, payload).await
+        self.inner.call_encoded(service, method, body).await
     }
 
     async fn fire_and_forget_encoded(
         &self,
         service: &str,
-        payload: Vec<u8>,
+        method: u32,
+        body: Body<T::Format>,
     ) -> Result<(), TransportError> {
-        self.inner.fire_and_forget_encoded(service, payload).await
+        self.inner
+            .fire_and_forget_encoded(service, method, body)
+            .await
     }
 
     async fn flush_encoded(&self) -> Result<(), TransportError> {
@@ -62,18 +74,17 @@ impl<T: EncodedTransport> EncodedTransport for Retry<T> {
 
 /// Fails calls with scripted outcomes, without running them, then answers
 /// the rest with its dispatchers.
+type Outcome = Result<WireResponse<Vec<u8>>, TransportError>;
+
 #[derive(Clone)]
 struct Scripted {
-    dispatchers: Arc<Dispatchers>,
-    failures: Arc<Mutex<VecDeque<Result<WireResponse, TransportError>>>>,
+    dispatchers: Arc<Dispatchers<Postcard>>,
+    failures: Arc<Mutex<VecDeque<Outcome>>>,
     payloads: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Scripted {
-    fn new(
-        runs: &Runs,
-        failures: impl IntoIterator<Item = Result<WireResponse, TransportError>>,
-    ) -> Self {
+    fn new(runs: &Runs, failures: impl IntoIterator<Item = Outcome>) -> Self {
         Self {
             dispatchers: Arc::new(Dispatchers::new().register(TallyDispatcher::new(runs.clone()))),
             failures: Arc::new(Mutex::new(failures.into_iter().collect())),
@@ -87,25 +98,24 @@ impl Scripted {
 }
 
 impl EncodedTransport for Scripted {
-    async fn call_encoded(
-        &self,
-        service: &str,
-        payload: Vec<u8>,
-    ) -> Result<WireResponse, TransportError> {
-        self.payloads.lock().unwrap().push(payload.clone());
+    type Format = Postcard;
+
+    async fn call_encoded(&self, service: &str, method: u32, body: Vec<u8>) -> Outcome {
+        self.payloads.lock().unwrap().push(body.clone());
         let failure = self.failures.lock().unwrap().pop_front();
         match failure {
             Some(outcome) => outcome,
-            None => Ok(self.dispatchers.answer(service, &payload).await),
+            None => Ok(self.dispatchers.answer(service, method, body).await),
         }
     }
 
     async fn fire_and_forget_encoded(
         &self,
         service: &str,
-        payload: Vec<u8>,
+        method: u32,
+        body: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.call_encoded(service, payload).await.map(drop)
+        self.call_encoded(service, method, body).await.map(drop)
     }
 
     async fn flush_encoded(&self) -> Result<(), TransportError> {
@@ -180,10 +190,13 @@ async fn gives_up_after_its_attempts() {
 
 #[tokio::test]
 async fn dispatchers_refuse_an_unknown_service() {
-    let dispatchers = Dispatchers::new().register(TallyDispatcher::new(Runs::default()));
-    let payload = codec::encode_request(&TallyRequest::Bump(1)).unwrap();
+    let dispatchers =
+        Dispatchers::<Postcard>::new().register(TallyDispatcher::new(Runs::default()));
+    let req = TallyRequest::Bump(1);
+    let method = req.method_index();
+    let body = codec::encode_request::<Postcard, _>(req).unwrap();
 
-    let reply = dispatchers.answer("Nope", &payload).await;
+    let reply = dispatchers.answer("Nope", method, body).await;
     assert!(matches!(
         reply,
         WireResponse::ProtocolError(msg) if msg == "unknown service: Nope"
@@ -191,12 +204,26 @@ async fn dispatchers_refuse_an_unknown_service() {
 }
 
 #[tokio::test]
-async fn dispatchers_refuse_a_payload_that_does_not_decode() {
-    let dispatchers = Dispatchers::new().register(TallyDispatcher::new(Runs::default()));
+async fn dispatchers_refuse_a_body_that_does_not_decode() {
+    let dispatchers =
+        Dispatchers::<Postcard>::new().register(TallyDispatcher::new(Runs::default()));
 
-    let reply = dispatchers.answer("Tally", &[0xff]).await;
+    let reply = dispatchers.answer("Tally", 0, vec![0xff]).await;
     assert!(matches!(
         reply,
-        WireResponse::ProtocolError(msg) if msg.starts_with("could not decode a request for Tally")
+        WireResponse::ProtocolError(msg)
+            if msg.starts_with("could not decode the arguments of Tally method #0 (bump)")
+    ));
+}
+
+#[tokio::test]
+async fn dispatchers_refuse_an_unknown_method() {
+    let dispatchers =
+        Dispatchers::<Postcard>::new().register(TallyDispatcher::new(Runs::default()));
+
+    let reply = dispatchers.answer("Tally", 1, vec![]).await;
+    assert!(matches!(
+        reply,
+        WireResponse::ProtocolError(msg) if msg == "Tally has no method #1; it has 1"
     ));
 }

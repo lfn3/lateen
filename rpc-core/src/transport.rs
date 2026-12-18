@@ -1,9 +1,8 @@
 use crate::{
-    BoxFuture, CallError, WireResponse, codec,
+    BoxFuture, CallError, Format, WireResponse, codec,
     error::TransportError,
     frame::{RequestFrame, ResponseFrame},
 };
-use serde::{Serialize, de::DeserializeOwned};
 use std::{
     future::Future,
     pin::Pin,
@@ -13,54 +12,19 @@ use std::{
 /// A call to one of a service's methods: usually an enum with one variant per
 /// method, holding that method's argument.
 ///
-/// `#[rpc]` generates one, `XxxRequest`, with its reply type `XxxResponse`.
+/// `#[rpc]` generates one, `XxxRequest`, with its reply type `XxxResponse`,
+/// and implements [`CarryRequest`] for it, which says how its argument and
+/// reply are written in each format.
 ///
 /// # Writing one by hand
 ///
 /// ```rust
-/// use rpc_core::{BoxFuture, InMemoryTransport, Reply, ServiceDispatcher, ServiceRequest, Transport};
-/// use serde::{Deserialize, Serialize};
-///
-/// #[derive(Serialize, Deserialize)]
-/// enum GreeterRequest {
-///     Greet(String),
-/// }
-///
-/// #[derive(Serialize, Deserialize)]
-/// enum GreeterResponse {
-///     Greet(String),
-/// }
-///
-/// impl ServiceRequest for GreeterRequest {
-///     const SERVICE: &'static str = "Greeter";
-///     type Response = GreeterResponse;
-///
-///     fn method(&self) -> &'static str {
-///         match self {
-///             Self::Greet(_) => "greet",
-///         }
-///     }
-/// }
-///
-/// struct Greeter;
-///
-/// impl ServiceDispatcher for Greeter {
-///     type Request = GreeterRequest;
-///
-///     fn dispatch(&self, req: GreeterRequest) -> BoxFuture<'_, Reply<GreeterRequest>> {
-///         let reply: Reply<GreeterRequest> = Box::pin(async move {
-///             match req {
-///                 GreeterRequest::Greet(name) => GreeterResponse::Greet(format!("hello, {name}")),
-///             }
-///         });
-///         // Nothing to wait for before it runs.
-///         Box::pin(std::future::ready(reply))
-///     }
-/// }
+#[doc = include_str!("../tests/doc_support/greeter.rs")]
+/// use rpc_core::{Direct, InMemoryTransport, Transport};
 ///
 /// # #[tokio::main]
 /// # async fn main() {
-/// let transport = InMemoryTransport::builder().register(Greeter).build();
+/// let transport = InMemoryTransport::<Direct>::builder().register(Greeter).build();
 /// let Ok(GreeterResponse::Greet(reply)) =
 ///     transport.call(GreeterRequest::Greet("ferris".into())).await
 /// else {
@@ -69,15 +33,81 @@ use std::{
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
-pub trait ServiceRequest: Serialize + DeserializeOwned + Send + 'static {
+pub trait ServiceRequest: Sized + Send + 'static {
     /// The service's name on the wire.
     const SERVICE: &'static str;
 
+    /// The names of the service's methods. A method is sent as its index in
+    /// this list.
+    const METHODS: &'static [&'static str];
+
     /// The service's reply to any of its requests.
-    type Response: Serialize + DeserializeOwned + 'static;
+    type Response: 'static;
+
+    /// The index in [`METHODS`](Self::METHODS) of the method this request
+    /// calls.
+    fn method_index(&self) -> u32;
 
     /// The name of the method this request calls, for messages and logs.
-    fn method(&self) -> &'static str;
+    fn method(&self) -> &'static str {
+        method_name::<Self>(self.method_index())
+    }
+}
+
+/// The name of method `index` of `R`, or `"?"` if it has none.
+pub(crate) fn method_name<R: ServiceRequest>(index: u32) -> &'static str {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| R::METHODS.get(i))
+        .copied()
+        .unwrap_or("?")
+}
+
+/// How a service's requests and replies are written in format `F`.
+///
+/// A frame carries one value: a request carries its method's argument, with
+/// the method's index in the frame's header, and a reply carries the
+/// handler's `Ok` value or its `Err`. The request and response enums are
+/// never encoded whole.
+///
+/// `#[rpc]` implements this for every format that carries the service's
+/// argument, result and error types (see [`Carry`](crate::Carry)). See [`ServiceRequest`]
+/// for an implementation written by hand.
+pub trait CarryRequest<F: Format>: ServiceRequest {
+    /// Writes this request's argument. A method without one writes `()`.
+    fn write_request(self) -> Result<F::Body, F::Error>;
+
+    /// Reads the argument of method `method` from `body`.
+    fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>>;
+
+    /// Writes the reply to method `method`: `Ok` holds the handler's `Ok`
+    /// value, or the whole value of a method that cannot fail, and `Err`
+    /// holds its error.
+    #[allow(clippy::type_complexity)]
+    fn write_reply(
+        method: u32,
+        reply: Self::Response,
+    ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>>;
+
+    /// Reads the reply to method `method`, as [`write_reply`](Self::write_reply)
+    /// wrote it.
+    fn read_reply(
+        method: u32,
+        reply: Result<F::Body, F::Body>,
+    ) -> Result<Self::Response, CarryError<F::Error>>;
+}
+
+/// Why a [`CarryRequest`] could not write or read a message.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CarryError<E> {
+    /// The service has no method with that index.
+    UnknownMethod,
+    /// The reply is not one the method gives: another method's, or an error
+    /// from a method that cannot fail.
+    WrongReply,
+    /// The format could not write or read the value.
+    Format(E),
 }
 
 /// Sends RPC calls, with or without a reply.
@@ -85,11 +115,15 @@ pub trait ServiceRequest: Serialize + DeserializeOwned + Send + 'static {
 /// Implementations are responsible for framing, routing, and (for TCP)
 /// multiplexing concurrent in-flight requests.
 pub trait Transport: Clone + Send + Sync + 'static {
+    /// How this transport writes messages. A service runs over it if its
+    /// requests [`CarryRequest`] this format.
+    type Format: Format;
+
     /// Sends `req` to its service and waits for the reply.
     ///
     /// The error is never `CallError::Service`: a handler's own error is part
     /// of the reply.
-    fn call<R: ServiceRequest>(
+    fn call<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
     ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send + '_;
@@ -97,7 +131,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
     /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
     /// means it was queued to be sent, not that it ran: the server drops one
     /// it cannot route. Waits while the transport's send queue is full.
-    fn fire_and_forget<R: ServiceRequest>(
+    fn fire_and_forget<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
@@ -108,16 +142,20 @@ pub trait Transport: Clone + Send + Sync + 'static {
     fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 }
 
-/// Sends requests already encoded with [`codec::encode_request`] to a named
-/// service, with replies still encoded.
+/// The body of a frame in format `F`: one encoded value.
+pub type Body<F> = <F as Format>::Body;
+
+/// Sends requests already encoded, each to a named service and method, with
+/// replies still encoded.
 ///
-/// Every `EncodedTransport` is a [`Transport`]: it encodes each request and
-/// sends it with [`call_encoded`](Self::call_encoded) or
+/// Every `EncodedTransport` is a [`Transport`]: it encodes each request's
+/// argument with [`codec::encode_request`] and sends it with
+/// [`call_encoded`](Self::call_encoded) or
 /// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
 /// call's reply with [`codec::decode_reply`]. Implement this, rather than
 /// `Transport`, to wrap a transport whose requests go over the wire, such as
 /// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
-/// send the same bytes more than once, which it cannot do with a request it
+/// send the same body more than once, which it cannot do with a request it
 /// was given by value.
 ///
 /// A call that fails with [`TransportError::ShuttingDown`], or is answered
@@ -125,23 +163,28 @@ pub trait Transport: Clone + Send + Sync + 'static {
 /// as [`TransportError::ConnectionClosed`], may come after the server
 /// received the call, so it may have run.
 ///
-/// The crate docs' [Wrapping a transport](crate#wrapping-a-transport)
-/// section has a wrapper that retries calls that did not run.
+/// The `rpc` crate docs' "Wrapping a transport" section has a wrapper that
+/// retries calls that did not run.
 pub trait EncodedTransport: Clone + Send + Sync + 'static {
-    /// Sends `payload` to `service` and waits for its reply, as
-    /// [`Transport::call`] does.
+    /// The format of the bodies this transport carries.
+    type Format: Format;
+
+    /// Sends `body` to method `method` of `service` and waits for its reply,
+    /// as [`Transport::call`] does.
     fn call_encoded(
         &self,
         service: &str,
-        payload: Vec<u8>,
-    ) -> impl Future<Output = Result<WireResponse, TransportError>> + Send;
+        method: u32,
+        body: Body<Self::Format>,
+    ) -> impl Future<Output = Result<WireResponse<Body<Self::Format>>, TransportError>> + Send;
 
-    /// Sends `payload` to `service` as a fire-and-forget request, as
-    /// [`Transport::fire_and_forget`] does.
+    /// Sends `body` to method `method` of `service` as a fire-and-forget
+    /// request, as [`Transport::fire_and_forget`] does.
     fn fire_and_forget_encoded(
         &self,
         service: &str,
-        payload: Vec<u8>,
+        method: u32,
+        body: Body<Self::Format>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Waits until every request queued before it has been sent, as
@@ -150,15 +193,27 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
 }
 
 impl<T: EncodedTransport> Transport for T {
-    async fn call<R: ServiceRequest>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        let payload = codec::encode_request(&req)?;
-        let wire = self.call_encoded(R::SERVICE, payload).await?;
-        codec::decode_reply(wire)
+    type Format = T::Format;
+
+    async fn call<R: CarryRequest<Self::Format>>(
+        &self,
+        req: R,
+    ) -> Result<R::Response, CallError<!>> {
+        let method = req.method_index();
+        let body = codec::encode_request(req)?;
+        let wire = self.call_encoded(R::SERVICE, method, body).await?;
+        codec::decode_reply::<T::Format, R>(method, wire)
     }
 
-    async fn fire_and_forget<R: ServiceRequest>(&self, req: R) -> Result<(), TransportError> {
-        let payload = postcard::to_allocvec(&req)?;
-        self.fire_and_forget_encoded(R::SERVICE, payload).await
+    async fn fire_and_forget<R: CarryRequest<Self::Format>>(
+        &self,
+        req: R,
+    ) -> Result<(), TransportError> {
+        let method = req.method_index();
+        let body = req
+            .write_request()
+            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        self.fire_and_forget_encoded(R::SERVICE, method, body).await
     }
 
     async fn flush(&self) -> Result<(), TransportError> {
@@ -166,17 +221,20 @@ impl<T: EncodedTransport> Transport for T {
     }
 }
 
-/// Serializes and sends a single [`RequestFrame`] over some underlying channel.
+/// Sends a single [`RequestFrame`] over some underlying channel.
 ///
 /// Implementations handle framing and I/O; the correlation/multiplexing layer
 /// lives in [`MultiplexedTransport`](crate::mux::MultiplexedTransport).
 pub trait RpcSink: Send + Sync + 'static {
+    /// The format of the bodies this sink sends.
+    type Format: Format;
+
     /// Sends one frame. Returns once it is written, or at least once there is
     /// room for it, so a caller sending in a loop keeps to the connection's
     /// pace.
     fn send(
         &self,
-        frame: RequestFrame,
+        frame: RequestFrame<Body<Self::Format>>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 
     /// Waits until every frame sent before it has been written. A sink whose
@@ -195,7 +253,7 @@ pub trait RpcSink: Send + Sync + 'static {
     fn close(&self) {}
 }
 
-/// Receives and deserializes a single [`ResponseFrame`] from some underlying channel.
+/// Receives a single [`ResponseFrame`] from some underlying channel.
 ///
 /// Only the driver of a
 /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
@@ -205,7 +263,12 @@ pub trait RpcSink: Send + Sync + 'static {
 /// [`TransportError::UndecodableResponse`] if its call id can still be read:
 /// only that call fails. Any other error ends the connection.
 pub trait RpcSource: Send + 'static {
-    fn recv(&mut self) -> impl Future<Output = Result<ResponseFrame, TransportError>> + Send + '_;
+    /// The format of the bodies this source receives.
+    type Format: Format;
+
+    fn recv(
+        &mut self,
+    ) -> impl Future<Output = Result<ResponseFrame<Body<Self::Format>>, TransportError>> + Send + '_;
 }
 
 /// Answers the requests of one service.
@@ -240,61 +303,47 @@ pub type Response<R> = <R as ServiceRequest>::Response;
 pub type Reply<R> = BoxFuture<'static, Response<R>>;
 
 /// A request that has been decoded, ready to admit.
-pub(crate) struct Decoded<'a> {
+pub(crate) struct Decoded<'a, B> {
     pub method: &'static str,
     /// Admits the request, yielding the future that runs it to its encoded
     /// reply.
-    pub admit: BoxFuture<'a, BoxFuture<'static, WireResponse>>,
+    pub admit: BoxFuture<'a, BoxFuture<'static, WireResponse<B>>>,
 }
 
 /// A [`ServiceDispatcher`] that takes and returns encoded messages, so
 /// dispatchers of different services can be stored together.
-pub(crate) trait ErasedDispatcher: Send + Sync + 'static {
-    /// Decodes `payload` as a request, or returns the reply saying it could
-    /// not.
-    fn dispatch(&self, payload: &[u8]) -> Result<Decoded<'_>, WireResponse>;
+pub(crate) trait ErasedDispatcher<F: Format>: Send + Sync + 'static {
+    /// Decodes `body` as the argument of method `method`, or returns the
+    /// reply saying it could not.
+    #[allow(clippy::type_complexity)]
+    fn dispatch(
+        &self,
+        method: u32,
+        body: F::Body,
+    ) -> Result<Decoded<'_, F::Body>, WireResponse<F::Body>>;
 }
 
-impl<D: ServiceDispatcher> ErasedDispatcher for D {
-    fn dispatch(&self, payload: &[u8]) -> Result<Decoded<'_>, WireResponse> {
-        let req: D::Request = codec::decode_whole(payload)
-            .map_err(|e| WireResponse::ProtocolError(undecodable::<D::Request>(payload, e)))?;
-        let method = req.method();
-        let admit = Box::pin(EncodedAdmit {
+impl<F: Format, D: ServiceDispatcher> ErasedDispatcher<F> for D
+where
+    D::Request: CarryRequest<F>,
+{
+    fn dispatch(
+        &self,
+        method: u32,
+        body: F::Body,
+    ) -> Result<Decoded<'_, F::Body>, WireResponse<F::Body>> {
+        let req = codec::decode_request::<F, D::Request>(method, body)?;
+        let admit = Box::pin(EncodedAdmit::<D, F> {
             dispatcher: self,
+            method,
             req: Some(req),
             admitting: None,
+            format: std::marker::PhantomData,
         });
-        Ok(Decoded { method, admit })
-    }
-}
-
-/// Says why `payload` is not a request of type `R`.
-fn undecodable<R: ServiceRequest>(payload: &[u8], e: codec::Undecodable) -> String {
-    let service = R::SERVICE;
-    let e = match e {
-        codec::Undecodable::Invalid(e) => e,
-        codec::Undecodable::LeftOver(n) => {
-            return format!("could not decode a request for {service}: {n} bytes left over");
-        }
-    };
-    // Postcard drops serde's own messages, so an unknown method and bad
-    // arguments fail alike. For an enum, the leading variant index tells them
-    // apart.
-    let (Some(variants), Ok((index, _))) = (
-        codec::enum_variants::<R>(),
-        postcard::take_from_bytes::<u32>(payload),
-    ) else {
-        return format!("could not decode a request for {service}: {e}");
-    };
-    match usize::try_from(index).ok().and_then(|i| variants.get(i)) {
-        Some(name) => {
-            format!("could not decode the arguments of {service} method #{index} ({name}): {e}")
-        }
-        None => format!(
-            "{service} has no method #{index}; it has {}",
-            variants.len()
-        ),
+        Ok(Decoded {
+            method: method_name::<D::Request>(method),
+            admit,
+        })
     }
 }
 
@@ -305,18 +354,23 @@ fn undecodable<R: ServiceRequest>(payload: &[u8], e: codec::Undecodable) -> Stri
 // reply. Holding it until this is dropped lets the server catch that panic
 // and keep the reply. Dispatching on the first poll means a panic in
 // `dispatch` itself is caught the same way, with the method known.
-struct EncodedAdmit<'a, D: ServiceDispatcher> {
+struct EncodedAdmit<'a, D: ServiceDispatcher, F> {
     dispatcher: &'a D,
+    method: u32,
     req: Option<D::Request>,
     admitting: Option<BoxFuture<'a, Reply<D::Request>>>,
+    format: std::marker::PhantomData<fn() -> F>,
 }
 
 // Nothing is pinned structurally: `req` is moved out, and the admitting
 // future is already boxed.
-impl<D: ServiceDispatcher> Unpin for EncodedAdmit<'_, D> {}
+impl<D: ServiceDispatcher, F> Unpin for EncodedAdmit<'_, D, F> {}
 
-impl<D: ServiceDispatcher> Future for EncodedAdmit<'_, D> {
-    type Output = BoxFuture<'static, WireResponse>;
+impl<D: ServiceDispatcher, F: Format> Future for EncodedAdmit<'_, D, F>
+where
+    D::Request: CarryRequest<F>,
+{
+    type Output = BoxFuture<'static, WireResponse<F::Body>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -327,27 +381,34 @@ impl<D: ServiceDispatcher> Future for EncodedAdmit<'_, D> {
         let Some(admitting) = &mut this.admitting else {
             panic!("EncodedAdmit polled after its dispatch panicked");
         };
-        admitting
-            .as_mut()
-            .poll(cx)
-            .map(|reply| -> BoxFuture<'static, WireResponse> {
-                Box::pin(EncodedReply::<D::Request>(reply))
+        let method = this.method;
+        admitting.as_mut().poll(cx).map(|reply| -> Self::Output {
+            Box::pin(EncodedReply::<D::Request, F> {
+                method,
+                reply,
+                format: std::marker::PhantomData,
             })
+        })
     }
 }
 
 /// Runs a reply and encodes it.
 // Not an `async` block, for the same reason as `EncodedAdmit`.
-struct EncodedReply<R: ServiceRequest>(Reply<R>);
+struct EncodedReply<R: ServiceRequest, F> {
+    method: u32,
+    reply: Reply<R>,
+    format: std::marker::PhantomData<fn() -> F>,
+}
 
-impl<R: ServiceRequest> Future for EncodedReply<R> {
-    type Output = WireResponse;
+impl<R: CarryRequest<F>, F: Format> Future for EncodedReply<R, F> {
+    type Output = WireResponse<F::Body>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<WireResponse> {
-        self.get_mut()
-            .0
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let method = this.method;
+        this.reply
             .as_mut()
             .poll(cx)
-            .map(|resp| codec::encode_reply(&resp))
+            .map(|resp| codec::encode_reply::<F, R>(method, resp))
     }
 }

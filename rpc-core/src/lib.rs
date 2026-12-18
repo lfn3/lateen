@@ -6,6 +6,7 @@ mod call;
 pub mod codec;
 pub mod dispatch;
 pub mod error;
+pub mod format;
 pub mod frame;
 pub mod framing;
 pub mod memory;
@@ -16,21 +17,17 @@ pub mod transport;
 
 pub use call::Call;
 pub use dispatch::Dispatchers;
-pub use error::{CallError, TransportError};
+pub use error::{BoxError, CallError, TransportError};
+pub use format::{Carry, Direct, Encodes, Format};
 pub use frame::WireResponse;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use server::{Listener, Server, Shutdown};
 pub use tcp::{TcpSink, TcpSource, TcpTransport, TcpTransportBuilder};
 pub use transport::{
-    EncodedTransport, Reply, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest,
-    Transport,
+    Body, CarryError, CarryRequest, EncodedTransport, Reply, Response, RpcSink, RpcSource,
+    ServiceDispatcher, ServiceRequest, Transport,
 };
-
-#[doc(hidden)]
-pub mod __private {
-    pub use serde;
-}
 
 /// Owned boxed future, returned by [`ServiceDispatcher::dispatch`].
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

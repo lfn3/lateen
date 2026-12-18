@@ -2,7 +2,7 @@
 //! method of the same name is visible where `#[rpc]` expands: one that `Arc`
 //! has itself, or one from a trait in scope that covers `Arc<H>`.
 
-use rpc::{InMemoryTransport, rpc};
+use rpc::{InMemoryTransport, Postcard, rpc};
 
 /// A helper trait with a blanket impl, so it also covers the dispatcher's
 /// `Arc<H>`. Its methods have the same names and types as `Named`'s.
@@ -46,7 +46,7 @@ impl Named for Handler {
 
 #[tokio::test]
 async fn dispatch_calls_the_handlers_own_methods() {
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(NamedDispatcher::new(Handler))
         .build();
     let client = NamedClient::new(transport);

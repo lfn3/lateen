@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rpc-core", "rpc-macros", "examples/*"]
+members = [".", "rpc-core", "rpc-serde", "rpc-macros", "examples/*"]
 resolver = "2"
 
 [workspace.package]
@@ -29,14 +29,19 @@ include = ["/src", "/tests", "/docs", "/README.md"]
 [lints]
 workspace = true
 
+[features]
+default = ["serde"]
+# The Postcard format, for messages that implement serde's traits.
+serde = ["dep:rpc-serde"]
+
 [dependencies]
 rpc-core = { path = "rpc-core", version = "0.1.0" }
 rpc-macros = { path = "rpc-macros", version = "0.1.0" }
+rpc-serde = { path = "rpc-serde", version = "0.1.0", optional = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 # test-util pauses time, so backoff tests don't sleep.
 tokio = { version = "1", features = ["full", "test-util"] }
 hegeltest = "0.54"
-postcard = { version = "1", features = ["alloc"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

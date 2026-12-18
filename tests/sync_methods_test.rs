@@ -1,6 +1,6 @@
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
-use rpc::{CallError, InMemoryTransport, Server, TcpTransport, Transport, rpc};
+use rpc::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, Transport, rpc};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Between them, these methods cover every kind of call `#[rpc]` accepts:
@@ -72,7 +72,7 @@ fn assert_result(got: Result<u32, CallError<String>>, want: Result<u32, &str>) {
 }
 
 /// Runs `ops` through `client` and checks each reply against a plain `u32`.
-async fn run<T: Transport>(client: CounterClient<T>, ops: Vec<Op>) {
+async fn run<T: Transport<Format = Postcard>>(client: CounterClient<T>, ops: Vec<Op>) {
     let mut value = 0u32;
     for op in ops {
         match op {
@@ -104,7 +104,7 @@ async fn run<T: Transport>(client: CounterClient<T>, ops: Vec<Op>) {
 #[hegel::test]
 async fn calls_in_memory_match_model(tc: TestCase) {
     let ops = tc.draw(gs::vecs(gs::default::<Op>()).max_size(32));
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(CounterDispatcher::new(MemCounter::default()))
         .build();
     run(CounterClient::new(transport), ops).await;
@@ -116,10 +116,10 @@ async fn calls_over_tcp_match_model(tc: TestCase) {
     let ops = tc.draw(gs::vecs(gs::default::<Op>()).max_size(32));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(CounterDispatcher::new(MemCounter::default()));
+    let server = Server::<Postcard>::new().register(CounterDispatcher::new(MemCounter::default()));
     let server = tokio::spawn(server.serve_listener(listener));
 
-    let transport = TcpTransport::connect(addr).await.unwrap();
+    let transport = TcpTransport::<Postcard>::connect(addr).await.unwrap();
     run(CounterClient::new(transport), ops).await;
     server.abort();
 }

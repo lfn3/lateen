@@ -1,4 +1,4 @@
-use rpc::{CallError, Server, TcpTransport, rpc};
+use rpc::{CallError, Postcard, Server, TcpTransport, rpc};
 use std::time::Duration;
 use tokio::{
     io::BufStream,
@@ -40,14 +40,16 @@ impl Gate for WatchGate {
 async fn server_and_client_run_on_one_task() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(GateDispatcher::new(WatchGate(watch::Sender::new(0))));
+    let server =
+        Server::<Postcard>::new().register(GateDispatcher::new(WatchGate(watch::Sender::new(0))));
 
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         server.serve_connection(stream).await;
     };
 
-    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+    let (transport, driver) =
+        TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());
     let calls = async move {
         let client = GateClient::new(transport);
         match client.boom().await {
@@ -73,14 +75,16 @@ async fn server_and_client_run_on_one_task() {
 async fn serve_connection_flushes_a_buffered_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(GateDispatcher::new(WatchGate(watch::Sender::new(0))));
+    let server =
+        Server::<Postcard>::new().register(GateDispatcher::new(WatchGate(watch::Sender::new(0))));
 
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         server.serve_connection(BufStream::new(stream)).await;
     };
 
-    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+    let (transport, driver) =
+        TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());
     let calls = async move {
         let client = GateClient::new(transport);
         client.open(3).await.unwrap();

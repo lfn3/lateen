@@ -2,7 +2,8 @@
 //! one down without losing work.
 
 use rpc::{
-    CallError, Server, TcpTransport, TransportError, frame::RequestFrame, framing::write_frame, rpc,
+    CallError, CarryRequest, Postcard, Server, ServiceRequest, TcpTransport, TransportError,
+    frame::RequestFrame, framing::write_frame, rpc,
 };
 use std::{
     future::Future,
@@ -60,7 +61,7 @@ struct Connection {
     state: Arc<Gated>,
     /// The server's `serve_connection` future.
     serve: JoinHandle<()>,
-    client: JobClient<TcpTransport>,
+    client: JobClient<TcpTransport<Postcard>>,
     /// The client transport's driver.
     driver: JoinHandle<()>,
 }
@@ -72,13 +73,15 @@ async fn connect() -> Connection {
     let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
+    let server =
+        Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     let serve = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         server.serve_connection(stream).await;
     });
 
-    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+    let (transport, driver) =
+        TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());
     Connection {
         state,
         serve,
@@ -218,12 +221,13 @@ async fn dropping_serve_shuts_its_connections_down_gracefully() {
     let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
+    let server =
+        Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     let serve = tokio::spawn(async move {
         let _ = server.serve_listener(listener).await;
     });
 
-    let client = JobClient::new(TcpTransport::connect(addr).await.unwrap());
+    let client = JobClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
     let call = tokio::spawn({
         let client = client.clone();
         async move { client.run().await }
@@ -248,16 +252,18 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
     let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
+    let server =
+        Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     tokio::spawn(server.serve_listener(listener));
 
     let request = |id, req: JobRequest| {
         let frame = RequestFrame {
             id: Some(id),
             service: "Job".into(),
-            payload: postcard::to_allocvec(&req).unwrap(),
+            method: req.method_index(),
+            body: CarryRequest::<Postcard>::write_request(req).unwrap(),
         };
-        postcard::to_allocvec(&frame).unwrap()
+        frame.to_bytes().unwrap()
     };
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_frame(&mut stream, &request(1, JobRequest::Run))

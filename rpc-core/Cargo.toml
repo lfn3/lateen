@@ -11,8 +11,6 @@ workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-postcard = { version = "1", features = ["alloc"] }
-serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
