@@ -148,19 +148,104 @@ mod tests {
         assert_eq!(got, data);
     }
 
-    /// A length prefix over the limit is rejected as InvalidData after
-    /// reading only the prefix, without reading (or allocating for) a body.
+    /// Any prefix and body read as the prefix says, and no allocation
+    /// exceeds the limit beyond a few bytes for an error. A prefix over the
+    /// limit is rejected as InvalidData after reading only the prefix.
     #[tokio::test]
-    #[hegel::test]
-    async fn oversized_prefix_is_rejected(tc: TestCase) {
-        let max_len = tc.draw(gs::integers::<u32>().max_value(u32::MAX - 1));
-        let len = tc.draw(gs::integers::<u32>().min_value(max_len + 1));
-        let mut cursor = std::io::Cursor::new(len.to_be_bytes().to_vec());
-        let err = read_frame_with_limit(&mut cursor, max_len as usize)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(cursor.position(), 4);
+    #[hegel::test(test_cases = 500)]
+    async fn arbitrary_input_reads_within_the_limit(tc: TestCase) {
+        let max_len = match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => tc.draw(gs::integers::<usize>().max_value(64)),
+            1 => usize::try_from(tc.draw(gs::integers::<u32>())).unwrap(),
+            _ => tc.draw(gs::integers::<usize>()),
+        };
+        let prefix = if tc.draw(gs::booleans()) {
+            tc.draw(gs::integers::<u32>().max_value(64))
+        } else {
+            tc.draw(gs::integers::<u32>())
+        };
+        let len = usize::try_from(prefix).unwrap();
+        // A frame within a large limit may rightly be large; keep it small.
+        tc.assume(len <= 4096 || len > max_len);
+        let mut input = prefix.to_be_bytes().to_vec();
+        input.extend(tc.draw(gs::binary().max_size(80)));
+        if tc.draw(gs::weighted_booleans(0.2)) {
+            input.truncate(tc.draw(gs::integers::<usize>().max_value(4)));
+        }
+
+        let mut cursor = std::io::Cursor::new(input.clone());
+        peak::start();
+        let read = read_frame_with_limit(&mut cursor, max_len).await;
+        let peak = peak::stop();
+        assert!(peak <= max_len.max(256), "allocated {peak} bytes");
+
+        if input.len() < 4 {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        } else if len > max_len {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(cursor.position(), 4);
+        } else if input.len() - 4 < len {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        } else {
+            assert_eq!(read.unwrap(), input[4..4 + len]);
+            assert_eq!(cursor.position(), u64::try_from(4 + len).unwrap());
+        }
+    }
+
+    /// Records the largest allocation this thread makes between `start` and
+    /// `stop`.
+    mod peak {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Tracking;
+
+        #[global_allocator]
+        static ALLOCATOR: Tracking = Tracking;
+
+        thread_local! {
+            static PEAK: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+
+        pub fn start() {
+            PEAK.set(Some(0));
+        }
+
+        pub fn stop() -> usize {
+            PEAK.replace(None).unwrap_or(0)
+        }
+
+        fn record(size: usize) {
+            // Fails only while the thread is torn down, when nothing is
+            // tracked.
+            let _ = PEAK.try_with(|peak| {
+                if let Some(most) = peak.get() {
+                    peak.set(Some(most.max(size)));
+                }
+            });
+        }
+
+        // SAFETY: every call goes to `System` unchanged.
+        unsafe impl GlobalAlloc for Tracking {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                record(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                record(layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                record(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
     }
 
     /// The default limit rejects a maximal `FF FF FF FF` prefix instead of
