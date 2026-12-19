@@ -33,7 +33,7 @@ impl Format for Postcard {
 
     fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, PostcardError> {
         let mut body = Vec::new();
-        value.write(&mut body)?;
+        T::write(value, &mut body)?;
         Ok(body)
     }
 

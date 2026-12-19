@@ -52,16 +52,19 @@ pub trait Encodes<T>: Format {
 /// Every type `F` [`Encodes`] implements this. A client of a portable
 /// service needs each of its types to carry the transport's format.
 pub trait Carry<F: Format>: Sized {
-    /// Writes `self` to `out`.
-    fn write(self, out: F::Outgoing<'_>) -> Result<(), F::Error>;
+    /// Writes `value` to `out`.
+    // No `self` receiver: this is implemented for nearly every type, so a
+    // method would shadow other `write` methods (`RwLock::write`, say)
+    // wherever `Carry` is in scope.
+    fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error>;
 
     /// Reads a value from `msg`.
     fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error>;
 }
 
 impl<T, F: Encodes<T>> Carry<F> for T {
-    fn write(self, out: F::Outgoing<'_>) -> Result<(), F::Error> {
-        F::write(self, out)
+    fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error> {
+        F::write(value, out)
     }
 
     fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error> {
@@ -100,7 +103,7 @@ impl Format for Direct {
 
     fn encode<T: Carry<Self>>(value: T) -> Result<Self::Body, WrongType> {
         let mut body: Self::Body = Box::new(());
-        value.write(&mut body)?;
+        T::write(value, &mut body)?;
         Ok(body)
     }
 
@@ -135,7 +138,7 @@ impl Format for Bytes {
 
     fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, std::io::Error> {
         let mut body = Vec::new();
-        value.write(&mut body)?;
+        T::write(value, &mut body)?;
         Ok(body)
     }
 
@@ -171,6 +174,25 @@ mod tests {
         let body = Direct::encode(7u32).unwrap();
         let err = Direct::decode::<String>(body).unwrap_err();
         assert!(err.to_string().contains("String"), "got {err}");
+    }
+
+    /// `Carry` is in scope here (`use super::*`), and other `write` methods
+    /// still resolve to their own.
+    #[test]
+    fn carry_shadows_no_write_methods() {
+        let lock = std::sync::RwLock::new(1);
+        *lock.write().unwrap() = 2;
+        let mut out = Vec::new();
+        std::io::Write::write_all(&mut out, b"x").unwrap();
+        let mut buf = Vec::new();
+        {
+            use std::io::Write as _;
+            assert_eq!(buf.write(b"y").unwrap(), 1);
+        }
+        assert_eq!(
+            (*lock.read().unwrap(), out, buf),
+            (2, b"x".to_vec(), b"y".to_vec())
+        );
     }
 
     /// Values that can't leave the process, such as channels, are fine.
