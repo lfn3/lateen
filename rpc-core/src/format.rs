@@ -3,7 +3,7 @@
 //! Each transport uses one [`Format`], and a service runs over it if its
 //! message types [`Carry`] that format. Messages themselves name no format.
 
-use std::{any::Any, fmt};
+use std::{any::Any, convert::Infallible, fmt, marker::PhantomData};
 
 /// A way of writing messages into frame bodies and reading them back.
 ///
@@ -137,19 +137,24 @@ impl<T: Send + 'static> Encodes<T> for Direct {
 /// Values are in the machine's byte order and alignment, and transports
 /// don't yet check that peers agree on them: use it only between peers built
 /// for the same target architecture.
-pub enum Flat {}
+///
+/// Reading refuses messages past the [read limits](crate::flat::ReadLimits)
+/// of `L`, the [defaults](crate::flat::DefaultLimits) unless given another
+/// [`Limits`](crate::flat::Limits) type: `InMemoryTransport::<Flat<Deep>>`.
+pub struct Flat<L = crate::flat::DefaultLimits>(Infallible, PhantomData<fn() -> L>);
 
 /// Messages that are [`Fixed`](crate::flat::Fixed): no variable-size data,
 /// and a size known at compile time. Use it in place of [`Flat`] to require
 /// that every message is fixed-size; a message's bytes are the same in both.
 ///
 /// Like [`Flat`], use it only between peers built for the same target
-/// architecture.
+/// architecture. It has no [read limits](crate::flat::ReadLimits): a
+/// fixed-size message holds no lists or boxes.
 pub enum Fixed {}
 
 macro_rules! flat_format {
-    ($format:ty) => {
-        impl Format for $format {
+    ($format:ty $(, $l:ident)?) => {
+        impl$(<$l: crate::flat::Limits>)? Format for $format {
             type Incoming<'a> = &'a [u8];
             type Outgoing<'a> = &'a mut Vec<u8>;
             type Error = crate::flat::FlatError;
@@ -168,18 +173,18 @@ macro_rules! flat_format {
     };
 }
 
-flat_format!(Flat);
+flat_format!(Flat<L>, L);
 flat_format!(Fixed);
 
 // Owned values only until frames can lend their bytes to a handler.
-impl<T: for<'a> crate::flat::Flat<'a>> Encodes<T> for Flat {
+impl<L: crate::flat::Limits, T: for<'a> crate::flat::Flat<'a>> Encodes<T> for Flat<L> {
     fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
         *out = crate::flat::to_vec(&value)?;
         Ok(())
     }
 
     fn read(msg: &[u8]) -> Result<T, crate::flat::FlatError> {
-        crate::flat::read(msg, &crate::flat::Scratch::new())
+        crate::flat::read_with(msg, &crate::flat::Scratch::new(), L::LIMITS)
     }
 }
 

@@ -32,9 +32,11 @@
 //! without an error. Use the flat layout only between peers built for the
 //! same target architecture.
 //!
-//! Reading refuses values nested more than 128 deep (lists and boxes within
+//! Reading refuses values nested deeper than a limit (lists and boxes within
 //! one another), and lists of items that take no bytes, such as `()`, longer
-//! than 65,536 items or the message's length in bytes.
+//! than a limit or the message's length in bytes. [`ReadLimits`] holds the
+//! limits; [`read_with`] and [`Reader::with_limits`] take them, and the
+//! formats take them as a type that implements [`Limits`].
 
 #[doc(hidden)]
 pub mod fixed;
@@ -120,10 +122,12 @@ pub enum FlatError {
     /// A string or list is longer than a `u32` can count.
     TooLong(usize),
     /// A list of items that take no bytes claims more items than the reader
-    /// accepts: at most 65,536, or as many as the message has bytes.
+    /// accepts: [`ReadLimits::empty_items`], or as many as the message has
+    /// bytes if that is more.
     TooMany(usize),
-    /// Values are nested more than 128 deep, as lists or boxes in one another.
-    TooDeep,
+    /// Values are nested, as lists or boxes in one another, deeper than this
+    /// limit ([`ReadLimits::depth`]).
+    TooDeep(usize),
     /// The value wrote more bytes than it measured, so it doesn't fit the
     /// buffer sized for it.
     Overrun,
@@ -145,7 +149,7 @@ impl fmt::Display for FlatError {
             Self::NotUtf8 => f.write_str("a string is not UTF-8"),
             Self::TooLong(n) => write!(f, "{n} items are too many for a u32 length"),
             Self::TooMany(n) => write!(f, "a list of {n} items that take no bytes is too long"),
-            Self::TooDeep => write!(f, "values are nested more than {MAX_DEPTH} deep"),
+            Self::TooDeep(depth) => write!(f, "values are nested more than {depth} deep"),
             Self::Overrun => f.write_str("the value wrote more bytes than it measured"),
         }
     }
@@ -214,24 +218,81 @@ pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     scratch: &'a Scratch,
+    limits: ReadLimits,
     depth: usize,
 }
 
-// Reading recurses once per level, so an untrusted message could otherwise
-// nest deep enough to overflow the stack.
-const MAX_DEPTH: usize = 128;
+/// How much of an untrusted message reading accepts before refusing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadLimits {
+    /// How deep values may nest, as lists or boxes in one another.
+    // Reading recurses once per level, so this bounds the stack it uses.
+    pub depth: usize,
+    /// How many items a list of items that take no bytes, such as `()`, may
+    /// have, unless the message has more bytes than this.
+    // The message's length can't bound the work of reading such a list.
+    pub empty_items: usize,
+}
 
-// Items that take no bytes can't be bounded by the message's length alone.
-const MAX_EMPTY_ITEMS: usize = 1 << 16;
+impl ReadLimits {
+    /// Nesting 128 deep, and 65,536 items that take no bytes.
+    pub const DEFAULT: Self = Self {
+        depth: 128,
+        empty_items: 1 << 16,
+    };
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The [`ReadLimits`] of a format, as a type, so a transport's format can
+/// carry them: `InMemoryTransport::<Flat<Deep>>`.
+///
+/// ```
+/// use rpc_core::flat::{Limits, ReadLimits};
+///
+/// enum Deep {}
+///
+/// impl Limits for Deep {
+///     const LIMITS: ReadLimits = ReadLimits {
+///         depth: 1024,
+///         ..ReadLimits::DEFAULT
+///     };
+/// }
+///
+/// let transport = rpc_core::InMemoryTransport::<rpc_core::Flat<Deep>>::builder().build();
+/// # let _ = transport;
+/// ```
+pub trait Limits: Send + Sync + 'static {
+    /// The limits.
+    const LIMITS: ReadLimits;
+}
+
+/// The limits of [`ReadLimits::DEFAULT`], which `Flat` and `Fixed` use
+/// unless given others.
+pub enum DefaultLimits {}
+
+impl Limits for DefaultLimits {
+    const LIMITS: ReadLimits = ReadLimits::DEFAULT;
+}
 
 impl<'a> Reader<'a> {
     /// A reader of `buf`, which builds lists of variable-size items in
-    /// `scratch`.
+    /// `scratch`, with the [default limits](ReadLimits::DEFAULT).
     pub fn new(buf: &'a [u8], scratch: &'a Scratch) -> Self {
+        Self::with_limits(buf, scratch, ReadLimits::DEFAULT)
+    }
+
+    /// A reader like [`new`](Self::new)'s, with `limits`.
+    pub fn with_limits(buf: &'a [u8], scratch: &'a Scratch, limits: ReadLimits) -> Self {
         Self {
             buf,
             pos: 0,
             scratch,
+            limits,
             depth: 0,
         }
     }
@@ -241,8 +302,8 @@ impl<'a> Reader<'a> {
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, FlatError>,
     ) -> Result<T, FlatError> {
-        if self.depth == MAX_DEPTH {
-            return Err(FlatError::TooDeep);
+        if self.depth >= self.limits.depth {
+            return Err(FlatError::TooDeep(self.limits.depth));
         }
         self.depth += 1;
         let value = read(self);
@@ -260,7 +321,7 @@ impl<'a> Reader<'a> {
     /// bytes, past the limit on such lists.
     // Then only the untrusted length bounds the work of reading the list.
     fn check_item(&self, n: usize, start: usize) -> Result<(), FlatError> {
-        if self.pos == start && n > self.buf.len().max(MAX_EMPTY_ITEMS) {
+        if self.pos == start && n > self.buf.len().max(self.limits.empty_items) {
             return Err(FlatError::TooMany(n));
         }
         Ok(())
@@ -344,9 +405,18 @@ pub fn to_vec<'a, T: Flat<'a>>(value: &T) -> Result<Vec<u8>, FlatError> {
 }
 
 /// Reads a `T` that takes all of `buf`, building any lists of variable-size
-/// items in `scratch`.
+/// items in `scratch`, with the [default limits](ReadLimits::DEFAULT).
 pub fn read<'a, T: Flat<'a>>(buf: &'a [u8], scratch: &'a Scratch) -> Result<T, FlatError> {
-    let mut r = Reader::new(buf, scratch);
+    read_with(buf, scratch, ReadLimits::DEFAULT)
+}
+
+/// Reads a `T` as [`read`] does, refusing messages past `limits`.
+pub fn read_with<'a, T: Flat<'a>>(
+    buf: &'a [u8],
+    scratch: &'a Scratch,
+    limits: ReadLimits,
+) -> Result<T, FlatError> {
+    let mut r = Reader::with_limits(buf, scratch, limits);
     let value = T::read(&mut r)?;
     match r.remaining() {
         0 => Ok(value),

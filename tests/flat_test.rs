@@ -3,7 +3,7 @@
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use rpc::flat::{self, FlatError, Scratch};
+use rpc::flat::{self, FlatError, ReadLimits, Scratch};
 use rpc::{CallError, Fixed, Flat, InMemoryTransport, Server, TcpTransport, Transport, rpc};
 use std::{
     borrow::Cow,
@@ -293,7 +293,7 @@ fn deeply_nested_messages_are_refused() {
     assert!(flat::read::<List>(&list_bytes(100), &scratch).is_ok());
     assert_eq!(
         flat::read::<List>(&list_bytes(200_000), &scratch),
-        Err(FlatError::TooDeep)
+        Err(FlatError::TooDeep(128))
     );
 }
 
@@ -321,6 +321,78 @@ fn long_lists_of_items_that_take_no_bytes_are_refused() {
         flat::read::<&[((),)]>(&huge, &scratch),
         Err(FlatError::TooMany(u32::MAX as usize))
     );
+}
+
+#[test]
+fn reads_take_other_limits() {
+    let scratch = Scratch::new();
+    let deep = ReadLimits {
+        depth: 300,
+        ..ReadLimits::DEFAULT
+    };
+    assert!(flat::read_with::<List>(&list_bytes(250), &scratch, deep).is_ok());
+    assert_eq!(
+        flat::read_with::<List>(&list_bytes(301), &scratch, deep),
+        Err(FlatError::TooDeep(300))
+    );
+
+    let few = ReadLimits {
+        empty_items: 5,
+        ..ReadLimits::DEFAULT
+    };
+    let bytes = flat::to_vec(&vec![(); 10]).unwrap();
+    assert_eq!(
+        flat::read_with::<Vec<()>>(&bytes, &scratch, few),
+        Err(FlatError::TooMany(10))
+    );
+}
+
+#[rpc]
+pub trait Lists {
+    async fn length(&self, list: List) -> u32;
+}
+
+struct Measure;
+
+impl Lists for Measure {
+    async fn length(&self, mut list: List) -> u32 {
+        let mut length = 0;
+        while let List::Cons(_, next) = list {
+            length += 1;
+            list = *next;
+        }
+        length
+    }
+}
+
+/// Limits that allow deeper messages than the defaults.
+enum Deep {}
+
+impl flat::Limits for Deep {
+    const LIMITS: ReadLimits = ReadLimits {
+        depth: 1024,
+        ..ReadLimits::DEFAULT
+    };
+}
+
+fn list(length: u32) -> List {
+    (0..length).fold(List::Nil, |next, item| List::Cons(item, Box::new(next)))
+}
+
+#[tokio::test]
+async fn a_transport_takes_its_limits_from_its_format() {
+    let deep = InMemoryTransport::<Flat<Deep>>::builder()
+        .register(ListsDispatcher::new(Measure))
+        .build();
+    assert_eq!(ListsClient::new(deep).length(list(200)).await.unwrap(), 200);
+
+    let default = InMemoryTransport::<Flat>::builder()
+        .register(ListsDispatcher::new(Measure))
+        .build();
+    assert!(matches!(
+        ListsClient::new(default).length(list(200)).await,
+        Err(CallError::Protocol(_))
+    ));
 }
 
 // ── Services ──────────────────────────────────────────────────────────────────

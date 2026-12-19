@@ -114,7 +114,8 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   then the data.
 - A list of variable-size items is a count, then each item laid out the same
   way. Nesting is allowed, including `Option` and enums with data, but
-  reading refuses values nested more than 128 deep.
+  reading refuses values nested deeper than a limit (128 unless the format
+  is given other `Limits`).
 - Every receive buffer starts aligned (iceoryx2 payload alignment, Aeron's
   32-byte-aligned frames, an aligned TCP read buffer), so `&[u32]` and
   `&[Tick]` can be borrowed in place.
