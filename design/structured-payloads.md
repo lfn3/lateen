@@ -213,19 +213,26 @@ queues must be configured to block, not overwrite, or calls can be lost.
 
 ### Aeron
 
-Async handlers read in place: the subscriber position is not advanced past a
-fragment until its handler completes.
+Requests from one publisher (one image) are handled in order, each read in
+place: the subscriber position stays at a request until its handler
+completes. This is what Aeron supports; it removed image controlled peek and
+setting the position in 1.53.0.
 
-- Read ahead with the image's controlled peek, without consuming.
-- As handlers finish, set the image position to the start of the oldest
-  fragment still held (a low-water mark). Fragments can be handled out of
-  order but are released in order.
-- A slow handler holds back its whole stream until the publisher is
-  back-pressured. Past a threshold of held bytes, copy the oldest held message
-  out and advance.
-- Guards must not outlive the image: when a publisher goes away the client
-  unmaps the log buffer after a linger period, so held messages are copied
-  out or their handlers cancelled first.
+- One thread owns the subscription and its images and polls each image with a
+  controlled poll. Each request's handler starts with the request borrowed
+  and is polled once; if it finishes, the poll continues.
+- Otherwise the poll aborts at that request, which leaves the position at its
+  start, and that image is not polled again until the handler completes. The
+  next poll delivers the same request first and continues past it.
+- A slow handler back-pressures its own publisher; other images carry on. At
+  most one guard is held per image, so a client that pipelines calls on one
+  connection has them handled one at a time.
+- Messages longer than one frame (the publication's maximum payload length)
+  arrive in fragments and are reassembled, which copies.
+- A guard holds its image retained, which keeps the log buffer mapped after
+  the publisher goes away. Guards must end before the Aeron client closes.
+- Bindings: `rusteron-client`, over the C client; `rusteron-media-driver`
+  embeds a media driver for tests.
 
 ## Later: versioning
 
@@ -264,7 +271,7 @@ completes.
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
 2. **Flat and Fixed.** The derives and layout, borrowed message types,
    `Received` for replies, lent buffers, and the direct transport.
-3. **Transports.** iceoryx2, then Aeron with peek-ahead and the low-water mark.
+3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 
 ## Open questions
@@ -272,5 +279,3 @@ completes.
 - Do handlers reach their clients through a context argument or a
   task-local? Needed for the outbox; decide before the handler signatures
   settle.
-- Do the Rust Aeron bindings expose controlled peek and setting the image
-  position? The C client has both.
