@@ -24,6 +24,9 @@ Line links into Aeron point at that tag; the C sources bundled in
   and the fragment's memory stays mapped and unchanged until the position
   moves. So each image can hold its oldest unfinished message in place, but
   cannot read past it without copying.
+- **Decision: conform to Aeron.** Handlers for one image run in order, one at
+  a time, each reading its request in place while the position waits for it.
+  No read-ahead and no copy-out (see "In-order handling").
 - **Recommended binding: `rusteron-client`** (with `rusteron-media-driver` for
   tests). It wraps the current C client, is released weekly, exposes images,
   controlled poll, retained images, the counters reader and an RAII
@@ -247,23 +250,36 @@ Linux and macOS and that Windows builds are experimental. Being on 1.54, it
 has no peek either. Young (first release 2026-07-11) with little use; it adds
 C++ and `cxx` to the toolchain for no gain over rusteron here.
 
-## Gaps and options
+## In-order handling
 
-The design's per-image read-ahead cannot be had from any current binding. The
-options, cheapest first:
+Chosen approach, using only the public C API through `rusteron-client`:
 
-1. **Hold only the oldest message per image** (public API, no new C code).
-   Poll each image with `controlled_poll`. For each fragment, start its
-   handler and poll it once inline: if it finishes, `CONTINUE` (zero-copy, no
-   hold). If not, either return `ABORT` and stop polling that image until the
-   handler finishes (in place, position stays at the fragment), or copy the
-   message out and `CONTINUE`. When the held one finishes, the next poll
-   redelivers it first; skip it by position. The design's threshold rule
-   becomes: past a time or byte budget, copy the held message out and move on.
-   Concurrency across images (client sessions) is unaffected; one session that
-   pipelines several calls has at most one of them held in place at a time.
-   Work: in `rpc-aeron` only. `unsafe` is limited to the guard extending the
-   callback's borrow, justified by the facts under "Holding a fragment".
+- One thread owns the subscription and its retained images and polls each
+  image with `controlled_poll`.
+- For each fragment it starts the handler with the request borrowed in place
+  and polls the handler once. If it finishes, the fragment returns `CONTINUE`.
+- If not, the fragment returns `ABORT`: the position stays at its start, and
+  that image is not polled again until the handler finishes. The next poll
+  delivers the same fragment first; it returns `CONTINUE` and reading goes on.
+- A slow handler back-pressures its own publisher, as Aeron expects. Other
+  images (other client sessions) carry on independently.
+- At most one guard is held per image, so held guards are bounded by the
+  number of connected clients. A client that pipelines calls on one
+  connection has them handled one at a time.
+- Messages longer than one frame (`max_payload_length`, 1376 bytes by default)
+  arrive in fragments and are reassembled, which copies.
+- `unsafe` is limited to the guard extending the callback's borrow, justified
+  by the facts under "Holding a fragment". Guards end before the `Aeron`
+  client closes.
+
+## Alternatives considered
+
+The design's per-image read-ahead cannot be had from any current binding.
+These would bring back some of it; none is worth its cost:
+
+1. **Copy out past a budget.** As above, but copy a held message out after a
+   time or byte budget and keep reading. Lets one session's calls overlap at
+   the price of a copy and a policy to tune.
 2. **Emulate set-position** with the public API: write the subscriber position
    counter found through `subscriber_position_id` and the counters reader,
    with the same forward-only and term-end checks Aeron used. This is what the
@@ -298,13 +314,11 @@ buffer addresses, which the public C API does not expose.
   exposes everything the transport can still use: per-image controlled poll,
   retained images, available/unavailable image handlers, `try_claim` with
   `max_payload_length`, and raw FFI for anything missing.
-- **Revise the design's Aeron section** to option 1: hold at most the oldest
-  unfinished message per image in place, via `ABORT`; copy out past a budget;
-  zero-copy only for single-frame messages (up to `max_payload_length`, 1376
-  bytes by default). Keep retained images as the guard's anchor and require
-  guards to end before the client closes. Drop controlled peek and
-  set-position; upstream removed them as a footgun, and reinstating them
-  (option 3) costs a maintained C patch and our own safe layer.
+- **Revise the design's Aeron section** to "In-order handling": handlers for
+  one image run in order while holding the buffer, with no read-ahead and no
+  copy-out; zero-copy only for single-frame messages. Drop controlled peek and
+  set-position: upstream removed them as a footgun, and reinstating them
+  (alternative 3) costs a maintained C patch and our own safe layer.
 - Before committing to Aeron on Windows, build `rusteron-client` with MSVC
   locally: it is the one requirement nothing upstream tests.
 
@@ -313,5 +327,5 @@ buffer addresses, which the public C API does not expose.
 - `rusteron-client`, `libaeron-sys` and `aeron-rs` building on Windows.
 - `aeron-rs` working with a current (CnC 0.2.0) media driver.
 - Linking a custom Aeron `-sys` crate next to `rusteron-client`.
-- Option 1's behaviour under load; it follows from the C client and driver
+- In-order handling under load; it follows from the C client and driver
   sources cited, but has not been run.
