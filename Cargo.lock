@@ -367,10 +367,20 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "hegeltest",
- "libc",
- "postcard",
+ "rpc-core",
  "rpc-macros",
+ "rpc-serde",
  "serde",
+ "tokio",
+]
+
+[[package]]
+name = "rpc-core"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "hegeltest",
+ "libc",
  "thiserror",
  "tokio",
 ]
@@ -382,6 +392,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "rpc-serde"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "rpc-core",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

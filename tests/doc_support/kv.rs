@@ -13,22 +13,22 @@ include!(concat!(
 
 /// An in-memory transport serving a fresh `MemoryKv`, for examples that need
 /// to run a client without a network.
-pub fn in_memory_transport() -> rpc::InMemoryTransport {
-    rpc::InMemoryTransport::builder()
+pub fn in_memory_transport() -> rpc::InMemoryTransport<rpc::Postcard> {
+    rpc::InMemoryTransport::<rpc::Postcard>::builder()
         .register(KvStoreDispatcher::new(MemoryKv::default()))
         .build()
 }
 
-pub fn in_memory_client() -> KvStoreClient<rpc::InMemoryTransport> {
+pub fn in_memory_client() -> KvStoreClient<rpc::InMemoryTransport<rpc::Postcard>> {
     KvStoreClient::new(in_memory_transport())
 }
 
 /// A TCP transport connected to a server for a fresh `MemoryKv`, listening on
 /// a free local port.
-pub async fn tcp_transport() -> rpc::TcpTransport {
+pub async fn tcp_transport() -> rpc::TcpTransport<rpc::Postcard> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = rpc::Server::new().register(KvStoreDispatcher::new(MemoryKv::default()));
+    let server = rpc::Server::<rpc::Postcard>::new().register(KvStoreDispatcher::new(MemoryKv::default()));
     tokio::spawn(server.serve_listener(listener));
-    rpc::TcpTransport::connect(addr).await.unwrap()
+    rpc::TcpTransport::<rpc::Postcard>::connect(addr).await.unwrap()
 }

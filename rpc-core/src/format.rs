@@ -1,0 +1,207 @@
+//! Wire formats: how a message is written to and read from a frame body.
+//!
+//! Each transport uses one [`Format`], and a service runs over it if its
+//! message types [`Carry`] that format. Messages themselves name no format.
+
+use std::{any::Any, fmt};
+
+/// A way of writing messages into frame bodies and reading them back.
+///
+/// A transport and the server it talks to use the same format. Implement
+/// [`Encodes`] for each type the format can carry.
+pub trait Format: Sized + Send + Sync + 'static {
+    /// A received message, as the format reads it.
+    // A GAT, so a later format can borrow it from the transport's buffer.
+    type Incoming<'a>;
+
+    /// Where an outgoing message is written.
+    // A GAT, so a later format can write into a buffer the transport lends.
+    type Outgoing<'a>;
+
+    /// Why a message could not be written or read.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// One encoded message, owned: the body of a frame.
+    type Body: Send + 'static;
+
+    /// Writes `value` into a new body.
+    fn encode<T: Carry<Self>>(value: T) -> Result<Self::Body, Self::Error>;
+
+    /// Reads a `T` from `body`.
+    fn decode<T: Carry<Self>>(body: Self::Body) -> Result<T, Self::Error>;
+}
+
+/// A format that can carry values of type `T`.
+///
+/// Implement this, rather than [`Carry`], to teach a format a type: `Carry`
+/// follows from it.
+// `Carry` can't be implemented directly by a format's crate for every `T`
+// (`impl<T> Carry<Postcard> for T` breaks the orphan rule), so formats
+// implement this and `Carry` is blanket-implemented over it.
+pub trait Encodes<T>: Format {
+    /// Writes `value` to `out`.
+    fn write(value: T, out: Self::Outgoing<'_>) -> Result<(), Self::Error>;
+
+    /// Reads a value from `msg`.
+    fn read(msg: Self::Incoming<'_>) -> Result<T, Self::Error>;
+}
+
+/// A type that format `F` can carry: a method's argument, its result or its
+/// error.
+///
+/// Every type `F` [`Encodes`] implements this. A client of a portable
+/// service needs each of its types to carry the transport's format.
+pub trait Carry<F: Format>: Sized {
+    /// Writes `value` to `out`.
+    // No `self` receiver: this is implemented for nearly every type, so a
+    // method would shadow other `write` methods (`RwLock::write`, say)
+    // wherever `Carry` is in scope.
+    fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error>;
+
+    /// Reads a value from `msg`.
+    fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error>;
+}
+
+impl<T, F: Encodes<T>> Carry<F> for T {
+    fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error> {
+        F::write(value, out)
+    }
+
+    fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error> {
+        F::read(msg)
+    }
+}
+
+/// The format of in-process transports, which move values rather than
+/// encode them. It carries any `Send + 'static` type, so it suits local
+/// services (`#[rpc(local)]`) as well as portable ones, but no frame of it
+/// can leave the process.
+///
+/// Use it with [`InMemoryTransport`](crate::InMemoryTransport):
+/// `InMemoryTransport::<Direct>::builder()`.
+pub enum Direct {}
+
+/// A [`Direct`] body that held a value of another type than the one read.
+#[derive(Debug)]
+pub struct WrongType {
+    expected: &'static str,
+}
+
+impl fmt::Display for WrongType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the message was not a {}", self.expected)
+    }
+}
+
+impl std::error::Error for WrongType {}
+
+impl Format for Direct {
+    type Incoming<'a> = Box<dyn Any + Send>;
+    type Outgoing<'a> = &'a mut Box<dyn Any + Send>;
+    type Error = WrongType;
+    type Body = Box<dyn Any + Send>;
+
+    fn encode<T: Carry<Self>>(value: T) -> Result<Self::Body, WrongType> {
+        let mut body: Self::Body = Box::new(());
+        T::write(value, &mut body)?;
+        Ok(body)
+    }
+
+    fn decode<T: Carry<Self>>(body: Self::Body) -> Result<T, WrongType> {
+        T::read(body)
+    }
+}
+
+impl<T: Send + 'static> Encodes<T> for Direct {
+    fn write(value: T, out: &mut Box<dyn Any + Send>) -> Result<(), WrongType> {
+        *out = Box::new(value);
+        Ok(())
+    }
+
+    fn read(msg: Box<dyn Any + Send>) -> Result<T, WrongType> {
+        msg.downcast().map(|value| *value).map_err(|_| WrongType {
+            expected: std::any::type_name::<T>(),
+        })
+    }
+}
+
+/// A format for tests whose bodies are bytes, written as they are.
+#[cfg(test)]
+pub(crate) enum Bytes {}
+
+#[cfg(test)]
+impl Format for Bytes {
+    type Incoming<'a> = &'a [u8];
+    type Outgoing<'a> = &'a mut Vec<u8>;
+    type Error = std::io::Error;
+    type Body = Vec<u8>;
+
+    fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, std::io::Error> {
+        let mut body = Vec::new();
+        T::write(value, &mut body)?;
+        Ok(body)
+    }
+
+    fn decode<T: Carry<Self>>(body: Vec<u8>) -> Result<T, std::io::Error> {
+        T::read(&body)
+    }
+}
+
+#[cfg(test)]
+impl Encodes<Vec<u8>> for Bytes {
+    fn write(value: Vec<u8>, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
+        out.extend(value);
+        Ok(())
+    }
+
+    fn read(msg: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        Ok(msg.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_moves_values() {
+        let body = Direct::encode(String::from("moved")).unwrap();
+        assert_eq!(Direct::decode::<String>(body).unwrap(), "moved");
+    }
+
+    #[test]
+    fn direct_refuses_another_type() {
+        let body = Direct::encode(7u32).unwrap();
+        let err = Direct::decode::<String>(body).unwrap_err();
+        assert!(err.to_string().contains("String"), "got {err}");
+    }
+
+    /// `Carry` is in scope here (`use super::*`), and other `write` methods
+    /// still resolve to their own.
+    #[test]
+    fn carry_shadows_no_write_methods() {
+        let lock = std::sync::RwLock::new(1);
+        *lock.write().unwrap() = 2;
+        let mut out = Vec::new();
+        std::io::Write::write_all(&mut out, b"x").unwrap();
+        let mut buf = Vec::new();
+        {
+            use std::io::Write as _;
+            assert_eq!(buf.write(b"y").unwrap(), 1);
+        }
+        assert_eq!(
+            (*lock.read().unwrap(), out, buf),
+            (2, b"x".to_vec(), b"y".to_vec())
+        );
+    }
+
+    /// Values that can't leave the process, such as channels, are fine.
+    #[test]
+    fn direct_carries_non_data_types() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let body = Direct::encode(tx).unwrap();
+        let tx: std::sync::mpsc::Sender<u8> = Direct::decode(body).unwrap();
+        tx.send(1).unwrap();
+        assert_eq!(rx.recv().unwrap(), 1);
+    }
+}

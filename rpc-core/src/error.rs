@@ -1,4 +1,8 @@
+use crate::frame::CallId;
 use thiserror::Error;
+
+/// Any error, boxed: what a [`Format`](crate::Format) or a frame reports.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 // Variants that wrap another error leave its message out of their own
 // `Display` and expose it through `source()` instead, so reporters that walk
@@ -9,15 +13,16 @@ use thiserror::Error;
 pub enum TransportError {
     #[error("IO error")]
     Io(#[from] std::io::Error),
+    /// A request could not be encoded, or a frame would not decode.
     #[error("serialization error")]
-    Serialization(#[from] postcard::Error),
-    /// The reply to call `id` arrived but would not decode. Other calls on the
-    /// connection are unaffected.
+    Serialization(#[source] BoxError),
+    /// A batch holding the replies to `calls` arrived but would not decode.
+    /// Other calls on the connection are unaffected.
     #[error("undecodable response")]
     UndecodableResponse {
-        id: u32,
+        calls: Vec<CallId>,
         #[source]
-        source: postcard::Error,
+        source: BoxError,
     },
     #[error("connection closed")]
     ConnectionClosed,
@@ -40,8 +45,9 @@ pub enum TransportError {
 pub enum CallError<E> {
     /// The underlying transport failed.
     Transport(TransportError),
-    /// Postcard could not serialize or deserialize a value.
-    Serialization(postcard::Error),
+    /// The transport's format could not write the argument or read the
+    /// reply.
+    Serialization(BoxError),
     /// The handler returned `Err(E)`.
     Service(E),
     /// The server reported a protocol-level failure (unknown method, etc.), or
@@ -65,7 +71,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for CallError<E> 
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(e) => Some(e),
-            Self::Serialization(e) => Some(e),
+            Self::Serialization(e) => Some(&**e),
             _ => None,
         }
     }
@@ -92,12 +98,12 @@ impl<E> From<TransportError> for CallError<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error as _;
+    use std::{error::Error as _, io};
 
     type E = CallError<String>;
 
-    fn postcard_error() -> postcard::Error {
-        postcard::from_bytes::<String>(&[]).unwrap_err()
+    fn format_error() -> BoxError {
+        Box::new(io::Error::other("bad bytes"))
     }
 
     fn io_error() -> std::io::Error {
@@ -111,7 +117,7 @@ mod tests {
         let transport: E = CallError::Transport(TransportError::ConnectionClosed);
         assert_eq!(transport.to_string(), "transport error");
 
-        let ser: E = CallError::Serialization(postcard_error());
+        let ser: E = CallError::Serialization(format_error());
         assert_eq!(ser.to_string(), "serialization error");
 
         let service: E = CallError::Service("nope".into());
@@ -126,7 +132,7 @@ mod tests {
     fn transport_error_display_omits_wrapped_message() {
         assert_eq!(TransportError::Io(io_error()).to_string(), "IO error");
         assert_eq!(
-            TransportError::Serialization(postcard_error()).to_string(),
+            TransportError::Serialization(format_error()).to_string(),
             "serialization error"
         );
         assert_eq!(
@@ -147,23 +153,22 @@ mod tests {
     /// contains the message of anything below it.
     #[test]
     fn source_chain_does_not_repeat_messages() {
-        let postcard_msg = postcard_error().to_string();
         let cases: Vec<(E, Vec<&str>)> = vec![
             (
                 CallError::Transport(TransportError::Io(io_error())),
                 vec!["transport error", "IO error", "unexpected end of file"],
             ),
             (
-                CallError::Transport(TransportError::Serialization(postcard_error())),
-                vec!["transport error", "serialization error", &postcard_msg],
+                CallError::Transport(TransportError::Serialization(format_error())),
+                vec!["transport error", "serialization error", "bad bytes"],
             ),
             (
                 CallError::Transport(TransportError::ConnectionClosed),
                 vec!["transport error", "connection closed"],
             ),
             (
-                CallError::Serialization(postcard_error()),
-                vec!["serialization error", &postcard_msg],
+                CallError::Serialization(format_error()),
+                vec!["serialization error", "bad bytes"],
             ),
         ];
 
@@ -190,7 +195,7 @@ mod tests {
             "channel send error"
         );
 
-        let ser: E = CallError::Serialization(postcard_error());
+        let ser: E = CallError::Serialization(format_error());
         assert!(ser.source().is_some());
 
         let service: E = CallError::Service("nope".into());

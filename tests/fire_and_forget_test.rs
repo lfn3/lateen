@@ -5,13 +5,12 @@ use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use rpc::{
-    CallError, InMemoryTransport, Server, Shutdown, TcpTransport, Transport, TransportError,
-    WireResponse,
-    frame::{RequestFrame, ResponseFrame},
+    CallError, CarryRequest, Format, InMemoryTransport, Postcard, Server, Shutdown, TcpTransport,
+    Transport, TransportError, WireResponse,
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
 };
-use serde::Serialize;
 use std::{future::IntoFuture, pin::pin, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -52,43 +51,65 @@ impl Notes for Forward {
     }
 }
 
-fn notes_server() -> (Server, mpsc::UnboundedReceiver<String>) {
+fn notes_server() -> (Server<Postcard>, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        Server::new().register(NotesDispatcher::new(Forward(tx))),
+        Server::<Postcard>::new().register(NotesDispatcher::new(Forward(tx))),
         rx,
     )
 }
 
-async fn serve(server: Server) -> std::net::SocketAddr {
+async fn serve(server: Server<Postcard>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(server.serve_listener(listener));
     addr
 }
 
-fn request(id: Option<u32>, service: &str, payload: Vec<u8>) -> Vec<u8> {
-    let frame = RequestFrame {
-        id,
+/// A request as a client lays it out: call `id`, or fire-and-forget.
+fn frame(id: Option<u64>, service: &str, method: u32, body: Vec<u8>) -> Vec<u8> {
+    let request = RequestItem {
+        call: id.map(|number| CallId { session: 1, number }),
         service: service.into(),
-        payload,
+        method,
+        body,
     };
-    postcard::to_allocvec(&frame).unwrap()
+    Batch::of(request).to_bytes().unwrap()
 }
 
-fn encode(req: &impl Serialize) -> Vec<u8> {
-    postcard::to_allocvec(req).unwrap()
+/// The frame a client sends for `req`.
+fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
+    let method = req.method_index();
+    frame(id, R::SERVICE, method, req.write_request().unwrap())
 }
 
-async fn read_response(stream: &mut TcpStream) -> ResponseFrame {
+/// The only item of the next batch the server sends.
+async fn read_output(stream: &mut TcpStream) -> OutputItem<Vec<u8>> {
     let raw = within(read_frame(stream)).await.unwrap();
-    postcard::from_bytes(&raw).unwrap()
+    let batch = Batch::<OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+    let [item] = <[_; 1]>::try_from(batch.items).unwrap();
+    item
+}
+
+async fn read_reply(stream: &mut TcpStream) -> ReplyItem<Vec<u8>> {
+    match read_output(stream).await {
+        OutputItem::Reply(reply) => reply,
+        other => panic!("expected a reply, got {other:?}"),
+    }
+}
+
+async fn read_going_away(stream: &mut TcpStream) {
+    let item = read_output(stream).await;
+    assert!(
+        matches!(item, OutputItem::Control(ControlItem::GoingAway)),
+        "got {item:?}"
+    );
 }
 
 #[tokio::test]
 async fn reaches_its_handler_in_memory() {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let transport = InMemoryTransport::builder()
+    let transport = InMemoryTransport::<Postcard>::builder()
         .register(NotesDispatcher::new(Forward(tx)))
         .build();
     let client = NotesClient::new(transport);
@@ -113,7 +134,11 @@ async fn reaches_its_handler_in_memory() {
 #[tokio::test]
 async fn reaches_its_handler_over_tcp() {
     let (server, mut rx) = notes_server();
-    let client = NotesClient::new(TcpTransport::connect(serve(server).await).await.unwrap());
+    let client = NotesClient::new(
+        TcpTransport::<Postcard>::connect(serve(server).await)
+            .await
+            .unwrap(),
+    );
 
     client.note("hello".into()).fire_and_forget().await.unwrap();
     assert_eq!(within(rx.recv()).await.unwrap(), "hello");
@@ -134,7 +159,7 @@ async fn reaches_its_handler_over_tcp() {
     assert_eq!(rx.try_recv().unwrap(), "now");
 }
 
-/// A fire-and-forget request gets no response frame, even from a method
+/// A fire-and-forget request gets no reply, even from a method
 /// that has a reply: the next frame the server writes answers the call sent
 /// after it.
 #[tokio::test]
@@ -142,22 +167,22 @@ async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
     let mut stream = TcpStream::connect(serve(server).await).await.unwrap();
 
-    let note = encode(&NotesRequest::Note("hi".into()));
+    let note = Postcard::encode(String::from("hi")).unwrap();
     for frame in [
-        request(None, "Notes", note.clone()),
-        request(None, "Notes", encode(&NotesRequest::Ping)),
+        request(None, NotesRequest::Note("hi".into())),
+        request(None, NotesRequest::Ping),
         // Ones the server cannot route are dropped too: an unknown service,
         // an unknown method, and arguments that don't decode.
-        request(None, "Nowhere", note),
-        request(None, "Notes", vec![9]),
-        request(None, "Notes", vec![0, 0xff]),
+        frame(None, "Nowhere", 0, note),
+        frame(None, "Notes", 9, vec![]),
+        frame(None, "Notes", 0, vec![0xff]),
     ] {
         write_frame(&mut stream, &frame).await.unwrap();
     }
-    let ping = request(Some(3), "Notes", encode(&NotesRequest::Ping));
+    let ping = request(Some(3), NotesRequest::Ping);
     write_frame(&mut stream, &ping).await.unwrap();
 
-    assert_eq!(read_response(&mut stream).await.id, 3);
+    assert_eq!(read_reply(&mut stream).await.call.number, 3);
     // Handlers run concurrently, so in any order. The call pings too.
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -170,7 +195,7 @@ async fn gets_no_response_over_tcp() {
 /// One to an unknown service is dropped in memory too.
 #[tokio::test]
 async fn unroutable_is_dropped_in_memory() {
-    let transport = InMemoryTransport::builder().build();
+    let transport = InMemoryTransport::<Postcard>::builder().build();
     transport
         .fire_and_forget(NotesRequest::Note("lost".into()))
         .await
@@ -189,7 +214,7 @@ async fn fails_after_the_connection_closes() {
         server.serve_connection(stream).await;
     });
 
-    let client = NotesClient::new(TcpTransport::connect(addr).await.unwrap());
+    let client = NotesClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
     assert_eq!(client.ping().await.unwrap(), 7);
 
     // Dropping the connection's future closes it. Until the client reads the
@@ -227,16 +252,15 @@ async fn runs_when_read_after_shutdown_starts() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
 
     shutdown.trigger();
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
+    read_going_away(&mut stream).await;
 
-    let note = request(None, "Notes", encode(&NotesRequest::Note("late".into())));
+    let note = request(None, NotesRequest::Note("late".into()));
     write_frame(&mut stream, &note).await.unwrap();
-    let ping = request(Some(5), "Notes", encode(&NotesRequest::Ping));
+    let ping = request(Some(5), NotesRequest::Ping);
     write_frame(&mut stream, &ping).await.unwrap();
 
-    let refusal = read_response(&mut stream).await;
-    assert_eq!(refusal.id, 5);
+    let refusal = read_reply(&mut stream).await;
+    assert_eq!(refusal.call.number, 5);
     assert!(
         matches!(refusal.payload, WireResponse::ShuttingDown),
         "got {:?}",
@@ -254,7 +278,7 @@ async fn flush_waits_until_written_over_tcp() {
     let stream = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
-    let (transport, driver) = TcpTransport::from_stream(stream);
+    let (transport, driver) = TcpTransport::<Postcard>::from_stream(stream);
     let client = NotesClient::new(transport.clone());
 
     client.note("hi".into()).fire_and_forget().await.unwrap();
@@ -277,7 +301,7 @@ async fn flush_succeeds_once_the_server_is_going_away() {
     let shutdown = Shutdown::new();
     let (server, mut rx) = notes_server();
     let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
-    let transport = TcpTransport::connect(addr).await.unwrap();
+    let transport = TcpTransport::<Postcard>::connect(addr).await.unwrap();
     let client = NotesClient::new(transport.clone());
 
     client
@@ -304,7 +328,7 @@ async fn flush_succeeds_once_the_server_is_going_away() {
 async fn waits_while_the_send_queue_is_full() {
     let (server, mut rx) = notes_server();
     let stream = TcpStream::connect(serve(server).await).await.unwrap();
-    let (transport, driver) = TcpTransport::builder()
+    let (transport, driver) = TcpTransport::<Postcard>::builder()
         .send_queue_bytes(1)
         .from_stream(stream);
     let client = NotesClient::new(transport.clone());
@@ -403,7 +427,10 @@ enum Via {
 /// Sends `ops` in order from one client, and returns the numbers sent. Each
 /// call also checks that every message sent before it, fire-and-forget ones
 /// included, was handled first.
-async fn run_in_order<T: Transport>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32> {
+async fn run_in_order<T: Transport<Format = Postcard>>(
+    client: InboxClient<T>,
+    ops: &[Op],
+) -> Vec<u32> {
     for (i, op) in ops.iter().enumerate() {
         match *op {
             Op::FireAndForget(n) => client.push(n).fire_and_forget().await.unwrap(),
@@ -424,16 +451,18 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
     let (mailbox, seen) = mailbox::start();
     let sent = match via {
         Via::InMemory => {
-            let transport = InMemoryTransport::builder().register(mailbox).build();
+            let transport = InMemoryTransport::<Postcard>::builder()
+                .register(mailbox)
+                .build();
             run_in_order(InboxClient::new(transport), &ops).await
         }
         Via::Serve => {
-            let addr = serve(Server::new().register(mailbox)).await;
-            let client = InboxClient::new(TcpTransport::connect(addr).await.unwrap());
+            let addr = serve(Server::<Postcard>::new().register(mailbox)).await;
+            let client = InboxClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
             within(run_in_order(client, &ops)).await
         }
         Via::ServeConnection => {
-            let server = Server::new().register(mailbox);
+            let server = Server::<Postcard>::new().register(mailbox);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let serving = async {
@@ -441,7 +470,7 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
                 server.serve_connection(stream).await;
             };
             let (transport, driver) =
-                TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+                TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());
             // Dropping the transport when done closes the connection.
             let calls = async move { run_in_order(InboxClient::new(transport), &ops).await };
             within(async { tokio::join!(serving, driver, calls).2 }).await
@@ -497,7 +526,11 @@ impl rpc::ServiceDispatcher for Gated {
 
 fn gated_server(
     admission_queue_bytes: usize,
-) -> (Server, watch::Sender<bool>, mpsc::UnboundedReceiver<u32>) {
+) -> (
+    Server<Postcard>,
+    watch::Sender<bool>,
+    mpsc::UnboundedReceiver<u32>,
+) {
     let (gate, gate_rx) = watch::channel(false);
     let (admitted_tx, admitted) = mpsc::unbounded_channel();
     let gated = Gated {
@@ -517,7 +550,9 @@ fn gated_server(
 #[tokio::test]
 async fn waiting_admission_holds_up_only_its_service() {
     let (server, gate, mut admitted) = gated_server(1024);
-    let transport = TcpTransport::connect(serve(server).await).await.unwrap();
+    let transport = TcpTransport::<Postcard>::connect(serve(server).await)
+        .await
+        .unwrap();
     let inbox = InboxClient::new(transport.clone());
     let notes = NotesClient::new(transport);
 
@@ -543,7 +578,9 @@ async fn full_admission_queue_stops_reading() {
 
 async fn full_admission_queue_stops_reading_with(admission_queue_bytes: usize) {
     let (server, gate, _admitted) = gated_server(admission_queue_bytes);
-    let transport = TcpTransport::connect(serve(server).await).await.unwrap();
+    let transport = TcpTransport::<Postcard>::connect(serve(server).await)
+        .await
+        .unwrap();
     let inbox = InboxClient::new(transport.clone());
     let notes = NotesClient::new(transport);
 

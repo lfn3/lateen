@@ -1,0 +1,24 @@
+[package]
+name = "rpc-core"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "The traits, frames and transports of the rpc crate, independent of any wire format."
+repository = "https://github.com/lfn3/rust-messaging"
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Accept-error codes with no stable io::ErrorKind. Already a dependency of tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# test-util pauses time, so backoff tests don't sleep.
+tokio = { version = "1", features = ["full", "test-util"] }
+hegeltest = "0.54"

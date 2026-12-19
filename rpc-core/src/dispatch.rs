@@ -1,6 +1,6 @@
 use crate::{
-    BoxFuture, WireResponse,
-    transport::{Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
+    BoxFuture, Format, WireResponse,
+    transport::{CarryRequest, Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
 };
 use std::{
     any::Any,
@@ -10,84 +10,67 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Registered [`ServiceDispatcher`]s, answering encoded requests by service
-/// name.
+/// Registered [`ServiceDispatcher`]s, answering requests encoded in format
+/// `F` by service name.
 ///
 /// [`Server`](crate::Server) and [`InMemoryTransport`](crate::InMemoryTransport)
 /// hold one each. Use one directly to serve requests over a channel of your
-/// own: pass each request's service name and payload to
+/// own: pass each request's service name, method index and body to
 /// [`admit`](Self::admit) or [`answer`](Self::answer), and send a call's
 /// [`WireResponse`] back to its caller.
 ///
 /// # Example
 ///
 /// ```rust
-/// use rpc::{BoxFuture, Dispatchers, Reply, ServiceDispatcher, ServiceRequest, WireResponse, codec};
-/// use serde::{Deserialize, Serialize};
-///
-/// #[derive(Serialize, Deserialize)]
-/// enum EchoRequest {
-///     Echo(String),
-/// }
-///
-/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
-/// enum EchoResponse {
-///     Echo(String),
-/// }
-///
-/// impl ServiceRequest for EchoRequest {
-///     const SERVICE: &'static str = "Echo";
-///     type Response = EchoResponse;
-///
-///     fn method(&self) -> &'static str {
-///         "echo"
-///     }
-/// }
-///
-/// struct Echo;
-///
-/// impl ServiceDispatcher for Echo {
-///     type Request = EchoRequest;
-///
-///     fn dispatch(&self, req: EchoRequest) -> BoxFuture<'_, Reply<EchoRequest>> {
-///         let EchoRequest::Echo(s) = req;
-///         let reply: Reply<EchoRequest> = Box::pin(async move { EchoResponse::Echo(s) });
-///         Box::pin(std::future::ready(reply))
-///     }
-/// }
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
+/// use rpc_core::{Direct, Dispatchers, WireResponse, codec};
 ///
 /// # #[tokio::main]
 /// # async fn main() {
-/// let dispatchers = Dispatchers::new().register(Echo);
+/// let dispatchers = Dispatchers::<Direct>::new().register(Greeter);
 ///
 /// // What a server reads from its channel...
-/// let payload = codec::encode_request(&EchoRequest::Echo("hi".into())).unwrap();
+/// let req = GreeterRequest::Greet("ferris".into());
+/// let method = req.method_index();
+/// let body = codec::encode_request::<Direct, _>(req).unwrap();
 /// // ...and what it sends back.
-/// let reply: WireResponse = dispatchers.answer("Echo", &payload).await;
+/// let reply: WireResponse<_> = dispatchers.answer("Greeter", method, body).await;
 ///
-/// let reply: EchoResponse = codec::decode_reply(reply).unwrap();
-/// assert_eq!(reply, EchoResponse::Echo("hi".into()));
+/// let GreeterResponse::Greet(reply) =
+///     codec::decode_reply::<Direct, GreeterRequest>(method, reply).unwrap();
+/// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
-#[derive(Default)]
-pub struct Dispatchers {
-    by_service: HashMap<String, Box<dyn ErasedDispatcher>>,
+pub struct Dispatchers<F: Format> {
+    by_service: HashMap<String, Box<dyn ErasedDispatcher<F>>>,
 }
 
-impl Dispatchers {
+impl<F: Format> Default for Dispatchers<F> {
+    fn default() -> Self {
+        Self {
+            by_service: HashMap::new(),
+        }
+    }
+}
+
+impl<F: Format> Dispatchers<F> {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds `dispatcher`, replacing any already registered for its service.
-    pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
+    pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
+    where
+        D::Request: CarryRequest<F>,
+    {
         self.by_service
             .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
         self
     }
 
-    /// Admits the request encoded in `payload` to `service`'s dispatcher, and
-    /// returns the future that runs it to its encoded reply.
+    /// Admits the request to method `method` of `service`, whose argument is
+    /// encoded in `body`, and returns the future that runs it to its encoded
+    /// reply.
     ///
     /// Dispatchers rely on a connection's requests to one service being
     /// admitted one at a time, in the order they were sent (see
@@ -96,32 +79,33 @@ impl Dispatchers {
     /// A fire-and-forget request runs the same way; drop its reply.
     ///
     /// Every failure is a [`WireResponse::ProtocolError`] for the caller: an
-    /// unknown service, a payload that does not decode, a reply that cannot
-    /// be encoded, or a panic in the dispatcher or its futures.
+    /// unknown service or method, a body that does not decode, a reply that
+    /// cannot be encoded, or a panic in the dispatcher or its futures.
     pub async fn admit(
         &self,
         service: &str,
-        payload: &[u8],
-    ) -> impl Future<Output = WireResponse> + Send + use<> {
-        let (method, reply) = self.admit_catching(service, payload).await;
+        method: u32,
+        body: F::Body,
+    ) -> impl Future<Output = WireResponse<F::Body>> + Send + use<F> {
+        let (name, reply) = self.admit_catching(service, method, body).await;
         let service = service.to_string();
         async move {
             // A panicking handler must still produce a reply, or its caller
             // waits forever.
             CatchUnwind(Some(reply))
                 .await
-                .unwrap_or_else(|_panic| panicked(&service, method))
+                .unwrap_or_else(|_panic| panicked(&service, name))
         }
     }
 
-    /// Admits the request encoded in `payload` and runs it, returning its
-    /// encoded reply: [`admit`](Self::admit) for a channel that handles one
-    /// request at a time.
-    pub async fn answer(&self, service: &str, payload: &[u8]) -> WireResponse {
-        self.admit(service, payload).await.await
+    /// Admits the request and runs it, returning its encoded reply:
+    /// [`admit`](Self::admit) for a channel that handles one request at a
+    /// time.
+    pub async fn answer(&self, service: &str, method: u32, body: F::Body) -> WireResponse<F::Body> {
+        self.admit(service, method, body).await.await
     }
 
-    pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher> {
+    pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher<F>> {
         self.by_service.get(service).map(|d| &**d)
     }
 
@@ -132,9 +116,13 @@ impl Dispatchers {
     async fn admit_catching(
         &self,
         service: &str,
-        payload: &[u8],
-    ) -> (Option<&'static str>, BoxFuture<'static, WireResponse>) {
-        let now = |response| -> BoxFuture<'static, WireResponse> {
+        method: u32,
+        body: F::Body,
+    ) -> (
+        Option<&'static str>,
+        BoxFuture<'static, WireResponse<F::Body>>,
+    ) {
+        let now = |response| -> BoxFuture<'static, WireResponse<F::Body>> {
             Box::pin(std::future::ready(response))
         };
         let Some(dispatcher) = self.get(service) else {
@@ -146,20 +134,19 @@ impl Dispatchers {
         // an `.await` in this function: if it were awaited here, a panic in its
         // `poll` would drop it while unwinding, and a second panic from its
         // destructor would abort the process.
-        match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(payload))) {
+        match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, body))) {
             Ok(Ok(Decoded { method, admit })) => match CatchUnwind(Some(admit)).await {
                 Ok(reply) => (Some(method), reply),
                 Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
             },
             Ok(Err(refusal)) => (None, now(refusal)),
-            // The request type's own `Deserialize`, or its `method`, panicked:
-            // no handler has run.
+            // Decoding the argument panicked: no handler has run.
             Err(_panic) => (None, now(panicked(service, None))),
         }
     }
 }
 
-fn panicked(service: &str, method: Option<&str>) -> WireResponse {
+fn panicked<B>(service: &str, method: Option<&str>) -> WireResponse<B> {
     WireResponse::ProtocolError(match method {
         Some(method) => format!("handler panicked: {service}.{method}"),
         None => format!("decoding a request for {service} panicked"),

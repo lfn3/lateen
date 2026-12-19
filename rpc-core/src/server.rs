@@ -1,8 +1,8 @@
 use crate::{
-    Dispatchers, WireResponse,
-    frame::{RequestFrame, ResponseFrame},
+    Dispatchers, Format, WireResponse,
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::ServiceDispatcher,
+    transport::{CarryRequest, ServiceDispatcher},
 };
 use futures_util::{
     StreamExt,
@@ -28,10 +28,12 @@ use tokio::{
     task::JoinSet,
 };
 
-/// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s.
+/// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s, with
+/// messages in format `F`: `Server::<Postcard>::new()`. Its clients use the
+/// same format.
 ///
 /// Multiple services can be registered; they are routed by the service name
-/// embedded in each request frame. If a handler panics, its caller gets a
+/// carried by each request. If a handler panics, its caller gets a
 /// protocol error and the connection keeps serving.
 ///
 /// Dispatch starts in frame order: on each connection, the requests to each
@@ -79,28 +81,28 @@ use tokio::{
 ///
 /// # Example
 /// ```rust,ignore
-/// Server::new()
+/// Server::<Postcard>::new()
 ///     .register(PingServiceDispatcher::new(MyPingHandler))
 ///     .with_graceful_shutdown(&shutdown)
 ///     .grace_period(Duration::from_secs(30))
 ///     .serve("127.0.0.1:9000")
 ///     .await?;
 /// ```
-pub struct Server {
-    dispatchers: Dispatchers,
+pub struct Server<F: Format> {
+    dispatchers: Dispatchers<F>,
     shutdown: Option<Shutdown>,
     grace: Option<Duration>,
     admission_queue_bytes: usize,
 }
 
-impl Default for Server {
+impl<F: Format> Default for Server<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl From<Dispatchers> for Server {
-    fn from(dispatchers: Dispatchers) -> Self {
+impl<F: Format> From<Dispatchers<F>> for Server<F> {
+    fn from(dispatchers: Dispatchers<F>) -> Self {
         Self {
             dispatchers,
             shutdown: None,
@@ -110,12 +112,15 @@ impl From<Dispatchers> for Server {
     }
 }
 
-impl Server {
+impl<F: Format> Server<F> {
     pub fn new() -> Self {
         Dispatchers::new().into()
     }
 
-    pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self {
+    pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
+    where
+        D::Request: CarryRequest<F>,
+    {
         self.dispatchers = self.dispatchers.register(dispatcher);
         self
     }
@@ -152,7 +157,10 @@ impl Server {
         self.admission_queue_bytes = bytes;
         self
     }
+}
 
+// Byte streams carry only formats whose bodies are bytes.
+impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// Binds `addr` and serves connections on it, handling accept errors as
     /// the [`TcpListener`] implementation of [`Listener`] does.
     ///
@@ -289,7 +297,7 @@ impl Server {
 ///
 /// ```rust,no_run
 /// # async fn f() -> std::io::Result<()> {
-/// let shutdown = rpc::Shutdown::new();
+/// let shutdown = rpc_core::Shutdown::new();
 /// // Give `shutdown` to the server and start it, then:
 /// tokio::signal::ctrl_c().await?;
 /// shutdown.trigger();
@@ -544,9 +552,9 @@ fn classify_accept_error(e: &io::Error) -> AcceptError {
 /// connection fails first. Past the grace period it drops the connection and
 /// cancels those tasks, completing once they have stopped. Dropping it
 /// cancels them without waiting.
-async fn serve_spawning<IO>(
+async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     io: IO,
-    dispatchers: Arc<Dispatchers>,
+    dispatchers: Arc<Dispatchers<F>>,
     shutdown: Shutdown,
     grace: Option<Duration>,
     admission_queue_bytes: usize,
@@ -600,28 +608,30 @@ async fn serve_spawning<IO>(
 /// The default for [`Server::admission_queue_bytes`].
 pub const DEFAULT_ADMISSION_QUEUE_BYTES: usize = 1024 * 1024;
 
-type Waiting = HashMap<String, VecDeque<(RequestFrame, usize)>>;
+type Waiting = HashMap<String, VecDeque<(RequestItem<Vec<u8>>, usize)>>;
 
-/// Reads request frames until the connection closes or fails, passing each
-/// to `admit`, and completes once every request it read has been admitted.
+/// Reads batches of requests until the connection closes or fails, passing
+/// each request to `admit`, and completes once every request it read has been
+/// admitted.
 ///
 /// Requests to one service are admitted one at a time, in the order they
 /// were sent. While one is being admitted, requests to other services are
 /// still read and admitted, and later ones to the same service wait, until
-/// `queue_bytes` of them are waiting.
+/// `queue_bytes` of them are waiting. Each request counts as its share of its
+/// batch's bytes.
 ///
-/// A frame that does not decode is answered with a protocol error if it has a
-/// readable id, so its caller doesn't hang, and skipped otherwise.
+/// A batch that does not decode is skipped, after a protocol error answers
+/// each of its calls whose id could be read, so their callers don't hang.
 ///
-/// Once `shutdown` completes, it sends [`ResponseFrame::GOING_AWAY`] and
-/// refuses every call it reads from then on. Fire-and-forget requests are
-/// still admitted.
+/// Once `shutdown` completes, it sends [`ControlItem::GoingAway`] and refuses
+/// every call it reads from then on. Fire-and-forget requests are still
+/// admitted.
 async fn read_requests<Admit: Future<Output = ()>>(
     reader: impl AsyncRead + Unpin,
     shutdown: impl Future,
     queue_bytes: usize,
     responses: UnboundedSender<Vec<u8>>,
-    mut admit: impl FnMut(RequestFrame) -> Admit,
+    mut admit: impl FnMut(RequestItem<Vec<u8>>) -> Admit,
 ) {
     let shutting_down = AtomicBool::new(false);
     let mut read = pin!(async {
@@ -635,9 +645,9 @@ async fn read_requests<Admit: Future<Output = ()>>(
         let mut waiting = Waiting::new();
         let mut waiting_bytes = 0;
         let mut admitting = FuturesUnordered::new();
-        let mut start = |frame: RequestFrame| {
-            let service = frame.service.clone();
-            let admitted = admit(frame);
+        let mut start = |request: RequestItem<Vec<u8>>| {
+            let service = request.service.clone();
+            let admitted = admit(request);
             async move {
                 admitted.await;
                 service
@@ -649,62 +659,59 @@ async fn read_requests<Admit: Future<Output = ()>>(
                 biased;
                 Some(service) = admitting.next() => {
                     let service: String = service;
-                    if let Some((frame, len)) = next_waiting(&mut waiting, &service) {
+                    if let Some((request, len)) = next_waiting(&mut waiting, &service) {
                         waiting_bytes -= len;
-                        admitting.push(start(frame));
+                        admitting.push(start(request));
                     }
                 }
                 raw = frames.next(), if waiting_bytes < queue_bytes.max(1) => {
                     let Some(raw) = raw else { break };
-                    match postcard::from_bytes::<RequestFrame>(&raw) {
-                        Ok(RequestFrame { id: Some(id), .. })
-                            if shutting_down.load(Ordering::Relaxed) =>
-                        {
-                            let refusal = ResponseFrame {
-                                id,
-                                payload: WireResponse::ShuttingDown,
-                            };
-                            send_response(&responses, postcard::to_allocvec(&refusal).ok());
-                        }
-                        Ok(frame) => match waiting.get_mut(&frame.service) {
-                            Some(queue) => {
-                                waiting_bytes += raw.len();
-                                queue.push_back((frame, raw.len()));
-                            }
-                            None => {
-                                waiting.insert(frame.service.clone(), VecDeque::new());
-                                admitting.push(start(frame));
-                            }
-                        },
+                    let raw_len = raw.len();
+                    let batch = match Batch::<RequestItem<Vec<u8>>>::from_bytes(raw) {
+                        Ok(batch) => batch,
                         Err(e) => {
-                            // The id is the frame's first field.
-                            let id = postcard::take_from_bytes::<Option<u32>>(&raw);
-                            if let Ok((Some(id), _)) = id {
-                                let response = ResponseFrame {
-                                    id,
-                                    payload: WireResponse::ProtocolError(format!(
-                                        "could not decode request frame: {e}"
-                                    )),
-                                };
-                                let response = postcard::to_allocvec(&response).ok();
-                                send_response(&responses, response);
+                            for &call in e.calls() {
+                                let refusal = WireResponse::ProtocolError(format!(
+                                    "could not decode the request: {e}"
+                                ));
+                                send_response(&responses, encode_reply(call, refusal));
                             }
+                            continue;
+                        }
+                    };
+                    let len = raw_len.div_ceil(batch.items.len().max(1));
+                    for request in batch.items {
+                        match request.call {
+                            Some(call) if shutting_down.load(Ordering::Relaxed) => {
+                                let refusal = WireResponse::ShuttingDown;
+                                send_response(&responses, encode_reply(call, refusal));
+                            }
+                            _ => match waiting.get_mut(&request.service) {
+                                Some(queue) => {
+                                    waiting_bytes += len;
+                                    queue.push_back((request, len));
+                                }
+                                None => {
+                                    waiting.insert(request.service.clone(), VecDeque::new());
+                                    admitting.push(start(request));
+                                }
+                            },
                         }
                     }
                 }
             }
         }
         while let Some(service) = admitting.next().await {
-            if let Some((frame, _)) = next_waiting(&mut waiting, &service) {
-                admitting.push(start(frame));
+            if let Some((request, _)) = next_waiting(&mut waiting, &service) {
+                admitting.push(start(request));
             }
         }
     });
     let announce = async {
         shutdown.await;
         shutting_down.store(true, Ordering::Relaxed);
-        let going_away = postcard::to_allocvec(&ResponseFrame::GOING_AWAY).ok();
-        send_response(&responses, going_away);
+        let going_away = Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::GoingAway));
+        send_response(&responses, going_away.to_bytes().ok());
     };
 
     // A read cannot be cancelled without losing data, so it carries on after
@@ -718,7 +725,7 @@ async fn read_requests<Admit: Future<Output = ()>>(
 
 /// Takes the next request waiting for `service`, whose last one has just been
 /// admitted, or forgets the service if none is.
-fn next_waiting(waiting: &mut Waiting, service: &str) -> Option<(RequestFrame, usize)> {
+fn next_waiting(waiting: &mut Waiting, service: &str) -> Option<(RequestItem<Vec<u8>>, usize)> {
     let next = waiting.get_mut(service)?.pop_front();
     if next.is_none() {
         waiting.remove(service);
@@ -754,7 +761,7 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
     }
 }
 
-/// Writes encoded response frames until every sender is gone, then shuts the
+/// Writes encoded batches of outputs until every sender is gone, then shuts the
 /// writer down. If writing fails, the rest are discarded, but it still
 /// returns only once every sender is gone.
 async fn write_responses(
@@ -791,39 +798,39 @@ async fn write_responses(
 }
 
 /// Admits one request, returning the future that runs it to its encoded
-/// response frame. That future yields `None` for a fire-and-forget request,
-/// whose response is dropped, or if the response cannot be encoded.
-async fn admit(
-    dispatchers: &Dispatchers,
-    frame: RequestFrame,
+/// reply. That future yields `None` for a fire-and-forget request, whose
+/// reply is dropped.
+async fn admit<F: Format<Body = Vec<u8>>>(
+    dispatchers: &Dispatchers<F>,
+    request: RequestItem<Vec<u8>>,
 ) -> impl Future<Output = Option<Vec<u8>>> + Send + 'static {
-    let RequestFrame {
-        id,
+    let RequestItem {
+        call,
         service,
-        payload,
-    } = frame;
-    let run = dispatchers.admit(&service, &payload).await;
+        method,
+        body,
+    } = request;
+    let run = dispatchers.admit(&service, method, body).await;
     async move {
         let payload = run.await;
-        encode_response(&ResponseFrame { id: id?, payload })
+        encode_reply(call?, payload)
     }
 }
 
-/// Encodes a response frame, replacing one over [`DEFAULT_MAX_FRAME_SIZE`]
-/// with a protocol error: `write_frame` would refuse it and stop the writer.
-fn encode_response(frame: &ResponseFrame) -> Option<Vec<u8>> {
-    let bytes = postcard::to_allocvec(frame).ok()?;
-    if bytes.len() <= DEFAULT_MAX_FRAME_SIZE {
-        return Some(bytes);
-    }
-    let too_large = ResponseFrame {
-        id: frame.id,
-        payload: WireResponse::ProtocolError(format!(
+/// Encodes a batch holding just the reply to `call`, replacing one over
+/// [`DEFAULT_MAX_FRAME_SIZE`] with a protocol error: `write_frame` would refuse
+/// it and stop the writer.
+fn encode_reply(call: CallId, payload: WireResponse<Vec<u8>>) -> Option<Vec<u8>> {
+    let encode = |payload| Batch::of(OutputItem::Reply(ReplyItem { call, payload })).to_bytes();
+    let refusal = match encode(payload) {
+        Ok(bytes) if bytes.len() <= DEFAULT_MAX_FRAME_SIZE => return Some(bytes),
+        Ok(bytes) => format!(
             "response too large: {} bytes, limit {DEFAULT_MAX_FRAME_SIZE}",
             bytes.len()
-        )),
+        ),
+        Err(e) => format!("could not send the response: {e}"),
     };
-    postcard::to_allocvec(&too_large).ok()
+    encode(WireResponse::ProtocolError(refusal)).ok()
 }
 
 #[cfg(test)]
@@ -921,7 +928,7 @@ mod tests {
         write_until_shut_down(&mut writer, b"lost".to_vec()).await;
     }
 
-    /// A frame over the limit is a write failure too. `encode_response`
+    /// A frame over the limit is a write failure too. `encode_reply`
     /// replaces oversized responses, so this is only a backstop.
     #[tokio::test]
     async fn oversized_response_shuts_the_writer_down() {

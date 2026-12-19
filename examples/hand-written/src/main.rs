@@ -2,7 +2,9 @@
 //! `#[rpc]`.
 //!
 //! The service's requests and replies are each an enum with a variant per
-//! method; the transport does the encoding. What's written here is what
+//! method. The enums are never sent whole: each frame carries one value, the
+//! method's argument or its result, written in the transport's format, with
+//! the method's index in the frame's header. What's written here is what
 //! `#[rpc]` would generate for this trait:
 //!
 //! ```rust,ignore
@@ -17,7 +19,8 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    BoxFuture, CallError, Carry, CarryError, CarryRequest, Format, Postcard, Reply, Server,
+    ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -30,11 +33,11 @@ pub enum CounterError {
 
 // ---- Messages --------------------------------------------------------------
 
-// The variants are sent by their position, so both sides must list the
-// methods in the same order. Their names don't matter on the wire.
+// Methods are sent by their index, so both sides must number them the same
+// way. Their names don't matter on the wire. Nothing is derived on the enums,
+// since they are never encoded whole.
 
 /// A call to one of the service's methods, holding its argument.
-#[derive(Serialize, Deserialize)]
 pub enum CounterRequest {
     Add(u64),
     Total,
@@ -42,7 +45,6 @@ pub enum CounterRequest {
 
 /// The reply to a `CounterRequest`, in a variant of the same name. A method
 /// that can fail replies with its `Result`.
-#[derive(Serialize, Deserialize)]
 pub enum CounterResponse {
     Add(Result<u64, CounterError>),
     Total(u64),
@@ -51,13 +53,70 @@ pub enum CounterResponse {
 impl ServiceRequest for CounterRequest {
     /// The name both sides use for this service on the wire.
     const SERVICE: &'static str = "Counter";
+    /// The methods, in the order of their indexes.
+    const METHODS: &'static [&'static str] = &["add", "total"];
     type Response = CounterResponse;
 
-    fn method(&self) -> &'static str {
+    fn method_index(&self) -> u32 {
         match self {
-            Self::Add(_) => "add",
-            Self::Total => "total",
+            Self::Add(_) => 0,
+            Self::Total => 1,
         }
+    }
+}
+
+/// How each method's argument and result are written, in any format that
+/// carries the types involved: with `Postcard`, any serde type.
+impl<F: Format> CarryRequest<F> for CounterRequest
+where
+    u64: Carry<F>,
+    CounterError: Carry<F>,
+    (): Carry<F>,
+{
+    fn write_request(self) -> Result<F::Body, F::Error> {
+        match self {
+            Self::Add(amount) => F::encode(amount),
+            // A method without an argument sends `()`.
+            Self::Total => F::encode(()),
+        }
+    }
+
+    fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>> {
+        let read = match method {
+            0 => F::decode(body).map(Self::Add),
+            1 => F::decode(body).map(|()| Self::Total),
+            _ => return Err(CarryError::UnknownMethod),
+        };
+        read.map_err(CarryError::Format)
+    }
+
+    /// A reply is the handler's `Ok` value or its `Err`, never the `Result`.
+    fn write_reply(
+        method: u32,
+        reply: CounterResponse,
+    ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>> {
+        let written = match (method, reply) {
+            (0, CounterResponse::Add(Ok(total))) => F::encode(total).map(Ok),
+            (0, CounterResponse::Add(Err(e))) => F::encode(e).map(Err),
+            (1, CounterResponse::Total(total)) => F::encode(total).map(Ok),
+            _ => return Err(CarryError::WrongReply),
+        };
+        written.map_err(CarryError::Format)
+    }
+
+    fn read_reply(
+        method: u32,
+        reply: Result<F::Body, F::Body>,
+    ) -> Result<CounterResponse, CarryError<F::Error>> {
+        let read = match (method, reply) {
+            (0, Ok(body)) => F::decode(body).map(|total| CounterResponse::Add(Ok(total))),
+            (0, Err(body)) => F::decode(body).map(|e| CounterResponse::Add(Err(e))),
+            (1, Ok(body)) => F::decode(body).map(CounterResponse::Total),
+            // `total` cannot fail.
+            (1, Err(_)) => return Err(CarryError::WrongReply),
+            _ => return Err(CarryError::UnknownMethod),
+        };
+        read.map_err(CarryError::Format)
     }
 }
 
@@ -120,7 +179,10 @@ pub struct CounterClient<T: Transport> {
     transport: T,
 }
 
-impl<T: Transport> CounterClient<T> {
+impl<T: Transport> CounterClient<T>
+where
+    CounterRequest: CarryRequest<T::Format>,
+{
     pub fn new(transport: T) -> Self {
         Self { transport }
     }
@@ -154,9 +216,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dispatcher = CounterDispatcher {
         handler: Arc::new(CounterHandler::default()),
     };
-    tokio::spawn(Server::new().register(dispatcher).serve_listener(listener));
+    tokio::spawn(
+        Server::<Postcard>::new()
+            .register(dispatcher)
+            .serve_listener(listener),
+    );
 
-    let client = CounterClient::new(TcpTransport::connect(addr).await?);
+    let client = CounterClient::new(TcpTransport::<Postcard>::connect(addr).await?);
 
     client.add(2).await?;
     let after = client.add(3).await?;
@@ -192,8 +258,7 @@ mod tests {
     }
 
     // The same trait written with `#[rpc]`. Its client must work against the
-    // hand-written dispatcher, which shows the two produce the same wire
-    // format.
+    // hand-written dispatcher, which shows the two produce the same frames.
     mod generated {
         #[rpc::rpc]
         pub trait Counter {
@@ -204,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn generated_client_talks_to_hand_written_dispatcher() {
-        let transport = InMemoryTransport::builder()
+        let transport = InMemoryTransport::<Postcard>::builder()
             .register(CounterDispatcher {
                 handler: Arc::new(CounterHandler::default()),
             })

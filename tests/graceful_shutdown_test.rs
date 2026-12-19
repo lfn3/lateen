@@ -3,8 +3,9 @@
 //! for the grace period unless a client holds them open.
 
 use rpc::{
-    CallError, Server, Shutdown, TcpTransport, TransportError,
-    frame::{RequestFrame, ResponseFrame},
+    CallError, CarryRequest, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
+    TransportError,
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
 };
@@ -81,7 +82,7 @@ async fn serve(grace: Duration) -> Serving {
 fn serve_on(listener: TcpListener, stop: Shutdown, grace: Duration) -> Serving {
     let state = Arc::new(Gated::default());
     let addr = listener.local_addr().unwrap();
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(JobDispatcher::new(GatedJob(Arc::clone(&state))))
         .with_graceful_shutdown(&stop)
         .grace_period(grace);
@@ -94,8 +95,8 @@ fn serve_on(listener: TcpListener, stop: Shutdown, grace: Duration) -> Serving {
     }
 }
 
-async fn client(addr: std::net::SocketAddr) -> JobClient<TcpTransport> {
-    JobClient::new(TcpTransport::connect(addr).await.unwrap())
+async fn client(addr: std::net::SocketAddr) -> JobClient<TcpTransport<Postcard>> {
+    JobClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap())
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
@@ -122,7 +123,7 @@ fn is_shutting_down<T>(result: &Result<T, CallError<!>>) -> bool {
 
 /// Pings until the server refuses, which it starts doing once it has seen
 /// the shutdown signal.
-async fn until_refused(client: &JobClient<TcpTransport>) {
+async fn until_refused(client: &JobClient<TcpTransport<Postcard>>) {
     within(async {
         loop {
             let result = client.ping().await;
@@ -135,23 +136,46 @@ async fn until_refused(client: &JobClient<TcpTransport>) {
     .await;
 }
 
-/// A request frame for `Job.run`.
-fn run_request(id: u32) -> Vec<u8> {
+/// A batch calling `Job.run`.
+fn run_request(id: u64) -> Vec<u8> {
     request(id, JobRequest::Run)
 }
 
-fn request(id: u32, req: JobRequest) -> Vec<u8> {
-    postcard::to_allocvec(&RequestFrame {
-        id: Some(id),
+/// The frame a client sends for call `id` of `req`.
+fn request(id: u64, req: JobRequest) -> Vec<u8> {
+    let request = RequestItem {
+        call: Some(CallId {
+            session: 1,
+            number: id,
+        }),
         service: "Job".into(),
-        payload: postcard::to_allocvec(&req).unwrap(),
-    })
-    .unwrap()
+        method: req.method_index(),
+        body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+    };
+    Batch::of(request).to_bytes().unwrap()
 }
 
-async fn read_response(stream: &mut TcpStream) -> ResponseFrame {
-    let bytes = within(read_frame(stream)).await.unwrap();
-    postcard::from_bytes(&bytes).unwrap()
+/// The only item of the next batch the server sends.
+async fn read_output(stream: &mut TcpStream) -> OutputItem<Vec<u8>> {
+    let raw = within(read_frame(stream)).await.unwrap();
+    let batch = Batch::<OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+    let [item] = <[_; 1]>::try_from(batch.items).unwrap();
+    item
+}
+
+async fn read_reply(stream: &mut TcpStream) -> ReplyItem<Vec<u8>> {
+    match read_output(stream).await {
+        OutputItem::Reply(reply) => reply,
+        other => panic!("expected a reply, got {other:?}"),
+    }
+}
+
+async fn read_going_away(stream: &mut TcpStream) {
+    let item = read_output(stream).await;
+    assert!(
+        matches!(item, OutputItem::Control(ControlItem::GoingAway)),
+        "got {item:?}"
+    );
 }
 
 #[tokio::test]
@@ -204,21 +228,16 @@ async fn requests_read_after_shutdown_are_refused_unrun() {
     until(|| s.state.started.load(SeqCst) == 1).await;
 
     s.stop.trigger();
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
-    assert!(matches!(
-        going_away.payload,
-        rpc::WireResponse::ShuttingDown
-    ));
+    read_going_away(&mut stream).await;
 
     write_frame(&mut stream, &run_request(2)).await.unwrap();
-    let refused = read_response(&mut stream).await;
-    assert_eq!(refused.id, 2);
+    let refused = read_reply(&mut stream).await;
+    assert_eq!(refused.call.number, 2);
     assert!(matches!(refused.payload, rpc::WireResponse::ShuttingDown));
 
     s.state.gate.send_replace(true);
-    let answered = read_response(&mut stream).await;
-    assert_eq!(answered.id, 1);
+    let answered = read_reply(&mut stream).await;
+    assert_eq!(answered.call.number, 1);
     assert!(matches!(answered.payload, rpc::WireResponse::Ok(_)));
 
     stream.shutdown().await.unwrap();
@@ -242,8 +261,7 @@ async fn the_grace_period_drops_connections_a_client_holds_open() {
     s.stop.trigger();
     within(s.serve).await.unwrap().unwrap();
 
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
+    read_going_away(&mut stream).await;
     assert!(within(read_frame(&mut stream)).await.is_err());
     // The handler future, the only other holder of the state, is gone.
     until(|| Arc::strong_count(&s.state) == 1).await;
@@ -291,12 +309,13 @@ async fn calls_racing_a_shutdown_either_run_or_are_refused() {
 async fn serve_connection_shuts_down_without_spawning() {
     let state = Arc::new(Gated::default());
     let stop = Shutdown::new();
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(JobDispatcher::new(GatedJob(Arc::clone(&state))))
         .with_graceful_shutdown(&stop);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (transport, driver) = TcpTransport::from_stream(TcpStream::connect(addr).await.unwrap());
+    let (transport, driver) =
+        TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());
     let (stream, _) = listener.accept().await.unwrap();
     let client = JobClient::new(transport);
 
@@ -334,7 +353,7 @@ async fn serve_connection_shuts_down_without_spawning() {
 async fn serve_connection_drops_the_connection_after_the_grace_period() {
     let state = Arc::new(Gated::default());
     let stop = Shutdown::new();
-    let server = Server::new()
+    let server = Server::<Postcard>::new()
         .register(JobDispatcher::new(GatedJob(Arc::clone(&state))))
         .with_graceful_shutdown(&stop)
         .grace_period(Duration::from_millis(100));
@@ -351,8 +370,7 @@ async fn serve_connection_drops_the_connection_after_the_grace_period() {
     };
     within(async { tokio::join!(server.serve_connection(stream), held_open) }).await;
 
-    let going_away = read_response(&mut client).await;
-    assert_eq!(going_away.id, ResponseFrame::CONNECTION_ID);
+    read_going_away(&mut client).await;
     assert!(within(read_frame(&mut client)).await.is_err());
     assert_eq!(state.finished.load(SeqCst), 0);
 }

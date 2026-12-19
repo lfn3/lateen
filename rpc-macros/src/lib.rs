@@ -13,13 +13,30 @@ use syn::{
 /// - `XxxRequest` — an enum with one variant per method, holding its argument
 /// - `XxxResponse` — an enum with one variant per method, holding its reply
 /// - `XxxClient<T: Transport>` — call service methods over any transport
-/// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl
+/// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
+///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
+///
+/// Nothing is derived on the message types, and none of the generated code
+/// names a wire format.
+///
+/// # Portable and local services
+///
+/// `#[rpc]` makes a **portable** service: it runs over any transport whose
+/// format carries its types. Its client needs each method's argument, `T`
+/// and `E` to implement `rpc::Carry` for the transport's format; with
+/// `Postcard`, that is any type that implements serde's `Serialize` and
+/// `DeserializeOwned`.
+///
+/// `#[rpc(local)]` makes a **local** service, which runs only in-process, over
+/// a transport whose format is `rpc::Direct`. Its types can be anything
+/// `Send + 'static`, such as channels or `Arc`s. Using it with a transport
+/// that leaves the process is a compile error.
 ///
 /// Each variant is named after its method in UpperCamelCase, so two methods
 /// that would share one, such as `get_all` and `getAll`, are rejected.
 ///
-/// Methods are sent by their variant's position, so reordering them changes
-/// the wire format; renaming one does not.
+/// Methods are sent by their position in the trait, so reordering them
+/// changes the wire format; renaming one does not.
 ///
 /// # Method signature requirements
 /// Each method must take `&self` plus at most one request argument, and return
@@ -31,8 +48,8 @@ use syn::{
 /// - Any other type `T`, including `()` or no return type at all: treated like
 ///   `Result<T, !>`.
 ///
-/// The request argument, `T` and `E` must implement
-/// `serde::Serialize + serde::de::DeserializeOwned`.
+/// For a portable service, the request argument, `T` and `E` must carry the
+/// transport's format (see above).
 ///
 /// Return types are recognised by how they are written: a `Result` must be
 /// written with both type arguments, and only `!` and `Infallible` (by any
@@ -52,11 +69,36 @@ use syn::{
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn rpc(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn rpc(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemTrait);
-    match expand_rpc(input) {
+    match parse_kind(attr.into()).and_then(|kind| expand_rpc(input, kind)) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Where a service can run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// `#[rpc]`: over any transport whose format carries its types.
+    Portable,
+    /// `#[rpc(local)]`: in-process only, over the `Direct` format.
+    Local,
+}
+
+fn parse_kind(attr: TokenStream2) -> syn::Result<Kind> {
+    if attr.is_empty() {
+        return Ok(Kind::Portable);
+    }
+    let ident: Ident = syn::parse2(attr.clone())
+        .map_err(|_| syn::Error::new_spanned(&attr, "expected `#[rpc]` or `#[rpc(local)]`"))?;
+    if ident == "local" {
+        Ok(Kind::Local)
+    } else {
+        Err(syn::Error::new_spanned(
+            ident,
+            "expected `#[rpc]` or `#[rpc(local)]`",
+        ))
     }
 }
 
@@ -95,6 +137,14 @@ impl Returns<'_> {
         match self {
             Self::Fallible { err, .. } => quote! { #err },
             Self::InfallibleResult { .. } | Self::Plain { .. } => quote! { ! },
+        }
+    }
+
+    /// The types a reply carries: `T`, and `E` for a method that can fail.
+    fn carried(&self) -> Vec<TokenStream2> {
+        match self {
+            Self::Fallible { ok, err } => vec![quote! { #ok }, quote! { #err }],
+            Self::InfallibleResult { .. } | Self::Plain { .. } => vec![self.ok_type()],
         }
     }
 
@@ -210,7 +260,7 @@ fn rewrite_handler_item(item: &TraitItem) -> TokenStream2 {
     }
 }
 
-fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
+fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     let trait_ident = &input.ident;
     let client_ident = format_ident!("{}Client", trait_ident);
     let dispatcher_ident = format_ident!("{}Dispatcher", trait_ident);
@@ -245,45 +295,91 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
         let reply_ty = m.returns.reply_type();
         quote! { #variant(#reply_ty) }
     });
-    let method_names = methods.iter().map(|m| {
+    let method_names = methods.iter().map(|m| &m.name_str);
+    let method_indexes = methods.iter().zip(0u32..).map(|(m, index)| {
         let variant = &m.variant;
-        let name = &m.name_str;
         let pattern = match m.req_type {
             Some(_) => quote! { Self::#variant(_) },
             None => quote! { Self::#variant },
         };
-        quote! { #pattern => #name }
+        quote! { #pattern => #index }
     });
     let request_doc = format!("A call to one of [`{trait_ident}`]'s methods.");
     let response_doc = format!("The reply to a [`{request_ident}`].");
 
+    // Every type a frame of this service carries: each argument (or `()`),
+    // each result and each error.
+    let carried: Vec<TokenStream2> = methods
+        .iter()
+        .flat_map(|m| {
+            let arg = match m.req_type {
+                Some(ty) => quote! { #ty },
+                None => quote! { () },
+            };
+            std::iter::once(arg).chain(m.returns.carried())
+        })
+        .collect();
+
+    let carry_impl = match kind {
+        Kind::Portable => {
+            let format = quote! { __RpcFormat };
+            let body = gen_carry_request(&methods, &names, &format);
+            quote! {
+                impl<__RpcFormat: ::rpc::Format> ::rpc::CarryRequest<__RpcFormat> for #request_ident
+                where
+                    #(#carried: ::rpc::Carry<__RpcFormat>,)*
+                {
+                    #body
+                }
+            }
+        }
+        Kind::Local => {
+            let format = quote! { ::rpc::Direct };
+            let body = gen_carry_request(&methods, &names, &format);
+            quote! {
+                impl ::rpc::CarryRequest<::rpc::Direct> for #request_ident {
+                    #body
+                }
+            }
+        }
+    };
+    let client_impl_header = match kind {
+        Kind::Portable => quote! {
+            impl<T: ::rpc::Transport> #client_ident<T>
+            where
+                #(#carried: ::rpc::Carry<<T as ::rpc::Transport>::Format>,)*
+        },
+        Kind::Local => quote! {
+            impl<T: ::rpc::Transport<Format = ::rpc::Direct>> #client_ident<T>
+        },
+    };
+
     Ok(quote! {
-        // Postcard encodes the variant index, so the methods' order is part of
-        // the wire format.
+        // Methods are sent by their index, so their order is part of the
+        // wire format. The enums themselves are never encoded.
         #[doc = #request_doc]
-        #[derive(::rpc::__private::serde::Serialize, ::rpc::__private::serde::Deserialize)]
-        #[serde(crate = "::rpc::__private::serde")]
         #vis enum #request_ident {
             #(#request_variants,)*
         }
 
         #[doc = #response_doc]
-        #[derive(::rpc::__private::serde::Serialize, ::rpc::__private::serde::Deserialize)]
-        #[serde(crate = "::rpc::__private::serde")]
         #vis enum #response_ident {
             #(#response_variants,)*
         }
 
         impl ::rpc::ServiceRequest for #request_ident {
             const SERVICE: &'static str = #service_name_lit;
+            const METHODS: &'static [&'static str] = &[#(#method_names),*];
             type Response = #response_ident;
 
-            fn method(&self) -> &'static str {
+            fn method_index(&self) -> u32 {
                 match *self {
-                    #(#method_names,)*
+                    #(#method_indexes,)*
                 }
             }
         }
+
+        #carry_impl
 
         // Handler trait — user implements this for the server side.
         // async fn methods are rewritten to fn -> impl Future + Send so the
@@ -304,7 +400,7 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
             }
         }
 
-        impl<T: ::rpc::Transport> #client_ident<T> {
+        #client_impl_header {
             pub fn new(transport: T) -> Self {
                 Self { transport }
             }
@@ -318,8 +414,15 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
         }
 
         impl<H: #trait_ident> #dispatcher_ident<H> {
+            /// A dispatcher that calls `handler`.
             pub fn new(handler: H) -> Self {
-                Self { handler: ::std::sync::Arc::new(handler) }
+                Self::from_arc(::std::sync::Arc::new(handler))
+            }
+
+            /// A dispatcher that calls a shared `handler`, such as one that
+            /// also implements other services, each with its own dispatcher.
+            pub fn from_arc(handler: ::std::sync::Arc<H>) -> Self {
+                Self { handler }
             }
         }
 
@@ -343,6 +446,112 @@ fn expand_rpc(input: ItemTrait) -> syn::Result<TokenStream2> {
             }
         }
     })
+}
+
+/// The body of a `CarryRequest` impl for format `format`, which writes and
+/// reads one value per frame: an argument, a result or an error.
+fn gen_carry_request(
+    methods: &[MethodInfo<'_>],
+    names: &Names<'_>,
+    format: &TokenStream2,
+) -> TokenStream2 {
+    let Names { response, .. } = names;
+    let f = quote! { <#format as ::rpc::Format> };
+    let ok = quote! { ::std::result::Result::Ok };
+    let err = quote! { ::std::result::Result::Err };
+
+    let mut write_request = Vec::new();
+    let mut read_request = Vec::new();
+    let mut write_reply = Vec::new();
+    let mut read_reply = Vec::new();
+    for (m, index) in methods.iter().zip(0u32..) {
+        let variant = &m.variant;
+        match m.req_type {
+            Some(_) => {
+                write_request.push(quote! { Self::#variant(arg) => #f::encode(arg) });
+                read_request.push(quote! { #index => #f::decode(body).map(Self::#variant) });
+            }
+            None => {
+                write_request.push(quote! { Self::#variant => #f::encode(()) });
+                read_request.push(quote! { #index => #f::decode(body).map(|()| Self::#variant) });
+            }
+        }
+        match m.returns {
+            Returns::Fallible { .. } => {
+                write_reply.push(quote! {
+                    (#index, #response::#variant(#ok(value))) => #f::encode(value).map(#ok)
+                });
+                write_reply.push(quote! {
+                    (#index, #response::#variant(#err(error))) => #f::encode(error).map(#err)
+                });
+                read_reply.push(quote! {
+                    (#index, #ok(body)) => #f::decode(body).map(|value| #response::#variant(#ok(value)))
+                });
+                read_reply.push(quote! {
+                    (#index, #err(body)) => #f::decode(body).map(|error| #response::#variant(#err(error)))
+                });
+            }
+            Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
+                write_reply.push(quote! {
+                    (#index, #response::#variant(value)) => #f::encode(value).map(#ok)
+                });
+                read_reply.push(quote! {
+                    (#index, #ok(body)) => #f::decode(body).map(#response::#variant)
+                });
+                read_reply.push(quote! {
+                    (#index, #err(_)) => return #err(::rpc::CarryError::WrongReply)
+                });
+            }
+        }
+    }
+
+    let body = quote! { #f::Body };
+    let error = quote! { #f::Error };
+    quote! {
+        fn write_request(self) -> ::std::result::Result<#body, #error> {
+            match self {
+                #(#write_request,)*
+            }
+        }
+
+        fn read_request(
+            method: u32,
+            body: #body,
+        ) -> ::std::result::Result<Self, ::rpc::CarryError<#error>> {
+            let read: ::std::result::Result<Self, #error> = match method {
+                #(#read_request,)*
+                _ => return #err(::rpc::CarryError::UnknownMethod),
+            };
+            read.map_err(::rpc::CarryError::Format)
+        }
+
+        fn write_reply(
+            method: u32,
+            reply: #response,
+        ) -> ::std::result::Result<
+            ::std::result::Result<#body, #body>,
+            ::rpc::CarryError<#error>,
+        > {
+            let written: ::std::result::Result<::std::result::Result<#body, #body>, #error> =
+                match (method, reply) {
+                    #(#write_reply,)*
+                    #[allow(unreachable_patterns)]
+                    _ => return #err(::rpc::CarryError::WrongReply),
+                };
+            written.map_err(::rpc::CarryError::Format)
+        }
+
+        fn read_reply(
+            method: u32,
+            reply: ::std::result::Result<#body, #body>,
+        ) -> ::std::result::Result<#response, ::rpc::CarryError<#error>> {
+            let read: ::std::result::Result<#response, #error> = match (method, reply) {
+                #(#read_reply,)*
+                _ => return #err(::rpc::CarryError::UnknownMethod),
+            };
+            read.map_err(::rpc::CarryError::Format)
+        }
+    }
 }
 
 /// The generated types each method's code refers to.
@@ -526,7 +735,17 @@ mod tests {
                 fn getAll(&self) -> u32;
             }
         };
-        let err = expand_rpc(input).unwrap_err().to_string();
+        let err = expand_rpc(input, Kind::Portable).unwrap_err().to_string();
         assert!(err.contains("`get_all` and `getAll`"), "got {err:?}");
+    }
+
+    #[test]
+    fn kinds_are_parsed() {
+        assert_eq!(parse_kind(TokenStream2::new()).unwrap(), Kind::Portable);
+        assert_eq!(parse_kind(quote! { local }).unwrap(), Kind::Local);
+        for attr in [quote! { remote }, quote! { local, extra }] {
+            let err = parse_kind(attr).unwrap_err().to_string();
+            assert!(err.contains("`#[rpc(local)]`"), "got {err:?}");
+        }
     }
 }
