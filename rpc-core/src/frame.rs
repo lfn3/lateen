@@ -30,7 +30,7 @@
 //! | Batch header | `flags: u8` (bit 0: has an origin, bit 1: has a committed position), then if set `origin_stream: u64`, `origin_position: u64`, then if set `committed: u64`, then `count: u32` |
 //! | Request item | `kind: u8` = 0, `method: u32`, `service_len: u16`, the service name in UTF-8, the argument |
 //! | Call item | `kind: u8` = 1, `session: u64`, `call: u64`, then as a request item |
-//! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or nothing |
+//! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or an empty body |
 //! | Event item | `kind: u8` = 3, `method: u32`, the body |
 //! | Control item | `kind: u8` = 4, `code: u8` (0 going away) |
 
@@ -296,14 +296,12 @@ impl Batch<OutputItem<Vec<u8>>> {
         let items = raw
             .into_iter()
             .filter_map(|item| match item {
-                Raw::Reply { call, status, body } => {
-                    let payload = match status {
-                        STATUS_OK => WireResponse::Ok(bodies.take(body)),
-                        STATUS_ERR => WireResponse::Err(bodies.take(body)),
-                        STATUS_PROTOCOL_ERROR => WireResponse::ProtocolError(
-                            String::from_utf8_lossy(&bodies.take(body)).into_owned(),
-                        ),
-                        _ => WireResponse::ShuttingDown,
+                Raw::Reply { call, payload } => {
+                    let payload = match payload {
+                        WireResponse::Ok(body) => WireResponse::Ok(bodies.take(body)),
+                        WireResponse::Err(body) => WireResponse::Err(bodies.take(body)),
+                        WireResponse::ProtocolError(msg) => WireResponse::ProtocolError(msg),
+                        WireResponse::ShuttingDown => WireResponse::ShuttingDown,
                     };
                     Some(OutputItem::Reply(ReplyItem { call, payload }))
                 }
@@ -374,8 +372,7 @@ enum Raw {
     },
     Reply {
         call: CallId,
-        status: u8,
-        body: Range<usize>,
+        payload: WireResponse<Range<usize>>,
     },
     Event {
         method: u32,
@@ -445,15 +442,26 @@ fn read_raw(
             (Direction::Outputs, KIND_REPLY) => {
                 let call = r.call()?;
                 calls.push(call);
-                let status = r.u8("a status")?;
-                if status > STATUS_SHUTTING_DOWN {
-                    return Err(format!("unknown status {status}"));
-                }
-                Raw::Reply {
-                    call,
-                    status,
-                    body: r.body()?,
-                }
+                // Each payload has one encoding, so a reply re-encodes to the
+                // bytes it was read from.
+                let payload = match r.u8("a status")? {
+                    STATUS_OK => WireResponse::Ok(r.body()?),
+                    STATUS_ERR => WireResponse::Err(r.body()?),
+                    STATUS_PROTOCOL_ERROR => {
+                        let msg = r.body()?;
+                        let msg = std::str::from_utf8(&r.bytes[msg])
+                            .map_err(|_| "the protocol error message is not UTF-8")?;
+                        WireResponse::ProtocolError(msg.to_string())
+                    }
+                    STATUS_SHUTTING_DOWN => {
+                        if !r.body()?.is_empty() {
+                            return Err("a body on a shutting-down reply".into());
+                        }
+                        WireResponse::ShuttingDown
+                    }
+                    other => return Err(format!("unknown status {other}")),
+                };
+                Raw::Reply { call, payload }
             }
             (Direction::Outputs, KIND_EVENT) => Raw::Event {
                 method: r.u32("a method index")?,
@@ -687,6 +695,31 @@ mod tests {
         // The status follows the batch header (5 bytes), kind and call id.
         bytes[5 + 1 + 16] = 9;
         let err = Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).unwrap_err();
+        assert_eq!(err.calls(), [CALL]);
+    }
+
+    /// Replies with more than one encoding of the same payload are refused.
+    #[test]
+    fn a_reply_payload_has_one_encoding() {
+        let reply = |payload| {
+            Batch::of(OutputItem::Reply(ReplyItem {
+                call: CALL,
+                payload,
+            }))
+            .to_bytes()
+            .unwrap()
+        };
+        // The status follows the batch header (5 bytes), kind and call id.
+        let status = 5 + 1 + 16;
+
+        let mut not_utf8 = reply(WireResponse::ProtocolError("x".into()));
+        *not_utf8.last_mut().unwrap() = 0xFF;
+        let err = Batch::<OutputItem<Vec<u8>>>::from_bytes(not_utf8).unwrap_err();
+        assert_eq!(err.calls(), [CALL]);
+
+        let mut shutting_down_with_body = reply(WireResponse::Ok(vec![1]));
+        shutting_down_with_body[status] = STATUS_SHUTTING_DOWN;
+        let err = Batch::<OutputItem<Vec<u8>>>::from_bytes(shutting_down_with_body).unwrap_err();
         assert_eq!(err.calls(), [CALL]);
     }
 
