@@ -1,0 +1,238 @@
+# Roadmap: from rpc core to the actor layer
+
+Status: proposal. Written 2026-12-19. This doc connects
+[structured payloads](structured-payloads.md) and [the outbox](outbox.md)
+to the actor layer, which has no design doc of its own yet. Each stage says
+what it needs from earlier ones, so stages that don't depend on each other
+can run in parallel.
+
+## Goal
+
+An actor library, `rpc-actor`, in this workspace and built on `rpc`:
+
+- Local actors pass values without encoding them. Remote actors use the
+  same service definitions over TCP, iceoryx2 and Aeron, without copying
+  where the transport allows.
+- Each actor owns its state and handles one message at a time, through
+  `&mut self`.
+- Batching adapts to load. Each step drains whatever is ready and never
+  waits on a timer.
+- Actors cannot deadlock each other through hidden waits.
+- `rpc` stays actor-agnostic. Nothing in `rpc-core` or `rpc-macros` names
+  actors, so `rpc-actor` uses only public APIs.
+
+## Where we are
+
+| Done | PR |
+|---|---|
+| Fire-and-forget chosen at the call site. Requests admitted in order per connection and service. Client send batching (`send_queue_bytes`), `flush`, `admission_queue_bytes` | #28 |
+| A typed request and response enum per service, routed by method index | #29 |
+| A public encoded-call layer beneath `Transport` | #30 |
+| Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
+| Designs: structured payloads, the outbox | #31, #33 |
+| Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
+
+## What the actor layer needs from core
+
+| Need | Core provides | Available |
+|---|---|---|
+| Typed messages that are never encoded, including channels and `Arc`s | `#[rpc(local)]` and the `Direct` format | now |
+| Per-sender order into a mailbox | Two-step dispatch, with each connection's requests admitted in order | now |
+| A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
+| One struct serving several services | `XDispatcher::from_arc` | now |
+| Tells that queue rather than run the receiver inline | The direct transport | stage 2a |
+| Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
+| Shared-memory and network transports | iceoryx2, Aeron, `Publication`, `Subscription` | stage 3 |
+| Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
+| Many instances of one service | not designed yet | see [open questions](#open-questions) |
+
+The mailbox, the `Actor` trait and actors called from outside could be
+built today. Actor-to-actor tells are the exception. They need the direct
+transport, for the reason given under stage 2a.
+
+## Order
+
+```
+core   2a direct transport ─┬─► 2b Flat, Fixed ─► 3 iceoryx2, then Aeron ─► 4 outbox
+                            │                       │                         │
+actors                      └─► A1 local actors ───►└─► A2 remote actors ────►└─► A3 actors emit
+```
+
+- 2a is small and unblocks A1. The two can be written side by side, but A1
+  merges after 2a.
+- 2b and A1 are independent of each other.
+- Instance addressing (see open questions) must be settled before stage 3
+  fixes `Publication` and `Subscription`.
+
+## Core stages
+
+### 2a. The direct transport
+
+Today `InMemoryTransport::fire_and_forget` runs the handler before it
+returns. With a mailbox behind it, a tell waits until the receiving actor
+has handled the message. Two actors that tell each other can then deadlock,
+and so can an actor that tells itself. The outbox design needs the same fix
+for in-process streams (see "Group commit" in [outbox](outbox.md)).
+
+- An in-process transport that moves values and *queues* what it sends. A
+  tell returns once the message is admitted, without waiting for it to run.
+- It serves `#[rpc(local)]` and portable services alike, over `Direct`.
+- `InMemoryTransport::<F>` stays as the test transport that encodes and
+  decodes, so tests exercise the same encoding as production.
+
+### 2b. Flat and Fixed
+
+As in [structured payloads](structured-payloads.md#stages), stage 2:
+
+- the `Flat` and `Fixed` derives and their layout;
+- borrowed message types;
+- `Received` for replies;
+- lent buffers and `*_in_place` sends.
+
+Receive guards count towards admission, which matters once mailboxes hold
+them (A2).
+
+### 3. Transports
+
+As in [structured payloads](structured-payloads.md#stages) stage 3 and
+[outbox](outbox.md#effect-on-the-stages) stage 3:
+
+- `Publication` and `Subscription`, with `MultiplexedTransport` moved onto
+  them;
+- iceoryx2 first, then Aeron;
+- Aeron exposes its committed position, and its IPC reply readers are
+  untethered.
+
+Two constraints affect actors:
+
+- **Aeron handles one request at a time per image,** with the position held
+  until the handler completes. That already gives per-sender FIFO. An actor
+  fed from Aeron holds at most one request per sender, so a slow actor
+  pushes back on that sender only.
+- **`rusteron-client` has no Windows CI and ships prebuilt libraries only
+  for macOS and Linux.** Developing the Aeron transport on Windows means
+  building the Aeron C client from source, or working under WSL.
+
+### 4. The outbox
+
+As in [outbox](outbox.md): `Emit`, `emits = ..`, `emitting_to`, the
+releaser, budgets, and the deduplication fields in the batch header.
+
+## Actor stages
+
+### A1. Local actors
+
+A new crate, `rpc-actor`:
+
+```rust
+pub trait Actor<S: ServiceRequest>: Send + 'static {
+    fn handle(&mut self, req: S, cx: &mut Context<Self, S>) -> Handled<Response<S>>;
+
+    /// Called with everything drained from the mailbox in one wake-up.
+    fn handle_batch(&mut self, batch: &mut Batch<Self, S>) { /* calls handle for each */ }
+}
+
+let counter = rpc_actor::spawn(MyCounter::default(), MailboxConfig::default());
+let client = CounterClient::new(direct.register(counter)); // the actor reference
+```
+
+- **Mailbox.** `Mailbox<A, S>` implements `ServiceDispatcher<Request = S>`.
+  - Admitting a request enqueues it into a bounded queue. When the queue is
+    full, admission waits, so pressure reaches the sender.
+  - The `Reply` awaits the actor's answer.
+  - One task owns the actor. It drains up to `max_batch` with `recv_many`
+    and calls `handle_batch`.
+- **No macro yet.** `handle` matches on the generated request enum. Sugar
+  for one handler method per rpc method (`rpc-actor-macros`) comes later.
+- **The client is the actor reference.** Local actors are reached over the
+  direct transport. A portable service can also be served by `Server`, with
+  no changes.
+- **Handlers are synchronous** over `&mut self`. See below for why, and for
+  how they wait on other actors.
+
+### Deadlocks
+
+| Wait | How it's avoided |
+|---|---|
+| A tell waits for the receiver to run | It doesn't: the direct transport queues (2a). After stage 4, tells are `Emit` outputs, released only when the handler returns, so nothing is sent while the handler runs. |
+| A asks B while B asks A | The handler holds `&mut self` only while it runs synchronously. To ask another actor it hands a future and a continuation to `cx.then(fut, \|this, res, reply\| ..)`. The result comes back as a message, and the mailbox keeps going meanwhile. The cost is interleaving: other messages may run between the ask and its continuation. |
+| A handler that needs to await while holding its state, such as serial I/O | An opt-in exclusive async handler. Waiting on I/O can't deadlock; waiting on other actors can, so asks made from one carry a call chain. A request whose chain already contains the receiving actor, arriving while that actor is in an exclusive wait, fails with a deadlock error instead of hanging. The check runs at admission. |
+| A cycle of full bounded queues | Only the topology can rule this out ([outbox](outbox.md#deadlocks)). The actor layer must keep at least one edge per cycle from waiting. |
+
+### A2. Remote actors (after 2b and 3)
+
+- Actors with portable services are served over TCP, iceoryx2 and Aeron.
+- Mailboxes hold receive guards rather than copies. On iceoryx2, held guards
+  count towards admission. On Aeron, the one-per-image rule above applies.
+- This needs instance addressing.
+
+### A3. Actors emit (after 4)
+
+- An actor's outputs are `Emit`s. The mailbox passes the dispatcher's
+  outputs through unchanged.
+- A mailbox runs one request at a time, so its outputs are released in input
+  order for free. That answers one of the outbox's open questions: ordering
+  releases by input can stay in the actor layer, out of core.
+
+### Later
+
+- **Supervision:** restart an actor whose handler panics while keeping its
+  mailbox. Links and monitors.
+- **Many readers per stream, and versioning.** Both are in the outbox and
+  structured-payloads docs, and actors meet them once streams are retained.
+
+## Adaptive batching, by layer
+
+| Layer | Mechanism | When |
+|---|---|---|
+| Client sends | Bounded send queue, written in one go | done (#28) |
+| Server reads | A `BufReader` on the connection | follow-up |
+| Mailbox | Drain with `recv_many`, then `handle_batch` | A1 |
+| iceoryx2 and Aeron | Drain until empty; `poll` with a fragment limit; one iceoryx2 event per drained batch | 3 |
+| Handler outputs | The releaser's group commit | 4 |
+
+None of these waits for more work: a batch is whatever is ready.
+
+## Open questions
+
+### New here
+
+- **Instance addressing.** Many actors share one service. Options:
+  1. **The instance in the service name.** `ServiceRequest::SERVICE` is a
+     constant, so this means dynamic names.
+  2. **An optional address on request items** (an address within a service),
+     routed by `Dispatchers`. This keeps core actor-agnostic.
+  3. **One dispatcher per service** that routes by a key in the message.
+     This puts routing data into user messages.
+
+  Recommendation: option 2. Decide it before stage 3, and decide too
+  whether all instances share the service's one output stream.
+- **Call chains:** tracked in-process only (a task-local in `rpc-actor`), or
+  carried on request items so that cycles across processes are caught too?
+  Recommendation: in-process first.
+- **Cycles of full queues:** which edge stops waiting? Options are
+  mailboxes for actor-to-actor traffic bounded by the outbox budget rather
+  than by count, or dropping to a dead-letter stream.
+
+### From the other designs
+
+- **Settled.** Structured payloads asked whether handlers reach their
+  clients through a context argument or a task-local. The outbox answered:
+  outputs go in the return type. The actor layer's `Context` is its own and
+  isn't needed by core.
+- **Still open,** from [outbox](outbox.md#open-questions):
+  - an alias for `Emit`;
+  - whether errors can carry outputs;
+  - what triggers adding a separate reply channel;
+  - the failure policy for stream readers;
+  - who persists the committed position for Aeron Archive.
+
+  Ordering releases by input is answered above (A3).
+- **Versioning** comes before several readers or retained streams.
+
+## Small follow-ups
+
+- A `BufReader` on the server's connection reader.
+- A hook that reports panics in fire-and-forget handlers.
+- `README.md text eol=lf` in `.gitattributes`, so the README test passes on
+  Windows checkouts.
