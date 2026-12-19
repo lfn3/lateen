@@ -588,6 +588,186 @@ mod tests {
         }
     }
 
+    /// Generators of well-formed batches and their parts.
+    pub(super) mod arbitrary {
+        use super::super::*;
+        use hegel::generators::{self as gs, PrintableGenerator};
+
+        pub fn call_ids() -> impl PrintableGenerator<CallId> {
+            hegel::compose!(|tc| {
+                CallId {
+                    session: tc.draw(gs::integers()),
+                    number: tc.draw(gs::integers()),
+                }
+            })
+        }
+
+        pub fn bodies() -> impl PrintableGenerator<Vec<u8>> {
+            gs::vecs(gs::integers::<u8>()).max_size(64)
+        }
+
+        /// At most 4 bytes a character, so well within the `u16` limit.
+        pub fn service_names() -> impl PrintableGenerator<String> {
+            gs::text().max_size(32)
+        }
+
+        pub fn requests() -> impl PrintableGenerator<RequestItem<Vec<u8>>> {
+            hegel::compose!(|tc| {
+                RequestItem {
+                    call: tc.draw(gs::optional(call_ids())),
+                    service: tc.draw(service_names()),
+                    method: tc.draw(gs::integers()),
+                    body: tc.draw(bodies()),
+                }
+            })
+        }
+
+        pub fn responses() -> impl PrintableGenerator<WireResponse<Vec<u8>>> {
+            hegel::compose!(|tc| {
+                match tc.draw(gs::integers::<u8>().max_value(3)) {
+                    0 => WireResponse::Ok(tc.draw(bodies())),
+                    1 => WireResponse::Err(tc.draw(bodies())),
+                    2 => WireResponse::ProtocolError(tc.draw(gs::text().max_size(32))),
+                    _ => WireResponse::ShuttingDown,
+                }
+            })
+        }
+
+        pub fn outputs() -> impl PrintableGenerator<OutputItem<Vec<u8>>> {
+            hegel::compose!(|tc| {
+                match tc.draw(gs::integers::<u8>().max_value(2)) {
+                    0 => OutputItem::Reply(ReplyItem {
+                        call: tc.draw(call_ids()),
+                        payload: tc.draw(responses()),
+                    }),
+                    1 => OutputItem::Event(EventItem {
+                        method: tc.draw(gs::integers()),
+                        body: tc.draw(bodies()),
+                    }),
+                    _ => OutputItem::Control(ControlItem::GoingAway),
+                }
+            })
+        }
+
+        /// Batches with or without an origin and a committed position, and
+        /// zero to several items.
+        pub fn batches<I, G>(items: G) -> impl PrintableGenerator<Batch<I>>
+        where
+            I: fmt::Debug,
+            G: PrintableGenerator<I> + Send + Sync,
+        {
+            let items = gs::vecs(items).max_size(8);
+            hegel::compose!(|tc| {
+                Batch {
+                    origin: tc.draw(gs::optional(hegel::compose!(|tc| {
+                        Origin {
+                            stream: tc.draw(gs::integers()),
+                            position: tc.draw(gs::integers()),
+                        }
+                    }))),
+                    committed: tc.draw(gs::optional(gs::integers())),
+                    items: tc.draw(&items),
+                }
+            })
+        }
+    }
+
+    // Batches and items have no `PartialEq`: these compare them field by
+    // field without adding one to the public API.
+    mod round_trip {
+        use super::super::*;
+        use super::arbitrary;
+        use hegel::TestCase;
+        use hegel::generators as gs;
+
+        #[derive(Debug, PartialEq)]
+        enum Output<'a> {
+            Ok(CallId, &'a [u8]),
+            Err(CallId, &'a [u8]),
+            ProtocolError(CallId, &'a str),
+            ShuttingDown(CallId),
+            Event(u32, &'a [u8]),
+            GoingAway,
+        }
+
+        fn output(item: &OutputItem<Vec<u8>>) -> Output<'_> {
+            match item {
+                OutputItem::Reply(ReplyItem { call, payload }) => match payload {
+                    WireResponse::Ok(body) => Output::Ok(*call, body),
+                    WireResponse::Err(body) => Output::Err(*call, body),
+                    WireResponse::ProtocolError(msg) => Output::ProtocolError(*call, msg),
+                    WireResponse::ShuttingDown => Output::ShuttingDown(*call),
+                },
+                OutputItem::Event(EventItem { method, body }) => Output::Event(*method, body),
+                OutputItem::Control(ControlItem::GoingAway) => Output::GoingAway,
+            }
+        }
+
+        fn request(item: &RequestItem<Vec<u8>>) -> (Option<CallId>, &str, u32, &[u8]) {
+            (item.call, &item.service, item.method, &item.body)
+        }
+
+        fn assert_same<'a, I, T: fmt::Debug + PartialEq>(
+            read: &'a Batch<I>,
+            sent: &'a Batch<I>,
+            fields: impl Fn(&'a I) -> T,
+        ) {
+            assert_eq!(read.origin, sent.origin);
+            assert_eq!(read.committed, sent.committed);
+            let read: Vec<_> = read.items.iter().map(&fields).collect();
+            let sent: Vec<_> = sent.items.iter().map(&fields).collect();
+            assert_eq!(read, sent);
+        }
+
+        #[hegel::test]
+        fn requests(tc: TestCase) {
+            let batch = tc.draw(arbitrary::batches(arbitrary::requests()));
+            let read = Batch::<RequestItem<Vec<u8>>>::from_bytes(batch.to_bytes().unwrap());
+            assert_same(&read.unwrap(), &batch, request);
+        }
+
+        #[hegel::test]
+        fn outputs(tc: TestCase) {
+            let batch = tc.draw(arbitrary::batches(arbitrary::outputs()));
+            let read = Batch::<OutputItem<Vec<u8>>>::from_bytes(batch.to_bytes().unwrap());
+            assert_same(&read.unwrap(), &batch, output);
+        }
+
+        /// A service name round-trips up to `u16::MAX` bytes, and past that
+        /// the whole batch is refused rather than the name truncated,
+        /// whichever item it is in.
+        #[hegel::test]
+        fn service_names_up_to_the_limit(tc: TestCase) {
+            let mut batch = tc.draw(arbitrary::batches(arbitrary::requests()));
+            tc.assume(!batch.items.is_empty());
+            let at = tc.draw(gs::integers::<usize>().max_value(batch.items.len() - 1));
+            let limit = usize::from(u16::MAX);
+            let len = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(limit - 4)
+                    .max_value(limit + 4),
+            );
+            // Characters of every UTF-8 width, so the limit is in bytes and
+            // not characters.
+            let unit = tc.draw(gs::sampled_from(vec!["a", "é", "€", "𝄞"]));
+            let name = unit.repeat(len.div_ceil(unit.len()));
+            batch.items[at].service = name;
+            let len = batch.items[at].service.len();
+
+            match batch.to_bytes() {
+                Ok(bytes) => {
+                    assert!(len <= limit, "a name of {len} bytes was encoded");
+                    let read = Batch::<RequestItem<Vec<u8>>>::from_bytes(bytes).unwrap();
+                    assert_same(&read, &batch, request);
+                }
+                Err(err) => {
+                    assert!(len > limit, "a name of {len} bytes was refused: {err}");
+                    assert_eq!(err.calls(), []);
+                }
+            }
+        }
+    }
+
     #[test]
     fn requests_round_trip() {
         for call in [Some(CALL), None] {
