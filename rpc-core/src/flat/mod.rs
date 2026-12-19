@@ -25,6 +25,16 @@
 //! Padding is counted from the start of the message, and values are in the
 //! machine's byte order. Reading a borrowed field in place needs the message
 //! to start at an address aligned for it.
+//!
+//! Byte order, alignment and the size of `repr(C)` enum tags all depend on
+//! the target, and nothing yet checks that two peers agree on them, so a
+//! message read on another kind of machine than wrote it can be misread
+//! without an error. Use the flat layout only between peers built for the
+//! same target architecture.
+//!
+//! Reading refuses values nested more than 128 deep (lists and boxes within
+//! one another), and lists of items that take no bytes, such as `()`, longer
+//! than 65,536 items or the message's length in bytes.
 
 #[doc(hidden)]
 pub mod fixed;
@@ -79,12 +89,16 @@ pub trait Flat<'a>: Sized {
             )
         };
         let scratch: &'a Scratch = r.scratch;
-        let mut items =
-            bumpalo::collections::Vec::with_capacity_in(n.min(r.remaining()), &scratch.0);
-        for _ in 0..n {
-            items.push(Self::read(r)?);
-        }
-        Ok(items.into_bump_slice())
+        r.nested(|r| {
+            let mut items =
+                bumpalo::collections::Vec::with_capacity_in(r.capacity::<Self>(n), &scratch.0);
+            for _ in 0..n {
+                let start = r.pos;
+                items.push(Self::read(r)?);
+                r.check_item(n, start)?;
+            }
+            Ok(items.into_bump_slice())
+        })
     }
 }
 
@@ -105,6 +119,11 @@ pub enum FlatError {
     NotUtf8,
     /// A string or list is longer than a `u32` can count.
     TooLong(usize),
+    /// A list of items that take no bytes claims more items than the reader
+    /// accepts: at most 65,536, or as many as the message has bytes.
+    TooMany(usize),
+    /// Values are nested more than 128 deep, as lists or boxes in one another.
+    TooDeep,
     /// The value wrote more bytes than it measured, so it doesn't fit the
     /// buffer sized for it.
     Overrun,
@@ -125,6 +144,8 @@ impl fmt::Display for FlatError {
             Self::Invalid(ty) => write!(f, "the bytes are not a valid `{ty}`"),
             Self::NotUtf8 => f.write_str("a string is not UTF-8"),
             Self::TooLong(n) => write!(f, "{n} items are too many for a u32 length"),
+            Self::TooMany(n) => write!(f, "a list of {n} items that take no bytes is too long"),
+            Self::TooDeep => write!(f, "values are nested more than {MAX_DEPTH} deep"),
             Self::Overrun => f.write_str("the value wrote more bytes than it measured"),
         }
     }
@@ -193,7 +214,15 @@ pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     scratch: &'a Scratch,
+    depth: usize,
 }
+
+// Reading recurses once per level, so an untrusted message could otherwise
+// nest deep enough to overflow the stack.
+const MAX_DEPTH: usize = 128;
+
+// Items that take no bytes can't be bounded by the message's length alone.
+const MAX_EMPTY_ITEMS: usize = 1 << 16;
 
 impl<'a> Reader<'a> {
     /// A reader of `buf`, which builds lists of variable-size items in
@@ -203,7 +232,38 @@ impl<'a> Reader<'a> {
             buf,
             pos: 0,
             scratch,
+            depth: 0,
         }
+    }
+
+    /// Runs `read` one level deeper, refusing values nested past the limit.
+    fn nested<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, FlatError>,
+    ) -> Result<T, FlatError> {
+        if self.depth == MAX_DEPTH {
+            return Err(FlatError::TooDeep);
+        }
+        self.depth += 1;
+        let value = read(self);
+        self.depth -= 1;
+        value
+    }
+
+    /// How many items of a list of `n` to reserve room for.
+    // `n` is untrusted, so the room is no more bytes than are left.
+    fn capacity<T>(&self, n: usize) -> usize {
+        n.min(self.remaining() / size_of::<T>().max(1))
+    }
+
+    /// Refuses a list of `n` items whose item, read from `start`, took no
+    /// bytes, past the limit on such lists.
+    // Then only the untrusted length bounds the work of reading the list.
+    fn check_item(&self, n: usize, start: usize) -> Result<(), FlatError> {
+        if self.pos == start && n > self.buf.len().max(MAX_EMPTY_ITEMS) {
+            return Err(FlatError::TooMany(n));
+        }
+        Ok(())
     }
 
     /// The bytes not yet read.

@@ -60,13 +60,20 @@ pub fn derive_flat(input: DeriveInput) -> syn::Result<TokenStream2> {
                 read_arms.push(quote! { #index => { #read ::std::result::Result::Ok(#build) } });
             }
             let name = ident.to_string();
-            (
+            // A reference is never uninhabited, so an enum with no variants
+            // matches on the value itself.
+            let write = if data.variants.is_empty() {
+                quote! { match *value {} }
+            } else {
                 quote! {
                     match value {
                         #(#write_arms)*
                     }
                     ::std::result::Result::Ok(())
-                },
+                }
+            };
+            (
+                write,
                 quote! {
                     match r.take_len()? {
                         #(#read_arms)*

@@ -257,6 +257,72 @@ fn generated_shapes_round_trip(tc: TestCase) {
     assert_eq!(flat::read::<Shape>(&bytes, &Scratch::new()), Ok(shape));
 }
 
+/// An enum with no variants derives `Flat` too, as an error that can't occur.
+#[derive(rpc::Flat, Debug, PartialEq)]
+pub enum Never {}
+
+#[test]
+fn an_empty_enum_reads_no_value() {
+    assert_eq!(
+        flat::read::<Never>(&0u32.to_ne_bytes(), &Scratch::new()),
+        Err(FlatError::Invalid("Never"))
+    );
+}
+
+#[derive(rpc::Flat, Debug, PartialEq)]
+pub enum List {
+    Nil,
+    Cons(u32, Box<List>),
+}
+
+/// A `List` of `depth` items, written by hand: building one deep enough to
+/// matter would overflow the stack writing or dropping it.
+fn list_bytes(depth: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for item in 0..depth {
+        bytes.extend(1u32.to_ne_bytes());
+        bytes.extend(u32::try_from(item).unwrap().to_ne_bytes());
+    }
+    bytes.extend(0u32.to_ne_bytes());
+    bytes
+}
+
+#[test]
+fn deeply_nested_messages_are_refused() {
+    let scratch = Scratch::new();
+    assert!(flat::read::<List>(&list_bytes(100), &scratch).is_ok());
+    assert_eq!(
+        flat::read::<List>(&list_bytes(200_000), &scratch),
+        Err(FlatError::TooDeep)
+    );
+}
+
+#[test]
+fn lists_reserve_no_more_than_the_message_holds() {
+    // Each item is 64 KiB in memory but 4 bytes as `None`.
+    let mut bytes = u32::MAX.to_ne_bytes().to_vec();
+    bytes.extend([0; 16]);
+    let read = flat::read::<Vec<Option<[u8; 65536]>>>(&bytes, &Scratch::new());
+    assert_eq!(read, Err(FlatError::Truncated));
+}
+
+#[test]
+fn long_lists_of_items_that_take_no_bytes_are_refused() {
+    let scratch = Scratch::new();
+    let bytes = flat::to_vec(&vec![(); 10]).unwrap();
+    assert_eq!(flat::read::<Vec<()>>(&bytes, &scratch), Ok(vec![(); 10]));
+
+    let huge = u32::MAX.to_ne_bytes();
+    assert_eq!(
+        flat::read::<Vec<()>>(&huge, &scratch),
+        Err(FlatError::TooMany(u32::MAX as usize))
+    );
+    assert_eq!(
+        flat::read::<&[((),)]>(&huge, &scratch),
+        Err(FlatError::TooMany(u32::MAX as usize))
+    );
+}
+
 // ── Services ──────────────────────────────────────────────────────────────────
 
 #[derive(rpc::Flat, Clone, Debug, PartialEq)]

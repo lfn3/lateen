@@ -133,11 +133,18 @@ impl<T: Send + 'static> Encodes<T> for Direct {
 ///
 /// For now, messages are read into owned values, so they can't borrow
 /// fields from the frame.
+///
+/// Values are in the machine's byte order and alignment, and transports
+/// don't yet check that peers agree on them: use it only between peers built
+/// for the same target architecture.
 pub enum Flat {}
 
 /// Messages that are [`Fixed`](crate::flat::Fixed): no variable-size data,
 /// and a size known at compile time. Use it in place of [`Flat`] to require
 /// that every message is fixed-size; a message's bytes are the same in both.
+///
+/// Like [`Flat`], use it only between peers built for the same target
+/// architecture.
 pub enum Fixed {}
 
 macro_rules! flat_format {

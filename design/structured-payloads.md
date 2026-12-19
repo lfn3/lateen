@@ -113,7 +113,8 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   depth-first. Each is a `u32` length, padding to the element's alignment,
   then the data.
 - A list of variable-size items is a count, then each item laid out the same
-  way. Nesting is unlimited, including `Option` and enums with data.
+  way. Nesting is allowed, including `Option` and enums with data, but
+  reading refuses values nested more than 128 deep.
 - Every receive buffer starts aligned (iceoryx2 payload alignment, Aeron's
   32-byte-aligned frames, an aligned TCP read buffer), so `&[u32]` and
   `&[Tick]` can be borrowed in place.
@@ -293,7 +294,8 @@ completes.
 2. **Flat and Fixed.** Done: the derives and layout, and the `Flat` and
    `Fixed` formats for owned messages over TCP and in memory. To do:
    borrowed message types in handlers, `Received` for replies, lent buffers,
-   and the direct transport.
+   the direct transport, and the peer check (until then, flat messages go
+   only between peers of the same target architecture).
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 
