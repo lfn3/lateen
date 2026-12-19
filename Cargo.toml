@@ -45,3 +45,5 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 hegeltest = "0.54"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Fixed-size messages derive its traits.
+zerocopy = { version = "0.8", features = ["derive"] }

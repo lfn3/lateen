@@ -125,6 +125,68 @@ impl<T: Send + 'static> Encodes<T> for Direct {
     }
 }
 
+/// Messages in the [flat layout](crate::flat): each is one block of bytes,
+/// with variable-size data after its fixed-size fields. It carries types
+/// that `#[derive(rpc::Flat)]` or `#[derive(rpc::Fixed)]`, along with
+/// numbers, strings, lists and the other types that implement
+/// [`flat::Flat`](crate::flat::Flat).
+///
+/// For now, messages are read into owned values, so they can't borrow
+/// fields from the frame.
+pub enum Flat {}
+
+/// Messages that are [`Fixed`](crate::flat::Fixed): no variable-size data,
+/// and a size known at compile time. Use it in place of [`Flat`] to require
+/// that every message is fixed-size; a message's bytes are the same in both.
+pub enum Fixed {}
+
+macro_rules! flat_format {
+    ($format:ty) => {
+        impl Format for $format {
+            type Incoming<'a> = &'a [u8];
+            type Outgoing<'a> = &'a mut Vec<u8>;
+            type Error = crate::flat::FlatError;
+            type Body = Vec<u8>;
+
+            fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, Self::Error> {
+                let mut body = Vec::new();
+                T::write(value, &mut body)?;
+                Ok(body)
+            }
+
+            fn decode<T: Carry<Self>>(body: Vec<u8>) -> Result<T, Self::Error> {
+                T::read(&body)
+            }
+        }
+    };
+}
+
+flat_format!(Flat);
+flat_format!(Fixed);
+
+// Owned values only until frames can lend their bytes to a handler.
+impl<T: for<'a> crate::flat::Flat<'a>> Encodes<T> for Flat {
+    fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
+        *out = crate::flat::to_vec(&value)?;
+        Ok(())
+    }
+
+    fn read(msg: &[u8]) -> Result<T, crate::flat::FlatError> {
+        crate::flat::read(msg, &crate::flat::Scratch::new())
+    }
+}
+
+impl<T: crate::flat::Fixed> Encodes<T> for Fixed {
+    fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
+        *out = crate::flat::to_vec(&value)?;
+        Ok(())
+    }
+
+    fn read(msg: &[u8]) -> Result<T, crate::flat::FlatError> {
+        crate::flat::read(msg, &crate::flat::Scratch::new())
+    }
+}
+
 /// A format for tests whose bodies are bytes, written as they are.
 #[cfg(test)]
 pub(crate) enum Bytes {}

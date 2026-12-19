@@ -778,11 +778,72 @@ types, and the compiler checks that it does when you call a method.
 | Format | Carries | Feature |
 | --- | --- | --- |
 | `Postcard` | any type that implements serde's `Serialize` and `DeserializeOwned` | `serde` (default) |
+| `Flat` | types that `#[derive(rpc::Flat)]` or `#[derive(rpc::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
+| `Fixed` | types that `#[derive(rpc::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
 | `Direct` | any `Send + 'static` type, moved rather than encoded; in-process only | always |
 
 A type is carried by format `F` if it implements `Carry<F>`, which follows
 from the format implementing `Encodes<T>`. Code generic over the transport
 names the format it needs, as in `T: Transport<Format = Postcard>`.
+
+`Flat` writes each message as one block of bytes: its fixed-size fields,
+then its strings and lists. `Fixed` carries only messages with no
+variable-size data, whose bytes are just their fields; use it to require
+that every message is fixed-size. A fixed-size message is flat too, so a
+service whose messages are all fixed-size runs with either.
+
+```rust
+use rpc::{Flat, InMemoryTransport};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
+
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy)]
+#[repr(C)]
+pub struct Tick {
+    pub instrument: u32,
+    pub qty: u32,
+    pub price: i64,
+}
+
+#[derive(rpc::Flat)]
+pub struct Order {
+    pub customer: String,
+    pub ticks: Vec<Tick>,
+}
+
+#[rpc::rpc]
+pub trait Orders {
+    async fn place(&self, order: Order) -> u64;
+}
+
+struct Count;
+
+impl Orders for Count {
+    async fn place(&self, order: Order) -> u64 {
+        order.ticks.iter().map(|tick| u64::from(tick.qty)).sum()
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let transport = InMemoryTransport::<Flat>::builder()
+        .register(OrdersDispatcher::new(Count))
+        .build();
+    let client = OrdersClient::new(transport);
+
+    let tick = Tick { instrument: 1, qty: 3, price: 100 };
+    let order = Order { customer: "ferris".into(), ticks: vec![tick, tick] };
+    assert_eq!(client.place(order).await.unwrap(), 6);
+}
+```
+
+A `Fixed` type also derives the four
+[zerocopy](https://docs.rs/zerocopy) traits above, which check that it can
+be read from any bytes safely, so depend on `zerocopy` with its `derive`
+feature. They need `#[repr(C)]` on a struct, and a primitive representation
+such as `#[repr(u8)]` on an enum, and refuse a type with padding: add
+explicit padding fields where the compiler would put it. The `flat` module describes the layout,
+and reads messages whose fields borrow from the bytes, such as `&'a str`
+and `&'a [Tick]`. Handlers receive owned messages for now.
 
 ## Local services
 
