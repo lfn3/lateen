@@ -174,3 +174,28 @@ jobs:
       # cargo warns that the manifests have none.
       - name: Package the published crates
         run: cargo package --workspace --exclude 'example-*' --locked
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      # actions/checkout v7.0.1, released 2026-07-20
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # dtolnay/rust-toolchain has no versioned releases; this is the head of
+      # its `stable` branch as of 2026-12-10.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+
+      # Swatinem/rust-cache v2.9.3, released 2026-10-20
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      # Private items are included so links in their docs are checked too. The
+      # examples are not published, so their docs are skipped.
+      - name: Build docs
+        run: >-
+          cargo doc --workspace --no-deps --exclude 'example-*'
+          --all-features --document-private-items --locked
