@@ -1,9 +1,11 @@
+mod flat;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    FnArg, GenericArgument, Ident, ItemTrait, PathArguments, PathSegment, ReturnType, TraitItem,
-    TraitItemFn, Type, ext::IdentExt, parse_macro_input,
+    DeriveInput, FnArg, GenericArgument, Ident, ItemTrait, PathArguments, PathSegment, ReturnType,
+    TraitItem, TraitItemFn, Type, ext::IdentExt, parse_macro_input,
 };
 
 /// Derives an RPC client and server dispatcher from a trait definition.
@@ -75,6 +77,60 @@ pub fn rpc(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// Implements `rpc::flat::Flat`, so the type can be sent with the `Flat`
+/// format, in the [flat layout](https://docs.rs/rpc/latest/rpc/flat/index.html).
+///
+/// Every field must be `Flat` itself: a fixed-size type such as a number or
+/// a `#[derive(rpc::Fixed)]` struct, a string or list (borrowed, owned or
+/// `Cow`), an `Option`, a `Box`, a tuple, or another `Flat` type. A type
+/// with a lifetime can have only one, which its borrowed fields share.
+///
+/// ```rust,ignore
+/// #[derive(rpc::Flat)]
+/// pub struct Order<'a> {
+///     pub id: u64,
+///     pub customer: &'a str,
+///     pub lines: Vec<Line>,
+/// }
+/// ```
+#[proc_macro_derive(Flat)]
+pub fn derive_flat(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    flat::derive_flat(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Implements `rpc::flat::Fixed`, and with it `rpc::flat::Flat`, for a type
+/// with no variable-size data, so it can be sent with the `Fixed` or `Flat`
+/// format and read in place as `&T`.
+///
+/// The type must also derive zerocopy's `TryFromBytes`, `IntoBytes`,
+/// `Immutable` and `KnownLayout`, which need `#[repr(C)]` on a struct and a
+/// primitive representation, such as `#[repr(u8)]`, on an enum, and refuse a
+/// type with padding: add explicit padding fields where it would be. Every
+/// field must be fixed-size: a number, `bool`, `char`, an array, or another
+/// `Fixed` type.
+///
+/// ```rust,ignore
+/// use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
+///
+/// #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+/// #[repr(C)]
+/// pub struct Tick {
+///     pub instrument: u32,
+///     pub qty: u32,
+///     pub price: i64,
+/// }
+/// ```
+#[proc_macro_derive(Fixed)]
+pub fn derive_fixed(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    flat::derive_fixed(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Where a service can run.

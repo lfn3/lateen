@@ -1,6 +1,7 @@
 # Structured payloads and zero-copy transports
 
-Status: agreed design, not yet implemented. Written 2026-12-18.
+Status: agreed design. Stage 1 is done; stage 2 is under way (see Stages).
+Written 2026-12-18.
 
 ## Goal
 
@@ -68,9 +69,9 @@ one format, and its clients use the same one.
 ### Messages are plain Rust
 
 ```rust
-#[derive(rpc::Fixed)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
 #[repr(C)]
-pub struct Tick { pub instrument: u32, pub price: i64, pub qty: u32 }
+pub struct Tick { pub instrument: u32, pub qty: u32, pub price: i64 }
 
 #[derive(rpc::Flat)]
 pub struct Order<'a> {
@@ -84,9 +85,13 @@ pub struct Order<'a> {
 pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
 ```
 
-- Every `Fixed` type is `Flat`. `#[derive(rpc::Fixed)]` builds on zerocopy's
-  checks (no padding, validated enum tags) and fails to compile if a field is
-  variable-size, naming the field. A transport using the `Fixed` format
+- Every `Fixed` type is `Flat`. A `Fixed` type also derives zerocopy's
+  `TryFromBytes`, `IntoBytes`, `Immutable` and `KnownLayout`, which check it
+  (no padding, validated enum tags); users depend on zerocopy directly.
+  `#[derive(rpc::Fixed)]` fails to compile if a field is variable-size,
+  naming the field, or if the type has no `repr(C)` (or, for an enum, a
+  primitive `repr`): zerocopy accepts some `repr(Rust)` types, whose layout
+  two builds may disagree on. A transport using the `Fixed` format
   refuses non-fixed messages at compile time, so fixed can be required per
   message or per transport.
 - A `Fixed` type's flat encoding is just its fixed block, the same bytes the
@@ -108,7 +113,9 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   depth-first. Each is a `u32` length, padding to the element's alignment,
   then the data.
 - A list of variable-size items is a count, then each item laid out the same
-  way. Nesting is unlimited, including `Option` and enums with data.
+  way. Nesting is allowed, including `Option` and enums with data, but
+  reading refuses values nested deeper than a limit (128 unless the format
+  is given other `Limits`).
 - Every receive buffer starts aligned (iceoryx2 payload alignment, Aeron's
   32-byte-aligned frames, an aligned TCP read buffer), so `&[u32]` and
   `&[Tick]` can be borrowed in place.
@@ -119,6 +126,22 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   point into the buffer. Messages without such lists need no scratch memory.
 - Encoding measures the size, borrows a buffer of that size, and writes into it.
 - Not SBE-compatible: no SBE header or schema IDs.
+
+As built (`rpc_core::flat`):
+
+- Lengths, counts and enum variant indexes are `u32`s, each padded to 4.
+  An `Option` is a list of no items or one. Tuples are laid out as structs.
+- A list of fixed-size items pads before its first item, so an empty one has
+  no padding.
+- A `Flat` type has at most one lifetime, which its borrowed fields share.
+- A borrowed list of items that own data (`&'a [String]`) fails to compile:
+  scratch memory never runs destructors. Such lists use `Vec<T>`.
+- `usize` and `isize` are not `Fixed`: their size depends on the machine.
+- `Fixed` is a safe trait over zerocopy's: reading and writing go through
+  zerocopy's checked conversions, with no unsafe code in rpc. Generic `Fixed`
+  types are fixed when their type parameters are.
+- The traits are `rpc::flat::Flat` and `rpc::flat::Fixed`; `rpc::Flat` and
+  `rpc::Fixed` are the formats and the derives.
 
 ### Frames carry one argument
 
@@ -269,8 +292,11 @@ completes.
    index; `Format` and `Carry`; `Postcard`; `#[rpc]` and `#[rpc(local)]`.
    Existing tests and examples move to `TcpTransport::<Postcard>` and
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
-2. **Flat and Fixed.** The derives and layout, borrowed message types,
-   `Received` for replies, lent buffers, and the direct transport.
+2. **Flat and Fixed.** Done: the derives and layout, and the `Flat` and
+   `Fixed` formats for owned messages over TCP and in memory. To do:
+   borrowed message types in handlers, `Received` for replies, lent buffers,
+   the direct transport, and the peer check (until then, flat messages go
+   only between peers of the same target architecture).
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 

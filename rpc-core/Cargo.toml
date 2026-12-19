@@ -13,6 +13,10 @@ workspace = true
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Checks fixed-size messages, which derive its traits.
+zerocopy = "0.8"
+# Scratch memory for lists of variable-size items read in place.
+bumpalo = { version = "3", features = ["collections"] }
 
 # Accept-error codes with no stable io::ErrorKind. Already a dependency of tokio.
 [target.'cfg(unix)'.dependencies]
