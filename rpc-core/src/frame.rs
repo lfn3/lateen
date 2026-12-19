@@ -30,7 +30,7 @@
 //! | Batch header | `flags: u8` (bit 0: has an origin, bit 1: has a committed position), then if set `origin_stream: u64`, `origin_position: u64`, then if set `committed: u64`, then `count: u32` |
 //! | Request item | `kind: u8` = 0, `method: u32`, `service_len: u16`, the service name in UTF-8, the argument |
 //! | Call item | `kind: u8` = 1, `session: u64`, `call: u64`, then as a request item |
-//! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or nothing |
+//! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or an empty body |
 //! | Event item | `kind: u8` = 3, `method: u32`, the body |
 //! | Control item | `kind: u8` = 4, `code: u8` (0 going away) |
 
@@ -296,14 +296,12 @@ impl Batch<OutputItem<Vec<u8>>> {
         let items = raw
             .into_iter()
             .filter_map(|item| match item {
-                Raw::Reply { call, status, body } => {
-                    let payload = match status {
-                        STATUS_OK => WireResponse::Ok(bodies.take(body)),
-                        STATUS_ERR => WireResponse::Err(bodies.take(body)),
-                        STATUS_PROTOCOL_ERROR => WireResponse::ProtocolError(
-                            String::from_utf8_lossy(&bodies.take(body)).into_owned(),
-                        ),
-                        _ => WireResponse::ShuttingDown,
+                Raw::Reply { call, payload } => {
+                    let payload = match payload {
+                        WireResponse::Ok(body) => WireResponse::Ok(bodies.take(body)),
+                        WireResponse::Err(body) => WireResponse::Err(bodies.take(body)),
+                        WireResponse::ProtocolError(msg) => WireResponse::ProtocolError(msg),
+                        WireResponse::ShuttingDown => WireResponse::ShuttingDown,
                     };
                     Some(OutputItem::Reply(ReplyItem { call, payload }))
                 }
@@ -374,8 +372,7 @@ enum Raw {
     },
     Reply {
         call: CallId,
-        status: u8,
-        body: Range<usize>,
+        payload: WireResponse<Range<usize>>,
     },
     Event {
         method: u32,
@@ -445,15 +442,26 @@ fn read_raw(
             (Direction::Outputs, KIND_REPLY) => {
                 let call = r.call()?;
                 calls.push(call);
-                let status = r.u8("a status")?;
-                if status > STATUS_SHUTTING_DOWN {
-                    return Err(format!("unknown status {status}"));
-                }
-                Raw::Reply {
-                    call,
-                    status,
-                    body: r.body()?,
-                }
+                // Each payload has one encoding, so a reply re-encodes to the
+                // bytes it was read from.
+                let payload = match r.u8("a status")? {
+                    STATUS_OK => WireResponse::Ok(r.body()?),
+                    STATUS_ERR => WireResponse::Err(r.body()?),
+                    STATUS_PROTOCOL_ERROR => {
+                        let msg = r.body()?;
+                        let msg = std::str::from_utf8(&r.bytes[msg])
+                            .map_err(|_| "the protocol error message is not UTF-8")?;
+                        WireResponse::ProtocolError(msg.to_string())
+                    }
+                    STATUS_SHUTTING_DOWN => {
+                        if !r.body()?.is_empty() {
+                            return Err("a body on a shutting-down reply".into());
+                        }
+                        WireResponse::ShuttingDown
+                    }
+                    other => return Err(format!("unknown status {other}")),
+                };
+                Raw::Reply { call, payload }
             }
             (Direction::Outputs, KIND_EVENT) => Raw::Event {
                 method: r.u32("a method index")?,
@@ -690,6 +698,31 @@ mod tests {
         assert_eq!(err.calls(), [CALL]);
     }
 
+    /// Replies with more than one encoding of the same payload are refused.
+    #[test]
+    fn a_reply_payload_has_one_encoding() {
+        let reply = |payload| {
+            Batch::of(OutputItem::Reply(ReplyItem {
+                call: CALL,
+                payload,
+            }))
+            .to_bytes()
+            .unwrap()
+        };
+        // The status follows the batch header (5 bytes), kind and call id.
+        let status = 5 + 1 + 16;
+
+        let mut not_utf8 = reply(WireResponse::ProtocolError("x".into()));
+        *not_utf8.last_mut().unwrap() = 0xFF;
+        let err = Batch::<OutputItem<Vec<u8>>>::from_bytes(not_utf8).unwrap_err();
+        assert_eq!(err.calls(), [CALL]);
+
+        let mut shutting_down_with_body = reply(WireResponse::Ok(vec![1]));
+        shutting_down_with_body[status] = STATUS_SHUTTING_DOWN;
+        let err = Batch::<OutputItem<Vec<u8>>>::from_bytes(shutting_down_with_body).unwrap_err();
+        assert_eq!(err.calls(), [CALL]);
+    }
+
     #[test]
     fn items_travel_one_way() {
         let control = Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::GoingAway));
@@ -705,5 +738,295 @@ mod tests {
         let mut bytes = Batch::of(request(None, b"")).to_bytes().unwrap();
         bytes.push(0);
         assert!(Batch::<RequestItem<Vec<u8>>>::from_bytes(bytes).is_err());
+    }
+
+    /// Decoding bytes a peer could send: garbage, and valid batches with a
+    /// few edits, which get past the header checks.
+    mod arbitrary_bytes {
+        use super::*;
+        use hegel::TestCase;
+        use hegel::generators as gs;
+
+        /// Requests decode without panicking, re-encode to exactly the bytes
+        /// they were read from, and on failure name only calls in the input.
+        #[hegel::test(test_cases = 1000)]
+        fn request_bytes(tc: TestCase) {
+            check::<RequestItem<Vec<u8>>>(&tc);
+        }
+
+        /// As `request_bytes`, for a server's outputs.
+        #[hegel::test(test_cases = 1000)]
+        fn output_bytes(tc: TestCase) {
+            check::<OutputItem<Vec<u8>>>(&tc);
+        }
+
+        /// Lets each property run on requests and outputs alike.
+        trait Item: Sized + fmt::Debug {
+            fn draw(tc: &TestCase) -> Self;
+            fn call(&self) -> Option<CallId>;
+            fn encode(batch: &Batch<Self>) -> Vec<u8>;
+            fn decode(bytes: Vec<u8>) -> Result<Batch<Self>, FrameError>;
+        }
+
+        impl Item for RequestItem<Vec<u8>> {
+            fn draw(tc: &TestCase) -> Self {
+                RequestItem {
+                    call: tc.draw(gs::booleans()).then(|| draw_call(tc)),
+                    service: tc.draw(gs::text().max_size(8)),
+                    method: tc.draw(gs::integers()),
+                    body: draw_body(tc),
+                }
+            }
+
+            fn call(&self) -> Option<CallId> {
+                self.call
+            }
+
+            fn encode(batch: &Batch<Self>) -> Vec<u8> {
+                batch.to_bytes().unwrap()
+            }
+
+            fn decode(bytes: Vec<u8>) -> Result<Batch<Self>, FrameError> {
+                Batch::<Self>::from_bytes(bytes)
+            }
+        }
+
+        impl Item for OutputItem<Vec<u8>> {
+            fn draw(tc: &TestCase) -> Self {
+                let reply = |payload| {
+                    OutputItem::Reply(ReplyItem {
+                        call: draw_call(tc),
+                        payload,
+                    })
+                };
+                match tc.draw(gs::integers::<u8>().max_value(5)) {
+                    0 => reply(WireResponse::Ok(draw_body(tc))),
+                    1 => reply(WireResponse::Err(draw_body(tc))),
+                    2 => reply(WireResponse::ProtocolError(tc.draw(gs::text().max_size(8)))),
+                    3 => reply(WireResponse::ShuttingDown),
+                    4 => OutputItem::Event(EventItem {
+                        method: tc.draw(gs::integers()),
+                        body: draw_body(tc),
+                    }),
+                    _ => OutputItem::Control(ControlItem::GoingAway),
+                }
+            }
+
+            fn call(&self) -> Option<CallId> {
+                match self {
+                    OutputItem::Reply(reply) => Some(reply.call),
+                    _ => None,
+                }
+            }
+
+            fn encode(batch: &Batch<Self>) -> Vec<u8> {
+                batch.to_bytes().unwrap()
+            }
+
+            fn decode(bytes: Vec<u8>) -> Result<Batch<Self>, FrameError> {
+                Batch::<Self>::from_bytes(bytes)
+            }
+        }
+
+        fn draw_call(tc: &TestCase) -> CallId {
+            CallId {
+                session: tc.draw(gs::integers()),
+                number: tc.draw(gs::integers()),
+            }
+        }
+
+        fn draw_body(tc: &TestCase) -> Vec<u8> {
+            tc.draw(gs::binary().max_size(8))
+        }
+
+        struct Input {
+            bytes: Vec<u8>,
+            /// The calls of a valid batch that lie wholly before its first
+            /// edit, so the decoder must read them.
+            intact: Vec<CallId>,
+            /// The only edit cut the batch short, so `intact` are all the
+            /// calls the decoder can read.
+            truncated: bool,
+        }
+
+        fn draw_input<I: Item>(tc: &TestCase) -> Input {
+            let unknown = |bytes| Input {
+                bytes,
+                intact: Vec::new(),
+                truncated: false,
+            };
+            match tc.draw(gs::integers::<u8>().max_value(9)) {
+                0 => return unknown(tc.draw(gs::binary().max_size(64))),
+                1..5 => return unknown(draw_shaped(tc)),
+                _ => {}
+            }
+            let (mut bytes, calls) = draw_valid::<I>(tc);
+            let edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+            let mut first = bytes.len();
+            let mut truncated = false;
+            for _ in 0..edits {
+                let len = bytes.len();
+                let at = tc.draw(gs::integers::<usize>().max_value(len));
+                let kind = tc.draw(gs::integers::<u8>().max_value(3));
+                match kind {
+                    // Kinds, statuses, flags and most lengths are small.
+                    0 if at < len => {
+                        bytes[at] = if tc.draw(gs::booleans()) {
+                            tc.draw(gs::integers::<u8>().max_value(4))
+                        } else {
+                            tc.draw(gs::integers())
+                        }
+                    }
+                    1 => bytes.truncate(at),
+                    2 => {
+                        let extra = tc.draw(gs::binary().max_size(8));
+                        bytes.splice(at..at, extra);
+                    }
+                    _ => {
+                        let n = tc.draw(gs::integers::<usize>().max_value(len - at));
+                        bytes.drain(at..at + n);
+                    }
+                }
+                first = first.min(at);
+                truncated = edits == 1 && kind == 1 && at < len;
+            }
+            let intact = calls
+                .into_iter()
+                .filter(|&(end, _)| end <= first)
+                .map(|(_, call)| call)
+                .collect();
+            Input {
+                bytes,
+                intact,
+                truncated,
+            }
+        }
+
+        /// Bytes laid out field by field as a batch, of either direction, but
+        /// with each tag, status and length drawn on its own, so that fields
+        /// disagree with each other in ways few byte edits would reach.
+        fn draw_shaped(tc: &TestCase) -> Vec<u8> {
+            let small = |max: u8| tc.draw(gs::integers::<u8>().max_value(max));
+            let any = |out: &mut Vec<u8>, n: usize| {
+                out.extend(tc.draw(gs::binary().min_size(n).max_size(n)));
+            };
+            let lied = |honest: usize| {
+                if tc.draw(gs::weighted_booleans(0.1)) {
+                    usize::from(small(10))
+                } else {
+                    honest
+                }
+            };
+            let body = |out: &mut Vec<u8>| {
+                let data = tc.draw(gs::binary().max_size(8));
+                let len = u32::try_from(lied(data.len())).unwrap();
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend(data);
+            };
+
+            let mut out = Vec::new();
+            let flags = small(4);
+            out.push(flags);
+            if flags & HAS_ORIGIN != 0 {
+                any(&mut out, 16);
+            }
+            if flags & HAS_COMMITTED != 0 {
+                any(&mut out, 8);
+            }
+            let items = usize::from(small(4));
+            let count = u32::try_from(lied(items)).unwrap();
+            out.extend_from_slice(&count.to_le_bytes());
+            for _ in 0..items {
+                let kind = small(5);
+                out.push(kind);
+                if matches!(kind, KIND_CALL | KIND_REPLY) {
+                    any(&mut out, 16);
+                }
+                match kind {
+                    KIND_REQUEST | KIND_CALL => {
+                        any(&mut out, 4);
+                        let service = if tc.draw(gs::booleans()) {
+                            tc.draw(gs::text().max_size(4)).into_bytes()
+                        } else {
+                            tc.draw(gs::binary().max_size(4))
+                        };
+                        let len = u16::try_from(lied(service.len())).unwrap();
+                        out.extend_from_slice(&len.to_le_bytes());
+                        out.extend(service);
+                        body(&mut out);
+                    }
+                    KIND_REPLY => {
+                        out.push(small(4));
+                        body(&mut out);
+                    }
+                    KIND_EVENT => {
+                        any(&mut out, 4);
+                        body(&mut out);
+                    }
+                    _ => out.push(small(1)),
+                }
+            }
+            out
+        }
+
+        /// A valid batch's bytes, and each call id with the offset just past
+        /// it.
+        fn draw_valid<I: Item>(tc: &TestCase) -> (Vec<u8>, Vec<(usize, CallId)>) {
+            let mut batch = Batch::<I> {
+                origin: tc.draw(gs::booleans()).then(|| Origin {
+                    stream: tc.draw(gs::integers()),
+                    position: tc.draw(gs::integers()),
+                }),
+                committed: tc.draw(gs::optional(gs::integers())),
+                items: Vec::new(),
+            };
+            let mut calls = Vec::new();
+            for _ in 0..tc.draw(gs::integers::<usize>().max_value(4)) {
+                let item = I::draw(tc);
+                if let Some(call) = item.call() {
+                    // The count has a fixed width, so the encoding so far ends
+                    // where this item starts; its id follows its kind byte.
+                    calls.push((I::encode(&batch).len() + 1 + 16, call));
+                }
+                batch.items.push(item);
+            }
+            (I::encode(&batch), calls)
+        }
+
+        fn check<I: Item>(tc: &TestCase) {
+            let input = draw_input::<I>(tc);
+            match I::decode(input.bytes.clone()) {
+                Ok(batch) => {
+                    assert!(!input.truncated, "accepted a cut batch: {batch:?}");
+                    assert_eq!(I::encode(&batch), input.bytes, "accepted {batch:?}");
+                }
+                Err(err) => {
+                    let calls = err.calls();
+                    if input.truncated {
+                        assert_eq!(calls, input.intact);
+                    } else {
+                        assert!(calls.starts_with(&input.intact), "{err}: {calls:?}");
+                    }
+                    assert!(occur_in_order(calls, &input.bytes), "{err}: {calls:?}");
+                }
+            }
+        }
+
+        /// Whether each call's id occurs in `bytes`, after the previous one's.
+        fn occur_in_order(calls: &[CallId], bytes: &[u8]) -> bool {
+            let mut rest = bytes;
+            calls.iter().all(|call| {
+                let mut id = [0; 16];
+                id[..8].copy_from_slice(&call.session.to_le_bytes());
+                id[8..].copy_from_slice(&call.number.to_le_bytes());
+                match rest.windows(16).position(|window| window == id) {
+                    Some(at) => {
+                        rest = &rest[at + 16..];
+                        true
+                    }
+                    None => false,
+                }
+            })
+        }
     }
 }
