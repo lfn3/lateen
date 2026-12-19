@@ -194,7 +194,7 @@ constructor that takes an `Arc<H>`, such as `from_arc`, or
 
 | Today | On streams |
 |---|---|
-| `RequestFrame { id, service, payload }` | A request item: method and body, and for a call a session and call id. Fire-and-forget leaves them out. |
+| `RequestFrame { id, service, payload }` | A request item: service, method and body, and for a call a session and call id. Fire-and-forget leaves them out. The service stays because one input stream, such as a TCP connection, can carry requests for several services. |
 | `ResponseFrame` | A reply item on the service's output stream. |
 | `RpcSink` / `RpcSource` | A `Publication` for requests and a `Subscription` to the service's output stream. |
 | `MultiplexedTransport` | Mostly unchanged: call ids, waiters and going-away, on top of a publication and a subscription. |
@@ -447,7 +447,9 @@ topology and should do that; rpc core should document it.
   the wire unit is a batch of items (TCP sends batches of one); request items
   carry an optional session and call id; going-away is a control item. Add a
   dispatcher constructor that shares a handler (`from_arc`). Keep
-  `Dispatchers` independent of connections and call ids.
+  `Dispatchers` independent of connections and call ids. PR #35 does all of
+  this, with `Batch`, `RequestItem`, `OutputItem` and `CallId` in
+  `rpc-core`'s `frame` module.
 - **Stage 2.** The direct transport queues what is appended instead of
   running handlers inline.
 - **Stage 3.** `Publication` and `Subscription`; `MultiplexedTransport`
