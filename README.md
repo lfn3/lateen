@@ -591,6 +591,56 @@ async fn connect() -> std::io::Result<(KvStoreClient<Tcp>, HealthClient<Tcp>)> {
 `InMemoryTransport::<Postcard>::builder()` takes several `register` calls in
 the same way.
 
+One handler can implement several services. Share it between their
+dispatchers with `from_arc`:
+
+```rust
+use rpc::{InMemoryTransport, Postcard};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+#[rpc::rpc]
+pub trait Orders {
+    async fn place(&self, item: String);
+}
+
+#[rpc::rpc]
+pub trait Stats {
+    async fn placed(&self) -> u64;
+}
+
+#[derive(Default)]
+struct Shop {
+    placed: AtomicU64,
+}
+
+impl Orders for Shop {
+    async fn place(&self, _item: String) {
+        self.placed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Stats for Shop {
+    async fn placed(&self) -> u64 {
+        self.placed.load(Ordering::Relaxed)
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let shop = Arc::new(Shop::default());
+    let transport = InMemoryTransport::<Postcard>::builder()
+        .register(OrdersDispatcher::from_arc(Arc::clone(&shop)))
+        .register(StatsDispatcher::from_arc(shop))
+        .build();
+
+    OrdersClient::new(transport.clone()).place("tea".into()).await.unwrap();
+    assert_eq!(StatsClient::new(transport).placed().await.unwrap(), 1);
+}
+```
+
 ## Wrapping a transport
 
 `Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding

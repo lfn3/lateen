@@ -13,7 +13,8 @@ use syn::{
 /// - `XxxRequest` — an enum with one variant per method, holding its argument
 /// - `XxxResponse` — an enum with one variant per method, holding its reply
 /// - `XxxClient<T: Transport>` — call service methods over any transport
-/// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl
+/// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
+///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
 ///
 /// Nothing is derived on the message types, and none of the generated code
 /// names a wire format.
@@ -413,8 +414,15 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         }
 
         impl<H: #trait_ident> #dispatcher_ident<H> {
+            /// A dispatcher that calls `handler`.
             pub fn new(handler: H) -> Self {
-                Self { handler: ::std::sync::Arc::new(handler) }
+                Self::from_arc(::std::sync::Arc::new(handler))
+            }
+
+            /// A dispatcher that calls a shared `handler`, such as one that
+            /// also implements other services, each with its own dispatcher.
+            pub fn from_arc(handler: ::std::sync::Arc<H>) -> Self {
+                Self { handler }
             }
         }
 
