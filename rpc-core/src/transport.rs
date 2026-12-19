@@ -1,7 +1,7 @@
 use crate::{
     BoxFuture, CallError, Format, WireResponse, codec,
     error::TransportError,
-    frame::{RequestFrame, ResponseFrame},
+    frame::{Batch, OutputItem, RequestItem},
 };
 use std::{
     future::Future,
@@ -221,7 +221,7 @@ impl<T: EncodedTransport> Transport for T {
     }
 }
 
-/// Sends a single [`RequestFrame`] over some underlying channel.
+/// Sends [`Batch`]es of requests over some underlying channel.
 ///
 /// Implementations handle framing and I/O; the correlation/multiplexing layer
 /// lives in [`MultiplexedTransport`](crate::mux::MultiplexedTransport).
@@ -229,21 +229,21 @@ pub trait RpcSink: Send + Sync + 'static {
     /// The format of the bodies this sink sends.
     type Format: Format;
 
-    /// Sends one frame. Returns once it is written, or at least once there is
+    /// Sends one batch. Returns once it is written, or at least once there is
     /// room for it, so a caller sending in a loop keeps to the connection's
     /// pace.
     fn send(
         &self,
-        frame: RequestFrame<Body<Self::Format>>,
+        batch: Batch<RequestItem<Body<Self::Format>>>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
 
-    /// Waits until every frame sent before it has been written. A sink whose
-    /// `send` returns once the frame is written needs nothing here.
+    /// Waits until every batch sent before it has been written. A sink whose
+    /// `send` returns once the batch is written needs nothing here.
     fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_ {
         std::future::ready(Ok(()))
     }
 
-    /// Closes the sending side once the frames already sent have gone, so the
+    /// Closes the sending side once the batches already sent have gone, so the
     /// server sees that no more requests are coming.
     ///
     /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this
@@ -253,22 +253,23 @@ pub trait RpcSink: Send + Sync + 'static {
     fn close(&self) {}
 }
 
-/// Receives a single [`ResponseFrame`] from some underlying channel.
+/// Receives [`Batch`]es of replies, events and control items from some
+/// underlying channel.
 ///
 /// Only the driver of a
 /// [`MultiplexedTransport`](crate::mux::MultiplexedTransport) calls this, one
 /// call at a time, so no external synchronization is needed.
 ///
-/// For a frame that arrived whole but would not decode, return
-/// [`TransportError::UndecodableResponse`] if its call id can still be read:
-/// only that call fails. Any other error ends the connection.
+/// For a batch that arrived whole but would not decode, return
+/// [`TransportError::UndecodableResponse`] with the call ids that can still be
+/// read: only those calls fail. Any other error ends the connection.
 pub trait RpcSource: Send + 'static {
     /// The format of the bodies this source receives.
     type Format: Format;
 
     fn recv(
         &mut self,
-    ) -> impl Future<Output = Result<ResponseFrame<Body<Self::Format>>, TransportError>> + Send + '_;
+    ) -> impl Future<Output = Result<Batch<OutputItem<Body<Self::Format>>>, TransportError>> + Send + '_;
 }
 
 /// Answers the requests of one service.

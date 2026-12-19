@@ -1,3 +1,4 @@
+use crate::frame::CallId;
 use thiserror::Error;
 
 /// Any error, boxed: what a [`Format`](crate::Format) or a frame reports.
@@ -15,11 +16,11 @@ pub enum TransportError {
     /// A request could not be encoded, or a frame would not decode.
     #[error("serialization error")]
     Serialization(#[source] BoxError),
-    /// The reply to call `id` arrived but would not decode. Other calls on the
-    /// connection are unaffected.
+    /// A batch holding the replies to `calls` arrived but would not decode.
+    /// Other calls on the connection are unaffected.
     #[error("undecodable response")]
     UndecodableResponse {
-        id: u32,
+        calls: Vec<CallId>,
         #[source]
         source: BoxError,
     },

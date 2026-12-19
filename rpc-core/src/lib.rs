@@ -19,7 +19,7 @@ pub use call::Call;
 pub use dispatch::Dispatchers;
 pub use error::{BoxError, CallError, TransportError};
 pub use format::{Carry, Direct, Encodes, Format};
-pub use frame::WireResponse;
+pub use frame::{CallId, WireResponse};
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use server::{Listener, Server, Shutdown};

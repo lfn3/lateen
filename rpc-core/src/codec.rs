@@ -14,8 +14,8 @@ use crate::{
 };
 
 /// Encodes a request's argument as the body of a
-/// [`RequestFrame`](crate::frame::RequestFrame). Its method's index, for the
-/// frame's header, is [`req.method_index()`](crate::ServiceRequest::method_index).
+/// [`RequestItem`](crate::frame::RequestItem). Its method's index, for the
+/// item's header, is [`req.method_index()`](crate::ServiceRequest::method_index).
 pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, CallError<!>> {
     req.write_request()
         .map_err(|e| CallError::Serialization(Box::new(e)))

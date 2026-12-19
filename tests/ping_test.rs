@@ -312,7 +312,6 @@ async fn tcp_unknown_service_is_protocol_error() {
 
 #[tokio::test]
 async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
-    use rpc::frame::ResponseFrame;
     use rpc::framing::{read_frame, write_frame};
 
     let port = start_server().await;
@@ -332,25 +331,82 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
         .await
         .expect("server did not answer after a malformed frame")
         .unwrap();
-    let response = ResponseFrame::from_bytes(raw).unwrap();
-    assert_eq!(response.id, 7);
+    let response = reply_from(raw);
+    assert_eq!(response.call.number, 7);
     assert_eq!(ping_reply(response).echo, "pong: after");
 }
 
-/// The frame a client sends to ping with `text`, as call `id`.
-fn ping_frame(id: u32, text: &str) -> Vec<u8> {
+/// The request a client sends to ping with `text`, as call `id`.
+fn ping_request(id: u64, text: &str) -> rpc::frame::RequestItem<Vec<u8>> {
     let req = PingServiceRequest::Ping(PingRequest { text: text.into() });
-    let frame = rpc::frame::RequestFrame {
-        id: Some(id),
+    rpc::frame::RequestItem {
+        call: Some(rpc::CallId {
+            session: 1,
+            number: id,
+        }),
         service: "PingService".into(),
         method: req.method_index(),
         body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+    }
+}
+
+/// A batch holding just [`ping_request`].
+fn ping_frame(id: u64, text: &str) -> Vec<u8> {
+    rpc::frame::Batch::of(ping_request(id, text))
+        .to_bytes()
+        .unwrap()
+}
+
+/// A server answers every call in a batch, each with its own reply.
+#[tokio::test]
+async fn tcp_server_answers_each_call_in_a_batch() {
+    use rpc::framing::{read_frame, write_frame};
+
+    let port = start_server().await;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let batch = rpc::frame::Batch {
+        origin: None,
+        committed: None,
+        items: vec![ping_request(1, "one"), ping_request(2, "two")],
     };
-    frame.to_bytes().unwrap()
+    write_frame(&mut stream, &batch.to_bytes().unwrap())
+        .await
+        .unwrap();
+
+    let mut echoes = Vec::new();
+    for _ in 0..2 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .expect("server did not answer every call in the batch")
+            .unwrap();
+        let reply = reply_from(raw);
+        echoes.push((reply.call.number, ping_reply(reply).echo));
+    }
+    echoes.sort();
+    assert_eq!(
+        echoes,
+        [(1, "pong: one".to_string()), (2, "pong: two".to_string())]
+    );
+}
+
+/// The only item of a batch the server sent.
+fn output_from(raw: Vec<u8>) -> rpc::frame::OutputItem<Vec<u8>> {
+    let batch = rpc::frame::Batch::<rpc::frame::OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+    let [item] = <[_; 1]>::try_from(batch.items).unwrap();
+    item
+}
+
+fn reply_from(raw: Vec<u8>) -> rpc::frame::ReplyItem<Vec<u8>> {
+    match output_from(raw) {
+        rpc::frame::OutputItem::Reply(reply) => reply,
+        other => panic!("expected a reply, got {other:?}"),
+    }
 }
 
 /// The reply in a response to a ping.
-fn ping_reply(response: rpc::frame::ResponseFrame<Vec<u8>>) -> PingResponse {
+fn ping_reply(response: rpc::frame::ReplyItem<Vec<u8>>) -> PingResponse {
     let rpc::WireResponse::Ok(body) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
@@ -362,7 +418,6 @@ fn ping_reply(response: rpc::frame::ResponseFrame<Vec<u8>>) -> PingResponse {
 
 #[tokio::test]
 async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
-    use rpc::frame::ResponseFrame;
     use rpc::framing::{read_frame, write_frame};
 
     let port = start_server().await;
@@ -370,8 +425,11 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .await
         .unwrap();
 
-    // An id, then too few bytes for a method index.
-    let mut body = 42u32.to_le_bytes().to_vec();
+    // A batch of one call, whose id is followed by too few bytes for a
+    // method index.
+    let mut body = vec![0, 1, 0, 0, 0, 1];
+    body.extend_from_slice(&1u64.to_le_bytes());
+    body.extend_from_slice(&42u64.to_le_bytes());
     body.extend_from_slice(&[0xFF; 3]);
     write_frame(&mut stream, &body).await.unwrap();
 
@@ -379,8 +437,8 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
         .await
         .expect("server did not answer an undecodable frame with a readable id")
         .unwrap();
-    let response = ResponseFrame::from_bytes(raw).unwrap();
-    assert_eq!(response.id, 42);
+    let response = reply_from(raw);
+    assert_eq!(response.call.number, 42);
     assert!(
         matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
         "expected WireResponse::ProtocolError, got {:?}",
@@ -408,7 +466,6 @@ impl rpc::Listener for ChannelListener {
 
 #[tokio::test]
 async fn serve_listener_tells_queued_connections_it_is_going_away() {
-    use rpc::frame::ResponseFrame;
     use rpc::framing::read_frame;
 
     // Triggered before serving, so the connection is only reachable through
@@ -430,12 +487,14 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
         .await
         .expect("queued connection was not told the server is going away")
         .unwrap();
-    let going_away = ResponseFrame::from_bytes(raw).unwrap();
-    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
-    assert!(matches!(
-        going_away.payload,
-        rpc::WireResponse::ShuttingDown
-    ));
+    let going_away = output_from(raw);
+    assert!(
+        matches!(
+            going_away,
+            rpc::frame::OutputItem::Control(rpc::frame::ControlItem::GoingAway)
+        ),
+        "got {going_away:?}"
+    );
 
     drop(client);
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -447,7 +506,6 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
 
 #[tokio::test]
 async fn serve_listener_serves_a_custom_listener_until_it_fails() {
-    use rpc::frame::ResponseFrame;
     use rpc::framing::{read_frame, write_frame};
 
     let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -463,8 +521,7 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
         .await
         .unwrap();
     let raw = read_frame(&mut client).await.unwrap();
-    let response = ResponseFrame::from_bytes(raw).unwrap();
-    assert_eq!(ping_reply(response).echo, "pong: duplex");
+    assert_eq!(ping_reply(reply_from(raw)).echo, "pong: duplex");
 
     drop(conn_tx);
     let err = tokio::time::timeout(std::time::Duration::from_secs(5), server)

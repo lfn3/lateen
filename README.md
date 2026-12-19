@@ -463,7 +463,7 @@ async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<
 | Variant | When you get it |
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
-| `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the response frame itself would not decode (`UndecodableResponse`; other calls carry on). |
+| `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
 | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
 | `Serialization(BoxError)` | The transport's format could not write the request or read the reply. With `Postcard`, the error is a `PostcardError`. |
 
@@ -747,14 +747,16 @@ A connection that is going away fails every call the same way, so retrying
 on it does not help: wrap a transport that picks a connection for each
 call, such as one that reconnects.
 
-To carry calls over something other than TCP, implement `RpcSink` (send a
-request frame) and `RpcSource` (receive a response frame) for your channel and
+To carry calls over something other than TCP, implement `RpcSink` (send
+batches of requests) and `RpcSource` (receive batches of replies) for your channel and
 pass them to `MultiplexedTransport::new`, which handles call IDs and matching
 replies to callers. `MultiplexedTransport::with_driver` does the same without
 spawning, returning the driver for you to run. `TcpTransport<F>` is
-`MultiplexedTransport<TcpSink<F>>`. A channel that carries bytes can lay
-frames out with `RequestFrame::to_bytes` and `ResponseFrame::from_bytes`, as
-TCP does.
+`MultiplexedTransport<TcpSink<F>>`. What a sink sends and a source receives
+is a `Batch` of items (see the `frame` module): requests one way; replies,
+events and control items such as going-away the other. A channel that
+carries bytes can lay batches out with `Batch::to_bytes` and
+`Batch::from_bytes`, as TCP does.
 
 On the server side, `Dispatchers` holds registered dispatchers and answers
 an encoded request, given its service name, method index and body, with the

@@ -5,25 +5,33 @@ use std::time::Duration;
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use rpc::{EncodedTransport, MultiplexedTransport, Postcard, RpcSink, RpcSource, TransportError};
+use rpc::{
+    CallId, EncodedTransport, MultiplexedTransport, Postcard, RpcSink, RpcSource, TransportError,
+    frame::{Batch, ControlItem, OutputItem, ReplyItem, RequestItem},
+};
 use tokio::sync::mpsc;
 
-type RequestFrame = rpc::frame::RequestFrame<Vec<u8>>;
-type ResponseFrame = rpc::frame::ResponseFrame<Vec<u8>>;
+type Request = RequestItem<Vec<u8>>;
+type Outputs = Batch<OutputItem<Vec<u8>>>;
 type WireResponse = rpc::WireResponse<Vec<u8>>;
 
 // ── Mock sinks and sources ────────────────────────────────────────────────────
 
-/// Forwards every sent frame to the test over a channel.
+/// Forwards every request it sends to the test over a channel.
 struct ChannelSink {
-    tx: mpsc::UnboundedSender<RequestFrame>,
+    tx: mpsc::UnboundedSender<Request>,
 }
 
 impl RpcSink for ChannelSink {
     type Format = Postcard;
 
-    async fn send(&self, frame: RequestFrame) -> Result<(), TransportError> {
-        self.tx.send(frame).map_err(|_| TransportError::SendError)
+    async fn send(&self, batch: Batch<Request>) -> Result<(), TransportError> {
+        for request in batch.items {
+            self.tx
+                .send(request)
+                .map_err(|_| TransportError::SendError)?;
+        }
+        Ok(())
     }
 }
 
@@ -33,21 +41,21 @@ struct FailingSink;
 impl RpcSink for FailingSink {
     type Format = Postcard;
 
-    async fn send(&self, _frame: RequestFrame) -> Result<(), TransportError> {
+    async fn send(&self, _batch: Batch<Request>) -> Result<(), TransportError> {
         Err(TransportError::SendError)
     }
 }
 
-/// Yields response frames fed in by the test. Reports `ConnectionClosed`
-/// once the test drops its sender.
+/// Yields batches fed in by the test. Reports `ConnectionClosed` once the
+/// test drops its sender.
 struct ChannelSource {
-    rx: mpsc::UnboundedReceiver<ResponseFrame>,
+    rx: mpsc::UnboundedReceiver<Outputs>,
 }
 
 impl RpcSource for ChannelSource {
     type Format = Postcard;
 
-    async fn recv(&mut self) -> Result<ResponseFrame, TransportError> {
+    async fn recv(&mut self) -> Result<Outputs, TransportError> {
         self.rx.recv().await.ok_or(TransportError::ConnectionClosed)
     }
 }
@@ -56,8 +64,8 @@ impl RpcSource for ChannelSource {
 
 struct Harness {
     transport: MultiplexedTransport<ChannelSink>,
-    requests: mpsc::UnboundedReceiver<RequestFrame>,
-    responses: mpsc::UnboundedSender<ResponseFrame>,
+    requests: mpsc::UnboundedReceiver<Request>,
+    responses: mpsc::UnboundedSender<Outputs>,
 }
 
 fn harness() -> Harness {
@@ -72,11 +80,11 @@ fn harness() -> Harness {
     }
 }
 
-fn ok(id: u32, body: &[u8]) -> ResponseFrame {
-    ResponseFrame {
-        id,
+fn ok(call: CallId, body: &[u8]) -> Outputs {
+    Batch::of(OutputItem::Reply(ReplyItem {
+        call,
         payload: WireResponse::Ok(body.to_vec()),
-    }
+    }))
 }
 
 /// Bounds every await on the transport so a regression shows up as a test
@@ -107,7 +115,7 @@ async fn request_frame_carries_service_method_and_body() {
     assert_eq!(req.method, 2);
     assert_eq!(req.body, vec![1, 2, 3]);
 
-    h.responses.send(ok(req.id.unwrap(), b"done")).unwrap();
+    h.responses.send(ok(req.call.unwrap(), b"done")).unwrap();
     let resp = within(call).await.unwrap().unwrap();
     assert_eq!(unwrap_ok(resp), b"done");
 }
@@ -121,7 +129,8 @@ async fn each_call_gets_a_distinct_id() {
     }
     let mut ids = Vec::new();
     for _ in 0..3 {
-        ids.push(within(h.requests.recv()).await.unwrap().id.unwrap());
+        let call = within(h.requests.recv()).await.unwrap().call.unwrap();
+        ids.push(call.number);
     }
     ids.sort_unstable();
     ids.dedup();
@@ -157,7 +166,7 @@ async fn responses_in_any_order_reach_the_right_caller(tc: TestCase) {
     order.sort_by_key(|&i| keys[i]);
     for i in order {
         let req = &requests[i];
-        h.responses.send(ok(req.id.unwrap(), &req.body)).unwrap();
+        h.responses.send(ok(req.call.unwrap(), &req.body)).unwrap();
     }
 
     for (i, call) in calls.into_iter().enumerate() {
@@ -171,11 +180,17 @@ async fn response_with_unknown_id_is_ignored() {
     let mut h = harness();
     let t = h.transport.clone();
     let call = tokio::spawn(async move { t.call_encoded("Svc", 0, vec![]).await });
-    let id = within(h.requests.recv()).await.unwrap().id.unwrap();
+    let id = within(h.requests.recv()).await.unwrap().call.unwrap();
 
     // A stray response must not be delivered to, or break, the pending call.
     h.responses
-        .send(ok(id.wrapping_add(1000), b"stray"))
+        .send(ok(
+            CallId {
+                number: id.number + 1000,
+                ..id
+            },
+            b"stray",
+        ))
         .unwrap();
     h.responses.send(ok(id, b"mine")).unwrap();
 
@@ -194,7 +209,7 @@ async fn fire_and_forget_is_sent_without_an_id() {
     }
     for i in 0..3u8 {
         let req = within(h.requests.recv()).await.unwrap();
-        assert_eq!((req.id, req.body), (None, vec![i]));
+        assert_eq!((req.call, req.body), (None, vec![i]));
     }
 }
 
@@ -219,8 +234,10 @@ async fn fire_and_forget_after_source_closes_fails() {
 #[tokio::test]
 async fn fire_and_forget_after_going_away_fails_unsent() {
     let mut h = harness();
-    h.responses.send(ResponseFrame::GOING_AWAY).unwrap();
-    // Let the reader task observe GOING_AWAY.
+    h.responses
+        .send(Batch::of(OutputItem::Control(ControlItem::GoingAway)))
+        .unwrap();
+    // Let the reader task observe going-away.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let err = within(h.transport.fire_and_forget_encoded("Svc", 0, vec![]))

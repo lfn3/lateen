@@ -1,7 +1,7 @@
 use crate::{
     Format,
     error::TransportError,
-    frame::{RequestFrame, ResponseFrame},
+    frame::{Batch, OutputItem, RequestItem},
     framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame},
     mux::MultiplexedTransport,
     transport::{RpcSink, RpcSource},
@@ -80,8 +80,8 @@ pub struct TcpSource<F> {
 impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
     type Format = F;
 
-    async fn send(&self, frame: RequestFrame<Vec<u8>>) -> Result<(), TransportError> {
-        let encoded = frame
+    async fn send(&self, batch: Batch<RequestItem<Vec<u8>>>) -> Result<(), TransportError> {
+        let encoded = batch
             .to_bytes()
             .map_err(|e| TransportError::Serialization(Box::new(e)))?;
         let prefix = encode_len_prefix(encoded.len(), DEFAULT_MAX_FRAME_SIZE)?;
@@ -123,18 +123,21 @@ impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
 impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
     type Format = F;
 
-    async fn recv(&mut self) -> Result<ResponseFrame<Vec<u8>>, TransportError> {
-        decode_response(read_frame(&mut self.read_half).await?)
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+        decode_outputs(read_frame(&mut self.read_half).await?)
     }
 }
 
-fn decode_response(bytes: Vec<u8>) -> Result<ResponseFrame<Vec<u8>>, TransportError> {
-    ResponseFrame::from_bytes(bytes).map_err(|e| match e.id() {
-        Some(id) => TransportError::UndecodableResponse {
-            id,
-            source: Box::new(e),
-        },
-        None => TransportError::Serialization(Box::new(e)),
+fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+    Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
+        if e.calls().is_empty() {
+            TransportError::Serialization(Box::new(e))
+        } else {
+            TransportError::UndecodableResponse {
+                calls: e.calls().to_vec(),
+                source: Box::new(e),
+            }
+        }
     })
 }
 
@@ -296,7 +299,12 @@ fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{format::Bytes, transport::EncodedTransport};
+    use crate::{
+        WireResponse,
+        format::Bytes,
+        frame::{CallId, ReplyItem},
+        transport::EncodedTransport,
+    };
     use futures_util::FutureExt;
     use std::{
         io,
@@ -334,14 +342,17 @@ mod tests {
     async fn requests_queued_together_are_written_together() {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
-        let frame = |id| RequestFrame {
-            id,
-            service: "S".into(),
-            method: 0,
-            body: vec![0; 8],
+        let call = |number| CallId { session: 7, number };
+        let batch = |number| {
+            Batch::of(RequestItem {
+                call: Some(call(number)),
+                service: "S".into(),
+                method: 0,
+                body: vec![0; 8],
+            })
         };
-        for id in 1..100 {
-            sink.send(frame(Some(id))).await.unwrap();
+        for number in 1..100 {
+            sink.send(batch(number)).await.unwrap();
         }
         // Polled once, so the flush is queued before the close.
         let mut flushed = std::pin::pin!(sink.flush());
@@ -360,10 +371,11 @@ mod tests {
         let writes = writes.0.lock().unwrap();
         assert_eq!(writes.len(), 1);
         let mut written = writes[0].as_slice();
-        for id in 1..100 {
+        for number in 1..100 {
             let len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
-            let decoded = RequestFrame::from_bytes(written[4..4 + len].to_vec()).unwrap();
-            assert_eq!(decoded.id, Some(id));
+            let decoded =
+                Batch::<RequestItem<_>>::from_bytes(written[4..4 + len].to_vec()).unwrap();
+            assert_eq!(decoded.items[0].call, Some(call(number)));
             written = &written[4 + len..];
         }
         assert!(written.is_empty());
@@ -375,14 +387,14 @@ mod tests {
     async fn send_refuses_oversized_frame() {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
-        let frame = RequestFrame {
-            id: Some(1),
+        let batch = Batch::of(RequestItem {
+            call: None,
             service: "S".into(),
             method: 0,
             body: vec![0u8; DEFAULT_MAX_FRAME_SIZE],
-        };
+        });
 
-        let err = sink.send(frame).await.unwrap_err();
+        let err = sink.send(batch).await.unwrap_err();
         let TransportError::Io(io_err) = err else {
             panic!("expected TransportError::Io, got {err:?}");
         };
@@ -390,25 +402,34 @@ mod tests {
         assert!(write_rx.try_recv().is_err());
     }
 
-    /// A response with an unknown status.
-    fn garbled_response(id: u32) -> Vec<u8> {
-        let mut bytes = id.to_le_bytes().to_vec();
-        bytes.extend([0xFF; 5]);
+    /// A batch holding a reply to `call`, with an unknown status.
+    fn garbled_reply(call: CallId) -> Vec<u8> {
+        let reply = ReplyItem {
+            call,
+            payload: WireResponse::Ok(vec![]),
+        };
+        let mut bytes = Batch::of(OutputItem::Reply(reply)).to_bytes().unwrap();
+        // After the batch header, the item's kind and its call id.
+        bytes[5 + 1 + 16] = 0xFF;
         bytes
     }
 
     #[test]
     fn decode_names_the_call_when_only_the_body_is_bad() {
-        let err = decode_response(garbled_response(42)).unwrap_err();
+        let call = CallId {
+            session: 1,
+            number: 42,
+        };
+        let err = decode_outputs(garbled_reply(call)).unwrap_err();
         assert!(
-            matches!(err, TransportError::UndecodableResponse { id: 42, .. }),
+            matches!(err, TransportError::UndecodableResponse { ref calls, .. } if calls == &[call]),
             "got {err:?}"
         );
     }
 
     #[test]
     fn decode_without_a_readable_id_is_a_serialization_error() {
-        let err = decode_response(vec![0xFF; 3]).unwrap_err();
+        let err = decode_outputs(vec![0xFF; 3]).unwrap_err();
         assert!(
             matches!(err, TransportError::Serialization(_)),
             "got {err:?}"
@@ -417,7 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn undecodable_response_fails_only_its_call() {
-        use crate::{WireResponse, framing::write_frame};
+        use crate::framing::write_frame;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let t = TcpTransport::<Bytes>::connect(listener.local_addr().unwrap())
@@ -426,7 +447,8 @@ mod tests {
         let (mut server, _) = listener.accept().await.unwrap();
         let mut next_request_id = async || {
             let raw = read_frame(&mut server).await.unwrap();
-            RequestFrame::from_bytes(raw).unwrap().id.unwrap()
+            let batch = Batch::<RequestItem<Vec<u8>>>::from_bytes(raw).unwrap();
+            batch.items[0].call.unwrap()
         };
 
         let bad = tokio::spawn({
@@ -440,14 +462,15 @@ mod tests {
         });
         let good_id = next_request_id().await;
 
-        write_frame(&mut server, &garbled_response(bad_id))
+        write_frame(&mut server, &garbled_reply(bad_id))
             .await
             .unwrap();
-        let reply = ResponseFrame {
-            id: good_id,
+        let reply = ReplyItem {
+            call: good_id,
             payload: WireResponse::Ok(vec![]),
         };
-        write_frame(&mut server, &reply.to_bytes()).await.unwrap();
+        let reply = Batch::of(OutputItem::Reply(reply)).to_bytes().unwrap();
+        write_frame(&mut server, &reply).await.unwrap();
 
         let err = bad.await.unwrap().unwrap_err();
         assert!(

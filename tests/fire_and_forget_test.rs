@@ -7,7 +7,7 @@ use hegel::{DefaultGenerator, TestCase};
 use rpc::{
     CallError, CarryRequest, Format, InMemoryTransport, Postcard, Server, Shutdown, TcpTransport,
     Transport, TransportError, WireResponse,
-    frame::{RequestFrame, ResponseFrame},
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
 };
@@ -66,26 +66,44 @@ async fn serve(server: Server<Postcard>) -> std::net::SocketAddr {
     addr
 }
 
-/// A frame as a client lays it out.
-fn frame(id: Option<u32>, service: &str, method: u32, body: Vec<u8>) -> Vec<u8> {
-    let frame = RequestFrame {
-        id,
+/// A request as a client lays it out: call `id`, or fire-and-forget.
+fn frame(id: Option<u64>, service: &str, method: u32, body: Vec<u8>) -> Vec<u8> {
+    let request = RequestItem {
+        call: id.map(|number| CallId { session: 1, number }),
         service: service.into(),
         method,
         body,
     };
-    frame.to_bytes().unwrap()
+    Batch::of(request).to_bytes().unwrap()
 }
 
 /// The frame a client sends for `req`.
-fn request<R: CarryRequest<Postcard>>(id: Option<u32>, req: R) -> Vec<u8> {
+fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
     let method = req.method_index();
     frame(id, R::SERVICE, method, req.write_request().unwrap())
 }
 
-async fn read_response(stream: &mut TcpStream) -> ResponseFrame<Vec<u8>> {
+/// The only item of the next batch the server sends.
+async fn read_output(stream: &mut TcpStream) -> OutputItem<Vec<u8>> {
     let raw = within(read_frame(stream)).await.unwrap();
-    ResponseFrame::from_bytes(raw).unwrap()
+    let batch = Batch::<OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+    let [item] = <[_; 1]>::try_from(batch.items).unwrap();
+    item
+}
+
+async fn read_reply(stream: &mut TcpStream) -> ReplyItem<Vec<u8>> {
+    match read_output(stream).await {
+        OutputItem::Reply(reply) => reply,
+        other => panic!("expected a reply, got {other:?}"),
+    }
+}
+
+async fn read_going_away(stream: &mut TcpStream) {
+    let item = read_output(stream).await;
+    assert!(
+        matches!(item, OutputItem::Control(ControlItem::GoingAway)),
+        "got {item:?}"
+    );
 }
 
 #[tokio::test]
@@ -141,7 +159,7 @@ async fn reaches_its_handler_over_tcp() {
     assert_eq!(rx.try_recv().unwrap(), "now");
 }
 
-/// A fire-and-forget request gets no response frame, even from a method
+/// A fire-and-forget request gets no reply, even from a method
 /// that has a reply: the next frame the server writes answers the call sent
 /// after it.
 #[tokio::test]
@@ -164,7 +182,7 @@ async fn gets_no_response_over_tcp() {
     let ping = request(Some(3), NotesRequest::Ping);
     write_frame(&mut stream, &ping).await.unwrap();
 
-    assert_eq!(read_response(&mut stream).await.id, 3);
+    assert_eq!(read_reply(&mut stream).await.call.number, 3);
     // Handlers run concurrently, so in any order. The call pings too.
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -234,16 +252,15 @@ async fn runs_when_read_after_shutdown_starts() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
 
     shutdown.trigger();
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
+    read_going_away(&mut stream).await;
 
     let note = request(None, NotesRequest::Note("late".into()));
     write_frame(&mut stream, &note).await.unwrap();
     let ping = request(Some(5), NotesRequest::Ping);
     write_frame(&mut stream, &ping).await.unwrap();
 
-    let refusal = read_response(&mut stream).await;
-    assert_eq!(refusal.id, 5);
+    let refusal = read_reply(&mut stream).await;
+    assert_eq!(refusal.call.number, 5);
     assert!(
         matches!(refusal.payload, WireResponse::ShuttingDown),
         "got {:?}",

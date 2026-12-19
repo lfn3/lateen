@@ -3,7 +3,9 @@
 
 use rpc::{
     CallError, CarryRequest, Postcard, Server, ServiceRequest, TcpTransport, TransportError,
-    frame::RequestFrame, framing::write_frame, rpc,
+    frame::{Batch, CallId, RequestItem},
+    framing::write_frame,
+    rpc,
 };
 use std::{
     future::Future,
@@ -256,14 +258,14 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
         Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     tokio::spawn(server.serve_listener(listener));
 
-    let request = |id, req: JobRequest| {
-        let frame = RequestFrame {
-            id: Some(id),
+    let request = |number, req: JobRequest| {
+        let request = RequestItem {
+            call: Some(CallId { session: 1, number }),
             service: "Job".into(),
             method: req.method_index(),
             body: CarryRequest::<Postcard>::write_request(req).unwrap(),
         };
-        frame.to_bytes().unwrap()
+        Batch::of(request).to_bytes().unwrap()
     };
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_frame(&mut stream, &request(1, JobRequest::Run))

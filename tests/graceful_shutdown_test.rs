@@ -5,7 +5,7 @@
 use rpc::{
     CallError, CarryRequest, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
     TransportError,
-    frame::{RequestFrame, ResponseFrame},
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
 };
@@ -136,25 +136,46 @@ async fn until_refused(client: &JobClient<TcpTransport<Postcard>>) {
     .await;
 }
 
-/// A request frame for `Job.run`.
-fn run_request(id: u32) -> Vec<u8> {
+/// A batch calling `Job.run`.
+fn run_request(id: u64) -> Vec<u8> {
     request(id, JobRequest::Run)
 }
 
 /// The frame a client sends for call `id` of `req`.
-fn request(id: u32, req: JobRequest) -> Vec<u8> {
-    let frame = RequestFrame {
-        id: Some(id),
+fn request(id: u64, req: JobRequest) -> Vec<u8> {
+    let request = RequestItem {
+        call: Some(CallId {
+            session: 1,
+            number: id,
+        }),
         service: "Job".into(),
         method: req.method_index(),
         body: CarryRequest::<Postcard>::write_request(req).unwrap(),
     };
-    frame.to_bytes().unwrap()
+    Batch::of(request).to_bytes().unwrap()
 }
 
-async fn read_response(stream: &mut TcpStream) -> ResponseFrame<Vec<u8>> {
-    let bytes = within(read_frame(stream)).await.unwrap();
-    ResponseFrame::from_bytes(bytes).unwrap()
+/// The only item of the next batch the server sends.
+async fn read_output(stream: &mut TcpStream) -> OutputItem<Vec<u8>> {
+    let raw = within(read_frame(stream)).await.unwrap();
+    let batch = Batch::<OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+    let [item] = <[_; 1]>::try_from(batch.items).unwrap();
+    item
+}
+
+async fn read_reply(stream: &mut TcpStream) -> ReplyItem<Vec<u8>> {
+    match read_output(stream).await {
+        OutputItem::Reply(reply) => reply,
+        other => panic!("expected a reply, got {other:?}"),
+    }
+}
+
+async fn read_going_away(stream: &mut TcpStream) {
+    let item = read_output(stream).await;
+    assert!(
+        matches!(item, OutputItem::Control(ControlItem::GoingAway)),
+        "got {item:?}"
+    );
 }
 
 #[tokio::test]
@@ -207,21 +228,16 @@ async fn requests_read_after_shutdown_are_refused_unrun() {
     until(|| s.state.started.load(SeqCst) == 1).await;
 
     s.stop.trigger();
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
-    assert!(matches!(
-        going_away.payload,
-        rpc::WireResponse::ShuttingDown
-    ));
+    read_going_away(&mut stream).await;
 
     write_frame(&mut stream, &run_request(2)).await.unwrap();
-    let refused = read_response(&mut stream).await;
-    assert_eq!(refused.id, 2);
+    let refused = read_reply(&mut stream).await;
+    assert_eq!(refused.call.number, 2);
     assert!(matches!(refused.payload, rpc::WireResponse::ShuttingDown));
 
     s.state.gate.send_replace(true);
-    let answered = read_response(&mut stream).await;
-    assert_eq!(answered.id, 1);
+    let answered = read_reply(&mut stream).await;
+    assert_eq!(answered.call.number, 1);
     assert!(matches!(answered.payload, rpc::WireResponse::Ok(_)));
 
     stream.shutdown().await.unwrap();
@@ -245,8 +261,7 @@ async fn the_grace_period_drops_connections_a_client_holds_open() {
     s.stop.trigger();
     within(s.serve).await.unwrap().unwrap();
 
-    let going_away = read_response(&mut stream).await;
-    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
+    read_going_away(&mut stream).await;
     assert!(within(read_frame(&mut stream)).await.is_err());
     // The handler future, the only other holder of the state, is gone.
     until(|| Arc::strong_count(&s.state) == 1).await;
@@ -355,8 +370,7 @@ async fn serve_connection_drops_the_connection_after_the_grace_period() {
     };
     within(async { tokio::join!(server.serve_connection(stream), held_open) }).await;
 
-    let going_away = read_response(&mut client).await;
-    assert_eq!(going_away.id, rpc::frame::CONNECTION_ID);
+    read_going_away(&mut client).await;
     assert!(within(read_frame(&mut client)).await.is_err());
     assert_eq!(state.finished.load(SeqCst), 0);
 }
