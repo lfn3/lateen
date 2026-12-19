@@ -2,20 +2,25 @@
 //! one down without losing work.
 
 use rpc::{
-    CallError, CarryRequest, Postcard, Server, ServiceRequest, TcpTransport, TransportError,
+    CallError, CarryRequest, Listener, Postcard, Server, ServiceRequest, TcpTransport,
+    TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
     rpc,
 };
 use std::{
     future::Future,
+    io,
+    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
@@ -26,14 +31,16 @@ pub trait Job {
     /// Waits until the test opens the gate.
     async fn run(&self) -> u32;
     fn ping(&self) -> u32;
-    /// Takes `ms` milliseconds.
-    async fn sleep(&self, ms: u64);
+    /// Waits until the test releases it.
+    async fn hold(&self);
 }
 
-/// Counts handler runs, and holds `run` until the gate opens.
+/// Counts handler runs, and holds `run` until the gate opens and `hold` until
+/// it is released.
 #[derive(Default)]
 struct Gated {
     gate: watch::Sender<bool>,
+    release: watch::Sender<bool>,
     started: AtomicU32,
     finished: AtomicU32,
 }
@@ -52,9 +59,9 @@ impl Job for GatedJob {
         0
     }
 
-    async fn sleep(&self, ms: u64) {
+    async fn hold(&self) {
         self.0.started.fetch_add(1, SeqCst);
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+        let _ = self.0.release.subscribe().wait_for(|&open| open).await;
         self.0.finished.fetch_add(1, SeqCst);
     }
 }
@@ -247,6 +254,72 @@ async fn dropping_serve_shuts_its_connections_down_gracefully() {
     assert_eq!(within(call).await.unwrap().unwrap(), 1);
 }
 
+/// Accepts TCP connections, recording when the server's reads from them end
+/// and its writes to them fail.
+struct WatchedListener {
+    listener: TcpListener,
+    io: Arc<IoEnds>,
+}
+
+#[derive(Default)]
+struct IoEnds {
+    read_ended: AtomicBool,
+    write_failed: AtomicBool,
+}
+
+struct WatchedStream {
+    stream: TcpStream,
+    io: Arc<IoEnds>,
+}
+
+impl Listener for WatchedListener {
+    type Io = WatchedStream;
+
+    async fn accept(&mut self) -> io::Result<WatchedStream> {
+        let (stream, _) = self.listener.accept().await?;
+        let io = Arc::clone(&self.io);
+        Ok(WatchedStream { stream, io })
+    }
+}
+
+impl AsyncRead for WatchedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let eof = buf.filled().len() == before && buf.remaining() > 0;
+        if matches!(poll, Poll::Ready(Err(_))) || (poll.is_ready() && eof) {
+            self.io.read_ended.store(true, SeqCst);
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for WatchedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if matches!(poll, Poll::Ready(Err(_))) {
+            self.io.write_failed.store(true, SeqCst);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// Under `Server::serve` too, a client that drops its connection does not
 /// cancel the requests it sent, even once writing their replies fails.
 #[tokio::test]
@@ -254,6 +327,11 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
     let state = Arc::new(Gated::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let io = Arc::new(IoEnds::default());
+    let listener = WatchedListener {
+        listener,
+        io: Arc::clone(&io),
+    };
     let server =
         Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     tokio::spawn(server.serve_listener(listener));
@@ -271,17 +349,19 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
     write_frame(&mut stream, &request(1, JobRequest::Run))
         .await
         .unwrap();
-    write_frame(&mut stream, &request(2, JobRequest::Sleep(50)))
+    write_frame(&mut stream, &request(2, JobRequest::Hold))
         .await
         .unwrap();
     until(|| state.started.load(SeqCst) == 2).await;
 
-    // Reset the connection, so that writing the reply to `sleep` fails while
-    // `run` is still waiting.
+    // Reset the connection, then once the server has seen it, release `hold`
+    // so that writing its reply fails while `run` is still waiting.
     stream.set_zero_linger().unwrap();
     drop(stream);
-    until(|| state.finished.load(SeqCst) == 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until(|| io.read_ended.load(SeqCst)).await;
+    state.release.send_replace(true);
+    until(|| io.write_failed.load(SeqCst)).await;
+    assert_eq!(state.finished.load(SeqCst), 1);
 
     state.gate.send_replace(true);
     until(|| state.finished.load(SeqCst) == 2).await;

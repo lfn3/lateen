@@ -102,6 +102,24 @@ fn unwrap_ok(resp: WireResponse) -> Vec<u8> {
     }
 }
 
+/// Sends fire-and-forget requests until one fails, by which point the driver
+/// has seen whatever ended the connection. Returns that error and how many
+/// requests were sent before it.
+async fn until_refused(t: &MultiplexedTransport<ChannelSink>) -> (TransportError, usize) {
+    within(async {
+        let mut sent = 0;
+        loop {
+            match t.fire_and_forget_encoded("Svc", 0, vec![]).await {
+                Ok(()) => sent += 1,
+                Err(e) => return (e, sent),
+            }
+            // Sending never waits, so the driver needs a turn.
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
 // ── Request routing ───────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -219,12 +237,8 @@ async fn fire_and_forget_is_sent_without_an_id() {
 async fn fire_and_forget_after_source_closes_fails() {
     let h = harness();
     drop(h.responses);
-    // Let the reader task observe the closed source and exit.
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.fire_and_forget_encoded("Svc", 0, vec![]))
-        .await
-        .unwrap_err();
+    let (err, _) = until_refused(&h.transport).await;
     assert!(
         matches!(err, TransportError::ConnectionClosed),
         "got {err:?}"
@@ -237,14 +251,16 @@ async fn fire_and_forget_after_going_away_fails_unsent() {
     h.responses
         .send(Batch::of(OutputItem::Control(ControlItem::GoingAway)))
         .unwrap();
-    // Let the reader task observe going-away.
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let err = within(h.transport.fire_and_forget_encoded("Svc", 0, vec![]))
-        .await
-        .unwrap_err();
+    let (err, sent) = until_refused(&h.transport).await;
     assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
-    assert!(h.requests.try_recv().is_err(), "a request was sent");
+    for _ in 0..sent {
+        h.requests.try_recv().unwrap();
+    }
+    assert!(
+        h.requests.try_recv().is_err(),
+        "the refused request was sent"
+    );
 }
 
 #[tokio::test]
@@ -315,8 +331,7 @@ async fn all_pending_calls_fail_when_the_source_closes() {
 async fn call_after_source_closes_fails() {
     let h = harness();
     drop(h.responses);
-    // Let the driver observe the closed source and stop.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until_refused(&h.transport).await;
 
     let result = tokio::time::timeout(
         Duration::from_secs(1),
