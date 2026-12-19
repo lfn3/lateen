@@ -14,6 +14,8 @@ pub mod mux;
 pub mod server;
 pub mod tcp;
 pub mod transport;
+#[cfg(test)]
+mod turmoil_tests;
 
 pub use call::Call;
 pub use dispatch::Dispatchers;
