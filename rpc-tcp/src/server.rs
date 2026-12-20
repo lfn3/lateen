@@ -7,7 +7,7 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use rpc_core::{
-    Dispatchers, Format, Shutdown, TransportError, WireResponse,
+    Dispatchers, Format, InFlight, Shutdown, TransportError, WireResponse,
     frame::{
         Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
         is_heartbeat,
@@ -69,12 +69,11 @@ use tokio::{
 ///
 /// # Shutting down
 ///
-/// Give the server a [`Shutdown`] with
-/// [`with_graceful_shutdown`](Self::with_graceful_shutdown), and trigger it to
-/// shut down gracefully. The server stops accepting, tells each client it is
-/// going away and runs no new calls, but finishes the ones it is running, and
-/// still runs fire-and-forget requests, whose callers were told they were
-/// sent.
+/// Give the server a [`Shutdown`] with [`shutdown`](Self::shutdown), and
+/// trigger it to shut down gracefully. The server stops accepting, tells each
+/// client it is going away and runs no new calls, but finishes the ones it is
+/// running, and still runs fire-and-forget requests, whose callers were told
+/// they were sent.
 /// A client of this crate then fails later calls with
 /// [`TransportError::ShuttingDown`]
 /// without sending them, and closes its sending side as soon as no call is
@@ -83,28 +82,30 @@ use tokio::{
 /// either gets its answer or fails with `ShuttingDown`, which means it was
 /// not run.
 ///
+/// Each connection stays open until its client closes its side, or until the
+/// [`InFlight`] given with the `Shutdown` drops it: never with
+/// [`Continue`](InFlight::Continue), at the deadline with
+/// [`Grace`](InFlight::Grace), and at once with
+/// [`Cancel`](InFlight::Cancel). Dropping a connection cancels its handlers,
+/// and their callers fail with
+/// [`ConnectionClosed`](TransportError::ConnectionClosed).
+///
 /// Without a `Shutdown`, dropping the future of [`serve`](Self::serve) or
 /// [`serve_listener`](Self::serve_listener) is the trigger: the connections it
-/// accepted shut down the same way.
-///
-/// A client that does not close its side holds its connection open until the
-/// [grace period](Self::grace_period) runs out, if one is set. The connection
-/// is then dropped, which cancels its handlers, and their callers fail with
-/// [`ConnectionClosed`](TransportError::ConnectionClosed).
+/// accepted shut down the same way, with `Continue`.
 ///
 /// # Example
 /// ```rust,ignore
+/// let grace = InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30)));
 /// Server::<Postcard>::new()
 ///     .register(PingServiceDispatcher::new(MyPingHandler))
-///     .with_graceful_shutdown(&shutdown)
-///     .grace_period(Duration::from_secs(30))
+///     .shutdown(shutdown, grace)
 ///     .serve("127.0.0.1:9000")
 ///     .await?;
 /// ```
 pub struct Server<F: Format> {
     dispatchers: Dispatchers<F>,
-    shutdown: Option<Shutdown>,
-    grace: Option<Duration>,
+    shutdown: Option<(Shutdown, InFlight)>,
     admission_queue_bytes: usize,
     heartbeat: Option<Duration>,
     liveness: Option<Duration>,
@@ -121,7 +122,6 @@ impl<F: Format> From<Dispatchers<F>> for Server<F> {
         Self {
             dispatchers,
             shutdown: None,
-            grace: None,
             admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
             heartbeat: Some(DEFAULT_HEARTBEAT_INTERVAL),
             liveness: Some(DEFAULT_LIVENESS_TIMEOUT),
@@ -142,24 +142,20 @@ impl<F: Format> Server<F> {
         self
     }
 
-    /// Shuts the server down gracefully once `shutdown` is triggered (see
-    /// [Shutting down](Self#shutting-down)).
-    pub fn with_graceful_shutdown(mut self, shutdown: &Shutdown) -> Self {
-        self.shutdown = Some(shutdown.clone());
-        self
-    }
-
-    /// How long each connection may stay open once shutdown is triggered
-    /// before it is dropped. Without one, connections wait for their clients
-    /// however long that takes. Even with zero, the client is told the server
-    /// is going away before its connection is dropped, if the connection can
-    /// take that at once.
+    /// Shuts the server down gracefully once `shutdown` is triggered, dropping
+    /// each connection still open when `in_flight` says (see
+    /// [Shutting down](Self#shutting-down)). Give the same `Shutdown` to the
+    /// process's transports to stop them together.
     ///
-    /// A client of this crate stops sending as soon as it hears the server is
-    /// going away, so its connection closes once the calls it already sent are
-    /// answered: this only needs to cover the longest call.
-    pub fn grace_period(mut self, grace: Duration) -> Self {
-        self.grace = Some(grace);
+    /// Each connection makes its own [grace](InFlight::grace) deadline once
+    /// the shutdown is triggered. A client of this crate stops sending as soon
+    /// as it hears the server is going away, so its connection closes once the
+    /// calls it already sent are answered: a grace only needs to cover the
+    /// longest call. Even with [`Cancel`](InFlight::Cancel), the client is told
+    /// the server is going away before its connection is dropped, if the
+    /// connection can take that at once.
+    pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
+        self.shutdown = Some((shutdown, in_flight));
         self
     }
 
@@ -234,10 +230,9 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// and no handler is still running.
     ///
     /// Dropping the returned future stops accepting connections. The ones
-    /// already accepted keep running in their tasks: without
-    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), dropping it
-    /// triggers their shutdown; with it, they shut down when that is
-    /// triggered.
+    /// already accepted keep running in their tasks: without a
+    /// [`shutdown`](Self::shutdown), dropping it triggers their shutdown;
+    /// with one, they shut down when that is triggered.
     pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
         self.serve_listener(TcpListener::bind(addr).await?).await
     }
@@ -251,18 +246,18 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         let Self {
             dispatchers,
             shutdown,
-            grace,
             admission_queue_bytes,
             heartbeat,
             liveness,
         } = self;
         // Without a `Shutdown` of the caller's, dropping this future is the
         // trigger.
-        let (shutdown, _trigger_on_drop) = match shutdown {
-            Some(shutdown) => (shutdown, None),
+        let (shutdown, in_flight, _trigger_on_drop) = match shutdown {
+            Some((shutdown, in_flight)) => (shutdown, in_flight, None),
             None => {
                 let shutdown = Shutdown::new();
-                (shutdown.clone(), Some(TriggerOnDrop(shutdown)))
+                let trigger_on_drop = TriggerOnDrop(shutdown.clone());
+                (shutdown, InFlight::Continue, Some(trigger_on_drop))
             }
         };
         let dispatchers = Arc::new(dispatchers);
@@ -275,7 +270,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                 io,
                 dispatchers,
                 shutdown.clone(),
-                grace,
+                in_flight.clone(),
                 admission_queue_bytes,
                 heartbeat,
                 liveness,
@@ -314,8 +309,8 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// received have been answered. Once
     /// shutdown is triggered, a client of this crate stops sending at once, so
     /// it completes when the calls already received are answered. Dropping it
-    /// before it completes, with or without
-    /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), cancels the
+    /// before it completes, with or without a [`shutdown`](Self::shutdown),
+    /// cancels the
     /// handlers it is running and closes the connection, so their callers fail
     /// with
     /// [`TransportError::ConnectionClosed`].
@@ -332,7 +327,10 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         IO: AsyncRead + AsyncWrite,
     {
         // Without a `Shutdown`, one that is never triggered.
-        let shutdown = self.shutdown.clone().unwrap_or_default();
+        let (shutdown, in_flight) = self
+            .shutdown
+            .clone()
+            .unwrap_or_else(|| (Shutdown::new(), InFlight::Continue));
         let (reader, mut writer) = tokio::io::split(io);
         // Wrapped before the peer check, so a client that never says hello
         // is given up too.
@@ -362,28 +360,28 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
             );
             Ok(())
         };
-        // Past the grace period, dropping `connection` drops the handlers it
-        // was running, so none is left to wait for.
-        within_grace(connection, shutdown.triggered(), self.grace)
+        // Once cancelled, dropping `connection` drops the handlers it was
+        // running, so none is left to wait for.
+        until_cancelled(connection, shutdown.triggered(), &in_flight)
             .await
             .unwrap_or(Ok(()))
     }
 }
 
-/// Runs `connection` until it completes, or until `grace` has passed since
-/// `triggered` completed. Then it is polled once more and dropped. Returns
-/// its output if it completed.
-async fn within_grace<T>(
+/// Runs `connection` until it completes, or until `in_flight` cancels it
+/// once `triggered` has completed. Then it is polled once more and dropped.
+/// Returns its output if it completed.
+async fn until_cancelled<T>(
     connection: impl Future<Output = T>,
     triggered: impl Future<Output = ()>,
-    grace: Option<Duration>,
+    in_flight: &InFlight,
 ) -> Option<T> {
-    let Some(grace) = grace else {
+    if let InFlight::Continue = in_flight {
         return Some(connection.await);
-    };
+    }
     let deadline = async move {
         triggered.await;
-        tokio::time::sleep(grace).await;
+        in_flight.until_cancelled().await;
     };
     let mut connection = pin!(connection);
     tokio::select! {
@@ -392,7 +390,7 @@ async fn within_grace<T>(
         () = deadline => {}
     }
     // Responses queued in the poll that reached the deadline, such as
-    // `GoingAway` with a grace of zero, may have been queued after the writer
+    // `GoingAway` on `Cancel`, may have been queued after the writer
     // was polled. This poll writes those the writer takes without waiting.
     std::future::poll_fn(|cx| match connection.as_mut().poll(cx) {
         Poll::Ready(done) => Poll::Ready(Some(done)),
@@ -588,14 +586,14 @@ fn classify_accept_error(e: &io::Error) -> AcceptError {
 /// requests on one connection can run in parallel on a multithreaded runtime.
 ///
 /// Completes once the requests it received have been answered, even if the
-/// connection fails first. Past the grace period it drops the connection and
-/// cancels those tasks, completing once they have stopped. Dropping it
+/// connection fails first. Once `in_flight` cancels them, it drops the
+/// connection and cancels those tasks, completing once they have stopped. Dropping it
 /// cancels them without waiting.
 async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     io: IO,
     dispatchers: Arc<Dispatchers<F>>,
     shutdown: Shutdown,
-    grace: Option<Duration>,
+    in_flight: InFlight,
     admission_queue_bytes: usize,
     heartbeat: Option<Duration>,
     liveness: Option<Duration>,
@@ -645,7 +643,7 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
             write_responses(writer, &mut resp_rx, heartbeat),
         );
     };
-    if within_grace(connection, shutdown.triggered(), grace)
+    if until_cancelled(connection, shutdown.triggered(), &in_flight)
         .await
         .is_none()
     {
@@ -1313,11 +1311,11 @@ mod tests {
         assert_eq!(source.gaps(), waits);
     }
 
-    /// Serves one connection with a grace period of zero, by
+    /// Serves one connection that cancels at once on shutdown, by
     /// `serve_spawning` or by `serve_connection`. The client sends `batches`
     /// empty batches and does not close. Returns whether it heard
     /// `GoingAway` before the connection closed.
-    async fn hears_going_away_with_no_grace(spawning: bool, batches: usize) -> bool {
+    async fn hears_going_away_on_cancel(spawning: bool, batches: usize) -> bool {
         use crate::{
             framing::{read_hello, write_hello},
             test_format::Bytes,
@@ -1329,12 +1327,11 @@ mod tests {
             if spawning {
                 let dispatchers = Arc::new(Dispatchers::<Bytes>::new());
                 let queue = DEFAULT_ADMISSION_QUEUE_BYTES;
-                let grace = Some(Duration::ZERO);
-                serve_spawning(io, dispatchers, shutdown.clone(), grace, queue, None, None).await;
+                let cancel = InFlight::Cancel;
+                serve_spawning(io, dispatchers, shutdown.clone(), cancel, queue, None, None).await;
             } else {
                 Server::<Bytes>::new()
-                    .with_graceful_shutdown(&shutdown)
-                    .grace_period(Duration::ZERO)
+                    .shutdown(shutdown.clone(), InFlight::Cancel)
                     .serve_connection(io)
                     .await
                     .unwrap();
@@ -1367,16 +1364,16 @@ mod tests {
         tokio::join!(serving, client).1
     }
 
-    /// Even with no grace period, a client is told the server is going away
+    /// Even cancelling at once, the server tells a client it is going away
     /// before its connection is dropped.
     #[tokio::test(start_paused = true)]
-    async fn zero_grace_still_sends_going_away() {
+    async fn cancel_still_sends_going_away() {
         // Each batch read shifts which future `join!` polls first, and with
         // it, whether the writer runs before the deadline.
         for batches in 0..6 {
             for spawning in [false, true] {
                 assert!(
-                    hears_going_away_with_no_grace(spawning, batches).await,
+                    hears_going_away_on_cancel(spawning, batches).await,
                     "no GoingAway with spawning: {spawning}, batches: {batches}"
                 );
             }

@@ -275,8 +275,8 @@ async fn copy_key<T: Transport<Format = Postcard>>(
 
 ## Shutting down
 
-Give a `Server` a `Shutdown` with `with_graceful_shutdown`, and trigger it
-to shut down without leaving any caller unsure whether its call ran. The
+Give a `Server` a `Shutdown` with `shutdown`, and trigger it to shut down
+without leaving any caller unsure whether its call ran. The
 server stops accepting, tells each client it is going away, and finishes
 the calls it is running. Clients stop sending at once, failing later calls
 with `TransportError::ShuttingDown` without sending them, so each
@@ -286,16 +286,17 @@ run, which makes it safe to retry elsewhere. `serve` returns once every
 connection has closed.
 
 ```rust
-use rpc::{Postcard, Server, Shutdown};
+use rpc::{InFlight, Postcard, Server, Shutdown};
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = Shutdown::new();
+    // Give the calls running 30 seconds from the trigger.
+    let grace = InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30)));
     let server = Server::<Postcard>::new()
         .register(KvStoreDispatcher::new(MemoryKv::default()))
-        .with_graceful_shutdown(&shutdown)
-        .grace_period(Duration::from_secs(30));
+        .shutdown(shutdown.clone(), grace);
     let serving = tokio::spawn(server.serve("127.0.0.1:9000"));
 
     tokio::signal::ctrl_c().await?;
@@ -308,11 +309,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A client that does not hang up, for example because nothing polls its
 driver, holds its connection open until the grace period runs out. The
 server then drops the connection and cancels its handlers, and their
-callers fail with `TransportError::ConnectionClosed`. Without a grace
-period, the server waits for every client to hang up.
+callers fail with `TransportError::ConnectionClosed`. With
+`InFlight::Continue` in place of a grace, the server waits for every
+client to hang up, and with `InFlight::Cancel` it drops every connection
+at once, though it still tells each client it is going away first.
 
 A server without a `Shutdown` shuts down the same way when its `serve`
-future is dropped, with its grace period if it has one.
+future is dropped, with `InFlight::Continue`.
+
+### Clients and in-process transports
+
+A transport otherwise runs until every clone of it is dropped, and the
+clones that live longest are often held by handlers, which can keep each
+other's transports alive for good. Give a transport the same `Shutdown`,
+and one trigger stops it however many clones are left, together with the
+server and the other transports given it:
+
+- `TcpTransport::builder().shutdown(shutdown, in_flight)` for a TCP
+  client;
+- `DirectTransport::builder().shutdown(shutdown, in_flight)`;
+- `InMemoryTransport::builder().shutdown(shutdown)`.
+
+Once it is triggered, a transport refuses new requests with
+`TransportError::ShuttingDown`, without running or sending them. Then it
+lets go of its connection, or of its handlers once the requests they are
+running have finished, so handlers holding each other's transports no
+longer keep them alive.
+`in_flight`, an `InFlight`, says what happens to the requests a transport
+is running or waiting on:
+
+- `InFlight::Continue` lets them finish. A TCP client's waiting calls get
+  their replies, and `DirectTransport`'s driver runs the fire-and-forget
+  requests it queued.
+- `InFlight::Cancel` drops them at once. Waiting calls fail with
+  `TransportError::ConnectionClosed`, which, unlike `ShuttingDown`, means
+  a call may have run.
+- `InFlight::grace(|| deadline)` lets them finish until the future it
+  makes completes, then cancels the rest. Each transport, and each of a
+  server's connections, makes its deadline when the trigger fires, so
+  `|| tokio::time::sleep(d)` gives each one `d` from then.
+
+The modes are the server's too, so one `InFlight` can serve them all.
+
+Here one trigger stops a server, a client of it, and a `DirectTransport`,
+each giving its requests 30 seconds:
+
+```rust
+use rpc::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let shutdown = Shutdown::new();
+    let in_flight = InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30)));
+
+    let server = Server::<Postcard>::new()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .shutdown(shutdown.clone(), in_flight.clone());
+    let listener = TcpListener::bind("127.0.0.1:9000").await?;
+    let serving = tokio::spawn(server.serve_listener(listener));
+
+    let remote = KvStoreClient::new(
+        TcpTransport::<Postcard>::builder()
+            .shutdown(shutdown.clone(), in_flight.clone())
+            .connect("127.0.0.1:9000")
+            .await?,
+    );
+    let (direct, driver) = DirectTransport::builder()
+        .register(KvStoreDispatcher::new(MemoryKv::default()))
+        .shutdown(shutdown.clone(), in_flight)
+        .build();
+    let driving = tokio::spawn(driver);
+    let local = KvStoreClient::new(direct);
+    // Hand `remote` and `local` to the rest of the program.
+
+    tokio::signal::ctrl_c().await?;
+    shutdown.trigger();
+    serving.await??;
+    driving.await?;
+    Ok(())
+}
+```
+
+On `DirectTransport` and `InMemoryTransport` a call's handler runs on its
+caller's task, so a call already running when the trigger fires is left
+to its caller: it stops when that task does, as most tasks do on
+shutdown. `InFlight` covers only what runs on the driver, and
+`InMemoryTransport`, having none, takes no mode. To stop those calls on
+the trigger too, wrap the transport in `transport.cancel_on(shutdown)`,
+which fails them with `ConnectionClosed`.
 
 ## Choosing where it runs
 
@@ -330,7 +416,7 @@ thread pinned to a core, use the versions that spawn nothing:
 This server runs on a single thread, with one local task per connection:
 
 ```rust
-use rpc::{Postcard, Server, Shutdown};
+use rpc::{InFlight, Postcard, Server, Shutdown};
 use std::{io, rc::Rc, time::Duration};
 use tokio::{net::TcpListener, runtime, task};
 
@@ -343,8 +429,10 @@ fn main() -> io::Result<()> {
         let server = Rc::new(
             Server::<Postcard>::new()
                 .register(KvStoreDispatcher::new(MemoryKv::default()))
-                .with_graceful_shutdown(&shutdown)
-                .grace_period(Duration::from_secs(30)),
+                .shutdown(
+                    shutdown.clone(),
+                    InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30))),
+                ),
         );
         let listener = TcpListener::bind("127.0.0.1:9000").await?;
         loop {
@@ -396,7 +484,7 @@ async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
 ### Shutting down without spawning
 
 `Server::serve_connection` shuts its connection down the same way, within
-the future it returns, applying the server's grace period itself. Stop
+the future it returns, applying the server's `InFlight` itself. Stop
 accepting when the `Shutdown` is triggered (await `Shutdown::triggered`),
 then wait for the connections to close. Serve the connections still
 waiting to be accepted too: their clients may have sent calls already, and

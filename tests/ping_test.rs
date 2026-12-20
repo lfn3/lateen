@@ -501,7 +501,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
     let server = tokio::spawn(
         Server::<Postcard>::new()
             .register(PingServiceDispatcher::new(EchoHandler))
-            .with_graceful_shutdown(&shutdown)
+            .shutdown(shutdown.clone(), rpc::InFlight::Continue)
             .serve_listener(ChannelListener(conn_rx)),
     );
 
