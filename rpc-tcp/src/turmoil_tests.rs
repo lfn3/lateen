@@ -19,7 +19,7 @@ use rpc_core::{
     ReadRequestError, Reply, ServiceDispatcher, ServiceRequest, Shutdown, TransportError,
     WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
-    hello::{ByteOrder, Hello, Incompatible},
+    hello::{ByteOrder, Hello, Incompatible, PeerHello},
 };
 use std::{
     collections::VecDeque,
@@ -1216,11 +1216,11 @@ fn a_client_of_another_byte_order_is_refused() {
         });
         write_frame(&mut stream, &request.to_bytes()?).await?;
 
-        let hello = Hello::from_bytes(&read_frame(&mut stream).await?)?;
+        let hello = PeerHello::from_bytes(&read_frame(&mut stream).await?)?;
         let timing = Timing::default();
         let expected =
             Hello::of::<Bytes>().with_liveness(Some(timing.heartbeat), Some(timing.liveness));
-        assert_eq!(hello, expected);
+        assert_eq!(hello, expected.into());
         assert!(
             timeout(Duration::from_secs(1), read_frame(&mut stream))
                 .await?
