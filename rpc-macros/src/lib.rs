@@ -5,7 +5,7 @@ mod property_tests;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote, quote_spanned};
+use quote::{format_ident, quote};
 use syn::{
     DeriveInput, FnArg, GenericArgument, Ident, ItemTrait, PathArguments, PathSegment, ReturnType,
     TraitItem, TraitItemFn, Type, ext::IdentExt, parse_macro_input,
@@ -855,8 +855,11 @@ fn gen_method_impl(
         }
     };
     // Compiles only if the result's type is covariant in its lifetime, which
-    // `rpc::Received` relies on; the error points at the type.
-    let shortened = quote_spanned! {m.ok_span=> ok };
+    // `rpc::Received` relies on; the error points at the type. The parameter
+    // and its use share one ident, located at the type but resolved at the
+    // call site, so they agree even when the type's tokens come from a
+    // `macro_rules!` caller, whose hygiene differs.
+    let shortened = Ident::new("ok", proc_macro2::Span::call_site().located_at(m.ok_span));
     let owned = (!m.reply_borrows).then(|| {
         quote! {
             impl ::rpc::OwnedReply for #methods_mod::#variant {
@@ -891,7 +894,7 @@ fn gen_method_impl(
             }
 
             fn shorten<'__rpc_long: '__rpc_short, '__rpc_short>(
-                ok: &'__rpc_short Self::Ok<'__rpc_long>,
+                #shortened: &'__rpc_short Self::Ok<'__rpc_long>,
             ) -> &'__rpc_short Self::Ok<'__rpc_short> {
                 #shortened
             }

@@ -322,6 +322,50 @@ async fn owned_replies_are_awaited() {
     assert_eq!(client.count().await.unwrap(), 1);
 }
 
+/// A trait whose methods a `macro_rules!` caller passes in as tokens, which
+/// carry the caller's hygiene rather than the macro's.
+mod wrapped {
+    use rpc::{Flat, InMemoryTransport, rpc};
+
+    macro_rules! service {
+        ($name:ident { $($items:tt)* }) => {
+            #[rpc]
+            pub trait $name { $($items)* }
+        };
+    }
+
+    service!(Labels {
+        async fn label(&self) -> &str;
+        async fn count(&self) -> u64;
+        fn ping(&self);
+    });
+
+    struct Shelf(String);
+
+    impl Labels for Shelf {
+        async fn label(&self) -> &str {
+            &self.0
+        }
+
+        async fn count(&self) -> u64 {
+            2
+        }
+
+        fn ping(&self) {}
+    }
+
+    #[tokio::test]
+    async fn a_service_from_a_macro_expands() {
+        let transport = InMemoryTransport::<Flat>::builder()
+            .register(LabelsDispatcher::new(Shelf("fig".into())))
+            .build();
+        let client = LabelsClient::new(transport);
+        assert_eq!(*client.label().in_place().await.unwrap().get(), "fig");
+        assert_eq!(client.count().await.unwrap(), 2);
+        client.ping().await.unwrap();
+    }
+}
+
 /// Postcard reads fields serde borrows, such as `&str`, in place too.
 #[cfg(feature = "serde")]
 mod postcard {
