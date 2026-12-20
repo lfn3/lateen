@@ -2,7 +2,11 @@
 //! contract on [`Server`]: the same scripted connection must give the same
 //! outcome on both.
 
-use super::{DEFAULT_ADMISSION_QUEUE_BYTES, Server, scripted::Client, serve_spawning};
+use super::{
+    DEFAULT_ADMISSION_QUEUE_BYTES, Server,
+    scripted::{self, End, scripted_io},
+    serve_spawning,
+};
 use crate::test_format::Bytes;
 use hegel::{TestCase, generators as gs};
 use rpc_core::{
@@ -252,8 +256,8 @@ fn draw_script(tc: &TestCase) -> Script {
 
 /// Plays the script's steps as the client, then opens every gate and
 /// closes, so that every run ends.
-async fn play(script: &Script, client: &Client, shared: &Shared, shutdown: &Shutdown) {
-    client.send(&Hello::of::<Bytes>().to_bytes());
+async fn play(script: &Script, client: &scripted::Script, shared: &Shared, shutdown: &Shutdown) {
+    client.send_frame(&Hello::of::<Bytes>().to_bytes());
     let mut ids = 0..;
     let mut closed = false;
     for step in &script.steps {
@@ -278,9 +282,9 @@ async fn play(script: &Script, client: &Client, shared: &Shared, shutdown: &Shut
                     committed: None,
                     items: items.collect(),
                 };
-                client.send(&batch.to_bytes().unwrap());
+                client.send_frame(&batch.to_bytes().unwrap());
             }
-            Step::Garbage(bytes) => client.send(bytes),
+            Step::Garbage(bytes) => client.send_frame(bytes),
             Step::Open(gate) => shared.open(*gate),
             // With no grace the trigger is the deadline.
             Step::Trigger if script.grace == Some(Duration::ZERO) => {
@@ -291,7 +295,7 @@ async fn play(script: &Script, client: &Client, shared: &Shared, shutdown: &Shut
             Step::Trigger => shutdown.trigger(),
             Step::Close => {
                 if !std::mem::replace(&mut closed, true) {
-                    client.close();
+                    client.end(End::Eof);
                 }
             }
         }
@@ -301,7 +305,7 @@ async fn play(script: &Script, client: &Client, shared: &Shared, shutdown: &Shut
     sleep(TICK * (MAX_GRACE_TICKS + 1)).await;
     (0..GATES).for_each(|gate| shared.open(gate));
     if !closed {
-        client.close();
+        client.end(End::Eof);
     }
 }
 
@@ -353,7 +357,7 @@ fn serve(script: &Script, path: Path) -> Outcome {
         .unwrap();
     runtime.block_on(async {
         let start = Instant::now();
-        let (client, io) = Client::new();
+        let (io, client, recording) = scripted_io();
         let shared = Arc::new(Shared::new());
         let shutdown = Shutdown::new();
         let dispatchers = Dispatchers::<Bytes>::new()
@@ -395,7 +399,7 @@ fn serve(script: &Script, path: Path) -> Outcome {
             play(script, &client, &shared, &shutdown),
         );
 
-        let wire = client.wire();
+        let wire = recording.get();
         let mut written: Vec<_> = (wire.frames.iter().skip(1))
             .flat_map(|(at, frame)| describe(frame).into_iter().map(|item| (*at, item)))
             .collect();
