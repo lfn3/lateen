@@ -3,7 +3,7 @@ mod flat;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use syn::{
     DeriveInput, FnArg, GenericArgument, Ident, ItemTrait, PathArguments, PathSegment, ReturnType,
     TraitItem, TraitItemFn, Type, ext::IdentExt, parse_macro_input,
@@ -18,6 +18,9 @@ use syn::{
 /// - `XxxClient<T: Transport>` — call service methods over any transport
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
 ///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
+/// - `xxx_methods` — a module with one type per method, named after its
+///   variant, which names the method in the `rpc::Call` its client returns
+///   and in the `rpc::Received` that `in_place` returns
 ///
 /// Nothing is derived on the message types, and none of the generated code
 /// names a wire format.
@@ -60,6 +63,13 @@ use syn::{
 /// has a lifetime, `XxxRequest<'a>`, and the handler can hold the argument
 /// across `.await`. A local service's arguments can't borrow.
 ///
+/// `T` may borrow the same way: on the server from `&self` or the argument,
+/// and on the client from the reply. The response enum then has a lifetime,
+/// `XxxResponse<'a>`, and the client reads `T` with `in_place`, since
+/// awaiting would copy it out. `T` must be covariant in its lifetime, as
+/// references and the types `Flat` and serde derive are. `E` is owned, and
+/// so is a local service's `T`.
+///
 /// Return types are recognised by how they are written: a `Result` must be
 /// written with both type arguments, and only `!` and `Infallible` (by any
 /// path) count as an error that cannot happen.
@@ -67,8 +77,10 @@ use syn::{
 /// Methods may be `async fn` or plain `fn`. A plain `fn` is called
 /// synchronously by the dispatcher.
 ///
-/// Each client method returns an `rpc::Call`. Awaiting it calls the method;
-/// `.fire_and_forget()` sends it with no reply wanted instead.
+/// Each client method returns an `rpc::Call`. Awaiting it calls the method
+/// and returns its result, if `T` borrows nothing. `.in_place().await` calls
+/// it and returns an `rpc::Received`, which holds the reply and lends `T`
+/// from `get`. `.fire_and_forget()` sends it with no reply wanted instead.
 ///
 /// # Example
 /// ```rust,ignore
@@ -174,29 +186,41 @@ struct MethodInfo<'a> {
     /// The argument's type as the request enum holds it: borrowed lifetimes
     /// named `'__rpc`.
     req_enum_type: Option<Type>,
+    /// The argument's type with borrowed lifetimes named `'__rpc_reply`, for
+    /// bounds: an argument and a result of the same type then share one.
+    arg_bound_type: Option<Type>,
     /// Whether the argument borrows from the frame it is read from.
     borrows: bool,
     returns: Returns<'a>,
+    /// Whether the result borrows from the reply it is read from, or on the
+    /// server from the handler or the request.
+    reply_borrows: bool,
+    /// The span of the result's type as written, for errors about it.
+    ok_span: proc_macro2::Span,
 }
 
-/// What a method's declared return type means on the wire.
+/// What a method's declared return type means on the wire. Each `ok` is the
+/// result's type as the response enum holds it: borrowed lifetimes named
+/// `'__rpc_reply`.
 enum Returns<'a> {
     /// `Result<T, E>`: the handler can fail with `E`.
-    Fallible { ok: &'a Type, err: &'a Type },
+    Fallible { ok: Type, err: &'a Type },
     /// `Result<T, !>` or `Result<T, Infallible>`: written as a `Result`, but
-    /// the handler cannot fail. `ret` is the type as the user wrote it.
-    InfallibleResult { ok: &'a Type, ret: &'a Type },
+    /// the handler cannot fail. `ret` is the type as the user wrote it, with
+    /// borrowed lifetimes left to inference.
+    InfallibleResult { ok: Type, ret: Box<Type> },
     /// Any other `T`, including `()` or no return type. The handler cannot
     /// fail.
-    Plain { ok: TokenStream2 },
+    Plain { ok: Type },
 }
 
 impl Returns<'_> {
     /// The type the client decodes a successful reply as.
     fn ok_type(&self) -> TokenStream2 {
         match self {
-            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } => quote! { #ok },
-            Self::Plain { ok } => ok.clone(),
+            Self::Fallible { ok, .. } | Self::InfallibleResult { ok, .. } | Self::Plain { ok } => {
+                quote! { #ok }
+            }
         }
     }
 
@@ -208,11 +232,11 @@ impl Returns<'_> {
         }
     }
 
-    /// The types a reply carries: `T`, and `E` for a method that can fail.
-    fn carried(&self) -> Vec<TokenStream2> {
+    /// The error a method can fail with, if it can.
+    fn err(&self) -> Option<&Type> {
         match self {
-            Self::Fallible { ok, err } => vec![quote! { #ok }, quote! { #err }],
-            Self::InfallibleResult { .. } | Self::Plain { .. } => vec![self.ok_type()],
+            Self::Fallible { err, .. } => Some(err),
+            Self::InfallibleResult { .. } | Self::Plain { .. } => None,
         }
     }
 
@@ -274,17 +298,31 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             FnArg::Receiver(_) => None,
         });
 
-        let returns = match &func.sig.output {
-            ReturnType::Type(_, ty) => classify_return_type(ty)?,
-            ReturnType::Default => Returns::Plain { ok: quote! { () } },
-        };
-
         let declared: Vec<Ident> = func
             .sig
             .generics
             .lifetimes()
             .map(|param| param.lifetime.ident.clone())
             .collect();
+
+        let (returns, reply_borrows, ok_span) = match &func.sig.output {
+            ReturnType::Type(_, ty) => classify_return_type(ty, &declared)?,
+            ReturnType::Default => (
+                Returns::Plain {
+                    ok: syn::parse_quote! { () },
+                },
+                false,
+                func.sig.ident.span(),
+            ),
+        };
+        if let Some(err) = returns.err()
+            && borrow::rewrite(err, &declared).1
+        {
+            return Err(syn::Error::new_spanned(
+                err,
+                "a method's error is read owned, so it can't borrow; use an owned type",
+            ));
+        }
         let (req_enum_type, borrows) = match req_type {
             Some(ty) => {
                 let (ty, borrows) = borrow::rewrite(ty, &declared);
@@ -292,6 +330,8 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             }
             None => (None, false),
         };
+        let arg_bound_type =
+            req_type.map(|ty| borrow::rewrite_as(ty, &declared, borrow::REPLY_LIFETIME).0);
 
         methods.push(MethodInfo {
             func,
@@ -299,8 +339,11 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             variant,
             req_type,
             req_enum_type,
+            arg_bound_type,
             borrows,
             returns,
+            reply_borrows,
+            ok_span,
         });
     }
     Ok(methods)
@@ -373,13 +416,48 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
              use an owned type, or `#[rpc]`",
         ));
     }
+    if let (Kind::Local, Some(m)) = (kind, methods.iter().find(|m| m.reply_borrows)) {
+        return Err(syn::Error::new(
+            m.ok_span,
+            "a local service's replies are moved to the caller, so they can't borrow; \
+             use an owned type, or `#[rpc]`",
+        ));
+    }
+    let reply_borrows = methods.iter().any(|m| m.reply_borrows);
     let lt = borrow::lifetime();
+    let rlt = borrow::reply_lifetime();
     // The request enum's lifetime, if any argument borrows.
     let req_params = borrows.then(|| quote! { <#lt> });
+    // The response enum's lifetime, if any result borrows.
+    let resp_params = reply_borrows.then(|| quote! { <#rlt> });
+    // The request type with no borrowed arguments, for reading replies.
+    let request_static = match borrows {
+        true => quote! { #request_ident<'static> },
+        false => quote! { #request_ident },
+    };
+    let methods_mod = format_ident!("{}_methods", snake_case(&trait_ident.to_string()));
 
     let client_methods = methods
         .iter()
-        .map(|m| gen_client_method(m, &names, borrows));
+        .map(|m| gen_client_method(m, &names, borrows, &methods_mod));
+    let method_impls = methods
+        .iter()
+        .map(|m| gen_method_impl(m, &names, &request_static, &methods_mod));
+    let markers = methods.iter().map(|m| {
+        let variant = &m.variant;
+        let doc = format!(
+            "`{trait_ident}::{}`, as its client reads its reply.",
+            m.name_str
+        );
+        quote! {
+            #[doc = #doc]
+            pub struct #variant;
+        }
+    });
+    let methods_doc = format!(
+        "One type per method of `{trait_ident}`, naming it in the `rpc::Call` its \
+         client's method returns and in the `rpc::Received` that `in_place` returns."
+    );
     let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, &names));
     let request_variants = methods.iter().map(|m| {
         let variant = &m.variant;
@@ -406,27 +484,31 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     let response_doc = format!("The reply to a [`{request_ident}`].");
 
     // What format `format` must carry for every frame of this service: each
-    // argument (or `()`), each result and each error. A borrowed argument is
-    // read from a frame borrowed for `'__rpc`, or, with `any_lifetime`, for
-    // every lifetime.
-    let carried = |format: &TokenStream2, any_lifetime: bool| -> Vec<TokenStream2> {
+    // argument (or `()`), each result and each error. Borrowed arguments and
+    // results are read for every lifetime, all named `'__rpc_reply` so that
+    // an argument and a result of one type give one bound, not two that make
+    // reading either ambiguous.
+    let carried = |format: &TokenStream2| -> Vec<TokenStream2> {
         methods
             .iter()
             .flat_map(|m| {
-                let arg = match (&m.req_enum_type, m.borrows) {
-                    (Some(ty), true) if any_lifetime => {
-                        quote! { for<#lt> #ty: ::rpc::CarryFrom<#lt, #format> }
+                let arg = match (&m.arg_bound_type, m.borrows) {
+                    (Some(ty), true) => {
+                        quote! { for<#rlt> #ty: ::rpc::CarryFrom<#rlt, #format> }
                     }
-                    (Some(ty), true) => quote! { #ty: ::rpc::CarryFrom<#lt, #format> },
                     (Some(ty), false) => quote! { #ty: ::rpc::Carry<#format> },
                     (None, _) => quote! { (): ::rpc::Carry<#format> },
                 };
-                let replies = m
+                let ok = m.returns.ok_type();
+                let ok = match m.reply_borrows {
+                    true => quote! { for<#rlt> #ok: ::rpc::CarryFrom<#rlt, #format> },
+                    false => quote! { #ok: ::rpc::Carry<#format> },
+                };
+                let err = m
                     .returns
-                    .carried()
-                    .into_iter()
-                    .map(|ty| quote! { #ty: ::rpc::Carry<#format> });
-                std::iter::once(arg).chain(replies)
+                    .err()
+                    .map(|err| quote! { #err: ::rpc::Carry<#format> });
+                [arg, ok].into_iter().chain(err)
             })
             .collect()
     };
@@ -435,7 +517,7 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         Kind::Portable => {
             let format = quote! { __RpcFormat };
             let (carry, read) = gen_carry_request(&methods, &names, &format);
-            let bounds = carried(&format, false);
+            let bounds = carried(&format);
             let impl_lt = borrows.then(|| quote! { #lt, });
             quote! {
                 impl<#impl_lt __RpcFormat: ::rpc::Format> ::rpc::CarryRequest<__RpcFormat>
@@ -471,7 +553,7 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     };
     let client_impl_header = match kind {
         Kind::Portable => {
-            let bounds = carried(&quote! { <T as ::rpc::Transport>::Format }, true);
+            let bounds = carried(&quote! { <T as ::rpc::Transport>::Format });
             quote! {
                 impl<T: ::rpc::Transport> #client_ident<T>
                 where
@@ -492,14 +574,14 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         }
 
         #[doc = #response_doc]
-        #vis enum #response_ident {
+        #vis enum #response_ident #resp_params {
             #(#response_variants,)*
         }
 
         impl #req_params ::rpc::ServiceRequest for #request_ident #req_params {
             const SERVICE: &'static str = #service_name_lit;
             const METHODS: &'static [&'static str] = &[#(#method_names),*];
-            type Response = #response_ident;
+            type Response<#rlt> = #response_ident #resp_params;
 
             fn method_index(&self) -> u32 {
                 match *self {
@@ -509,6 +591,13 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         }
 
         #carry_impl
+
+        #[doc = #methods_doc]
+        #vis mod #methods_mod {
+            #(#markers)*
+        }
+
+        #(#method_impls)*
 
         // Handler trait — user implements this for the server side.
         // async fn methods are rewritten to fn -> impl Future + Send so the
@@ -587,6 +676,10 @@ fn gen_carry_request(
     let Names { response, .. } = names;
     let f = quote! { <#format as ::rpc::Format> };
     let lt = borrow::lifetime();
+    let rlt = borrow::reply_lifetime();
+    let response_of = |l: TokenStream2| quote! { <Self as ::rpc::ServiceRequest>::Response<#l> };
+    let reply_any = response_of(quote! { '_ });
+    let reply_read = response_of(quote! { #rlt });
     let ok = quote! { ::std::result::Result::Ok };
     let err = quote! { ::std::result::Result::Err };
 
@@ -620,10 +713,12 @@ fn gen_carry_request(
                     (#index, #response::#variant(#err(error))) => #f::encode(error).map(#err)
                 });
                 read_reply.push(quote! {
-                    (#index, #ok(body)) => #f::decode(body).map(|value| #response::#variant(#ok(value)))
+                    (#index, #ok(msg)) => <_ as ::rpc::CarryFrom<#rlt, #format>>::read(msg)
+                        .map(|value| #response::#variant(#ok(value)))
                 });
                 read_reply.push(quote! {
-                    (#index, #err(body)) => #f::decode(body).map(|error| #response::#variant(#err(error)))
+                    (#index, #err(msg)) => <_ as ::rpc::CarryFrom<#rlt, #format>>::read(msg)
+                        .map(|error| #response::#variant(#err(error)))
                 });
             }
             Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
@@ -631,7 +726,8 @@ fn gen_carry_request(
                     (#index, #response::#variant(value)) => #f::encode(value).map(#ok)
                 });
                 read_reply.push(quote! {
-                    (#index, #ok(body)) => #f::decode(body).map(#response::#variant)
+                    (#index, #ok(msg)) => <_ as ::rpc::CarryFrom<#rlt, #format>>::read(msg)
+                        .map(#response::#variant)
                 });
                 read_reply.push(quote! {
                     (#index, #err(_)) => return #err(::rpc::CarryError::WrongReply)
@@ -651,7 +747,7 @@ fn gen_carry_request(
 
         fn write_reply(
             method: u32,
-            reply: #response,
+            reply: #reply_any,
         ) -> ::std::result::Result<
             ::std::result::Result<#body, #body>,
             ::rpc::CarryError<#error>,
@@ -665,11 +761,14 @@ fn gen_carry_request(
             written.map_err(::rpc::CarryError::Format)
         }
 
-        fn read_reply(
+        fn read_reply<#rlt>(
             method: u32,
-            reply: ::std::result::Result<#body, #body>,
-        ) -> ::std::result::Result<#response, ::rpc::CarryError<#error>> {
-            let read: ::std::result::Result<#response, #error> = match (method, reply) {
+            reply: ::std::result::Result<#f::Incoming<#rlt>, #f::Incoming<#rlt>>,
+        ) -> ::std::result::Result<#reply_read, ::rpc::CarryError<#error>>
+        where
+            Self: #rlt,
+        {
+            let read: ::std::result::Result<#reply_read, #error> = match (method, reply) {
                 #(#read_reply,)*
                 _ => return #err(::rpc::CarryError::UnknownMethod),
             };
@@ -700,15 +799,15 @@ struct Names<'a> {
 
 /// A client method. `enum_borrows` says whether the request enum has a
 /// lifetime, because some method's argument borrows.
-fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>, enum_borrows: bool) -> TokenStream2 {
+fn gen_client_method(
+    m: &MethodInfo<'_>,
+    names: &Names<'_>,
+    enum_borrows: bool,
+    methods_mod: &Ident,
+) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
-    let method_lit = &m.name_str;
     let variant = &m.variant;
-    let Names {
-        request, response, ..
-    } = names;
-    let resp_ty = m.returns.ok_type();
-    let err_ty = m.returns.err_type();
+    let request = names.request;
     let lt = borrow::lifetime();
 
     // A borrowed argument is held for as long as the call, so the method is
@@ -723,27 +822,80 @@ fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>, enum_borrows: bool) 
         None => (quote! {}, quote! { #request::#variant }),
     };
 
+    quote! {
+        pub fn #method_ident #generics(
+            &self,
+            #param
+        ) -> ::rpc::Call<'_, T, #request_ty, #methods_mod::#variant> {
+            ::rpc::Call::new(&self.transport, #req)
+        }
+    }
+}
+
+/// How a client reads method `m`'s reply: the `rpc::Method` impl of its
+/// marker type, and `rpc::OwnedReply` if its result borrows nothing.
+fn gen_method_impl(
+    m: &MethodInfo<'_>,
+    names: &Names<'_>,
+    request_static: &TokenStream2,
+    methods_mod: &Ident,
+) -> TokenStream2 {
+    let variant = &m.variant;
+    let response = names.response;
+    let rlt = borrow::reply_lifetime();
+    let ok_ty = m.returns.ok_type();
+    let err_ty = m.returns.err_type();
+    let mismatch = format!("the server did not answer `{}` with its reply", m.name_str);
     let reply = match m.returns {
         Returns::Fallible { .. } => quote! { reply.map_err(::rpc::CallError::Service) },
         Returns::InfallibleResult { .. } | Returns::Plain { .. } => {
             quote! { ::std::result::Result::Ok(reply) }
         }
     };
-    let mismatch = format!("the server did not answer `{method_lit}` with its reply");
+    // Compiles only if the result's type is covariant in its lifetime, which
+    // `rpc::Received` relies on; the error points at the type.
+    let shortened = quote_spanned! {m.ok_span=> ok };
+    let owned = (!m.reply_borrows).then(|| {
+        quote! {
+            impl ::rpc::OwnedReply for #methods_mod::#variant {
+                type Owned = #ok_ty;
+
+                fn owned(ok: #ok_ty) -> #ok_ty {
+                    ok
+                }
+            }
+        }
+    });
 
     quote! {
-        pub fn #method_ident #generics(
-            &self,
-            #param
-        ) -> ::rpc::Call<'_, T, #request_ty, #resp_ty, #err_ty> {
-            ::rpc::Call::new(&self.transport, #req, |reply| match reply {
-                #response::#variant(reply) => #reply,
-                #[allow(unreachable_patterns)]
-                _ => ::std::result::Result::Err(
-                    ::rpc::CallError::Protocol(::std::string::String::from(#mismatch)),
-                ),
-            })
+        impl ::rpc::Method for #methods_mod::#variant {
+            type Request = #request_static;
+            type Ok<#rlt> = #ok_ty;
+            type Err = #err_ty;
+
+            fn reply<#rlt>(
+                response: ::rpc::Response<#rlt, Self::Request>,
+            ) -> ::std::result::Result<Self::Ok<#rlt>, ::rpc::CallError<Self::Err>>
+            where
+                Self: #rlt,
+            {
+                match response {
+                    #response::#variant(reply) => #reply,
+                    #[allow(unreachable_patterns)]
+                    _ => ::std::result::Result::Err(
+                        ::rpc::CallError::Protocol(::std::string::String::from(#mismatch)),
+                    ),
+                }
+            }
+
+            fn shorten<'__rpc_long: '__rpc_short, '__rpc_short>(
+                ok: &'__rpc_short Self::Ok<'__rpc_long>,
+            ) -> &'__rpc_short Self::Ok<'__rpc_short> {
+                #shortened
+            }
         }
+
+        #owned
     }
 }
 
@@ -785,9 +937,17 @@ fn gen_dispatch_arm(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     quote! { #pattern => #response::#variant(#reply) }
 }
 
-fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
+/// What `ty`, a method's return type, means on the wire, whether its result
+/// borrows, and the span of the result's type. `declared` are the method's
+/// lifetimes.
+fn classify_return_type<'a>(
+    ty: &'a Type,
+    declared: &[Ident],
+) -> syn::Result<(Returns<'a>, bool, proc_macro2::Span)> {
+    let reply = |ok: &Type| borrow::rewrite_as(ok, declared, borrow::REPLY_LIFETIME);
     let Some(seg) = result_segment(ty) else {
-        return Ok(Returns::Plain { ok: quote! { #ty } });
+        let (ok, borrows) = reply(ty);
+        return Ok((Returns::Plain { ok }, borrows, span_of(ty)));
     };
 
     let PathArguments::AngleBracketed(ab) = &seg.arguments else {
@@ -807,14 +967,46 @@ fn classify_return_type(ty: &Type) -> syn::Result<Returns<'_>> {
         .collect();
 
     match type_args.as_slice() {
-        [ok, err] if is_uninhabited(err) => Ok(Returns::InfallibleResult { ok, ret: ty }),
-        [ok, err] => Ok(Returns::Fallible { ok, err }),
+        [ok, err] if is_uninhabited(err) => {
+            let (ok_ty, borrows) = reply(ok);
+            let ret = Box::new(borrow::rewrite_as(ty, declared, "'_").0);
+            Ok((
+                Returns::InfallibleResult { ok: ok_ty, ret },
+                borrows,
+                span_of(ok),
+            ))
+        }
+        [ok, err] => {
+            let (ok_ty, borrows) = reply(ok);
+            Ok((Returns::Fallible { ok: ok_ty, err }, borrows, span_of(ok)))
+        }
         _ => Err(syn::Error::new_spanned(
             ty,
             "#[rpc] needs both type arguments of Result written out, as \
              Result<T, E>, to tell what the method can return",
         )),
     }
+}
+
+/// Where `ty` was written.
+fn span_of(ty: &Type) -> proc_macro2::Span {
+    syn::spanned::Spanned::span(ty)
+}
+
+/// `UpperCamelCase` to `snake_case`.
+fn snake_case(name: &str) -> String {
+    let mut snake = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                snake.push('_');
+            }
+            snake.extend(c.to_lowercase());
+        } else {
+            snake.push(c);
+        }
+    }
+    snake
 }
 
 /// The last path segment of `ty` if it is named `Result`.

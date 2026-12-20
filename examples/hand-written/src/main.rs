@@ -55,7 +55,7 @@ impl ServiceRequest for CounterRequest {
     const SERVICE: &'static str = "Counter";
     /// The methods, in the order of their indexes.
     const METHODS: &'static [&'static str] = &["add", "total"];
-    type Response = CounterResponse;
+    type Response<'r> = CounterResponse;
 
     fn method_index(&self) -> u32 {
         match self {
@@ -95,14 +95,19 @@ where
         written.map_err(CarryError::Format)
     }
 
-    fn read_reply(
+    /// Reads a reply. A reply that borrows from its frame would borrow from
+    /// `reply` for `'r`; these borrow nothing.
+    fn read_reply<'r>(
         method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<CounterResponse, CarryError<F::Error>> {
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<CounterResponse, CarryError<F::Error>>
+    where
+        Self: 'r,
+    {
         let read = match (method, reply) {
-            (0, Ok(body)) => F::decode(body).map(|total| CounterResponse::Add(Ok(total))),
-            (0, Err(body)) => F::decode(body).map(|e| CounterResponse::Add(Err(e))),
-            (1, Ok(body)) => F::decode(body).map(CounterResponse::Total),
+            (0, Ok(msg)) => CarryFrom::read(msg).map(|total| CounterResponse::Add(Ok(total))),
+            (0, Err(msg)) => CarryFrom::read(msg).map(|e| CounterResponse::Add(Err(e))),
+            (1, Ok(msg)) => CarryFrom::read(msg).map(CounterResponse::Total),
             // `total` cannot fail.
             (1, Err(_)) => return Err(CarryError::WrongReply),
             _ => return Err(CarryError::UnknownMethod),
@@ -198,17 +203,24 @@ where
     /// A method that can fail: the handler's error comes back as
     /// `CallError::Service`.
     pub async fn add(&self, amount: u64) -> Result<u64, CallError<CounterError>> {
-        match self.transport.call(CounterRequest::Add(amount)).await {
-            Ok(CounterResponse::Add(reply)) => reply.map_err(CallError::Service),
-            Ok(_) => Err(CallError::Protocol("not the reply to `add`".into())),
-            // The transport's error has no `Service` variant to convert.
-            Err(e) => Err(e.widen()),
+        // The transport's error has no `Service` variant to convert, so it is
+        // widened.
+        let mut reply = self
+            .transport
+            .call(CounterRequest::Add(amount))
+            .await
+            .map_err(CallError::widen)?;
+        // The reply arrives still encoded, and is read as the response enum.
+        match reply.read::<CounterRequest>().map_err(CallError::widen)? {
+            CounterResponse::Add(reply) => reply.map_err(CallError::Service),
+            _ => Err(CallError::Protocol("not the reply to `add`".into())),
         }
     }
 
     /// A method that cannot fail and takes no argument.
     pub async fn total(&self) -> Result<u64, CallError<!>> {
-        match self.transport.call(CounterRequest::Total).await? {
+        let mut reply = self.transport.call(CounterRequest::Total).await?;
+        match reply.read::<CounterRequest>()? {
             CounterResponse::Total(total) => Ok(total),
             _ => Err(CallError::Protocol("not the reply to `total`".into())),
         }

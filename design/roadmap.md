@@ -113,9 +113,9 @@ connection. They differ in when a tell runs and what a panic does.
 As in [structured payloads](structured-payloads.md#stages), stage 2:
 
 - the `Flat` and `Fixed` derives and their layout (done);
-- borrowed message types (done for arguments; see "As built" under
-  [core traits](structured-payloads.md#core-traits-sketch));
-- `Received` for replies;
+- borrowed message types (done for arguments and replies; see "As built"
+  under [core traits](structured-payloads.md#core-traits-sketch));
+- `Received` for replies (done);
 - lent buffers and `*_in_place` sends;
 - the peer check.
 

@@ -197,7 +197,7 @@ As built, for borrowed arguments:
 - `CarryRequest<F>` keeps writing requests and both directions of replies;
   reading a request moved to `ReadRequest<'a, F>`. `ServiceDispatcher` has
   `type Request<'a>` and `dispatch<'a>`, so hand-written dispatchers borrow
-  as generated ones do. Replies are owned (`Response: 'static`).
+  as generated ones do. Replies can borrow too (below).
 - Core runs each request as one `'static` future that owns the body and
   scratch: it reads the request, admits it and runs it. `Dispatchers::admit`
   keeps its two steps by polling that future until it reports itself
@@ -216,6 +216,46 @@ As built, for borrowed arguments:
   the body.
 - `Direct` moves values, so it can't carry borrowed arguments; a service with
   one doesn't run over `DirectTransport`.
+
+As built, for borrowed replies:
+
+- A result borrows by the same rule as an argument, and is the same type on
+  both sides: the handler returns `Order<'_>` borrowed from `&self` or the
+  request, and the client reads `Order<'_>` borrowed from the reply. Its
+  lifetimes are named `'__rpc_reply`, and if any result borrows, the
+  response enum is `XxxResponse<'__rpc_reply>`. Errors are owned, and so are
+  a local service's results.
+- `ServiceRequest::Response<'r>` is a GAT, and
+  `Reply<'a, R> = BoxFuture<'a, R::Response<'a>>`, so a handler's reply can
+  borrow the handler and its request. `CarryRequest::read_reply<'r>` reads
+  from `F::Incoming<'r>`. Its `where Self: 'r` makes `'r` early-bound, which
+  impls must repeat to match it.
+- `Transport::call` returns the reply still encoded: an
+  `EncodedReply<F, Held>`, with protocol errors and shutting-down already
+  mapped to `CallError`. `Transport::Held: Holds<F>` is what holds the
+  reply's bytes. It is `Body<F>` for every transport so far, and a
+  transport that lends its own buffers (an iceoryx2 sample, an Aeron claim)
+  can name its loan instead. Each format implements `Holds` for its own
+  body: a blanket impl over the `F::Body` projection would overlap every
+  transport's own, to coherence. `EncodedReply::read` lets hand-written
+  clients read the response enum borrowed from it.
+- `#[rpc]` generates a marker type per method, in `xxx_methods`,
+  implementing `Method` (its request, `Ok<'r>`, `Err`, and how to pick its
+  result out of the response enum) and, for an owned result, `OwnedReply`.
+  `Call<'a, T, R, M>` names it. Awaiting a `Call` needs `M: OwnedReply` and
+  copies the result out as before. `call.in_place().await` returns a
+  `Received<M, F, Held>` for any method.
+- `Received` is self-referential: it holds the reply and its scratch on the
+  heap, through a raw pointer rather than a `Box` so moving the guard
+  doesn't reassert uniqueness over what the view borrows, and the view
+  read from them with its lifetime erased to `'static`. `get` lends the view
+  for the borrow of the guard, through the marker's `shorten`, generated as
+  `{ ok }`, which compiles only if the result type is covariant. It is
+  rpc-core's only unsafe code, about six small sites with the soundness
+  argument in the module docs, and its tests run under Miri, with both
+  Stacked and Tree Borrows, in CI.
+- A service error is read owned and returned by `in_place`, so `get` can't
+  fail. Over `Direct` the guard holds the moved value.
 
 ### Crate layout
 
@@ -257,7 +297,8 @@ order; peers can disappear mid-call.
   admission limit, since each pins transport memory.
 - **Client replies.** Awaiting a `Call` copies the reply out; `.in_place()`
   yields a `Received` guard instead, as the caller already chooses
-  `fire_and_forget`.
+  `fire_and_forget`. The guard holds whatever the transport holds the reply
+  in, so a transport's loan lives as long as the guard.
 - **Peer check.** When connecting, transports check only what can never be
   compatible: the format and endianness. Whether two versions of a message
   are compatible is for versioning (below), not a layout comparison.
@@ -329,9 +370,10 @@ completes.
 2. **Flat and Fixed.** Done: the derives and layout, the `Flat` and
    `Fixed` formats over TCP and in memory, the direct transport
    (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), and borrowed
-   arguments read in place by generated and hand-written handlers. To do:
-   `Received` for replies, lent buffers, and the peer check (until then, flat
-   messages go only between peers of the same target architecture).
+   arguments read in place by generated and hand-written handlers, and
+   borrowed replies read in place through `Received`. To do: lent buffers,
+   and the peer check (until then, flat messages go only between peers of
+   the same target architecture).
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 

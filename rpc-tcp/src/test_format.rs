@@ -1,4 +1,4 @@
-use rpc_core::{CarryFrom, Encodes, Format};
+use rpc_core::{CarryFrom, Encodes, Format, Holds};
 
 /// A format for tests whose bodies are bytes, written as they are.
 pub enum Bytes {}
@@ -18,6 +18,12 @@ impl Format for Bytes {
 
     fn incoming<'a>(body: &'a mut Vec<u8>, (): &'a ()) -> &'a [u8] {
         body
+    }
+}
+
+impl Holds<Bytes> for Vec<u8> {
+    fn incoming<'a>(&'a mut self, scratch: &'a ()) -> &'a [u8] {
+        Bytes::incoming(self, scratch)
     }
 }
 

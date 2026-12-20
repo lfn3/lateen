@@ -21,12 +21,15 @@ macro_rules! carry_whole_request {
                 F::encode(reply).map(Ok).map_err(rpc::CarryError::Format)
             }
 
-            fn read_reply(
+            fn read_reply<'r>(
                 _: u32,
-                reply: Result<F::Body, F::Body>,
-            ) -> Result<(), rpc::CarryError<F::Error>> {
+                reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+            ) -> Result<(), rpc::CarryError<F::Error>>
+            where
+                Self: 'r,
+            {
                 match reply {
-                    Ok(body) => F::decode(body).map_err(rpc::CarryError::Format),
+                    Ok(msg) => rpc::CarryFrom::read(msg).map_err(rpc::CarryError::Format),
                     Err(_) => Err(rpc::CarryError::WrongReply),
                 }
             }
@@ -419,10 +422,10 @@ fn ping_reply(response: rpc::frame::ReplyItem<Vec<u8>>) -> PingResponse {
     let rpc::WireResponse::Ok(body) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    rpc::codec::decode_reply::<Postcard, PingServiceRequest>(0, rpc::WireResponse::Ok(body))
-        .map(|(PingServiceResponse::Ping(reply) | PingServiceResponse::Reject(reply))| reply)
-        .unwrap()
-        .unwrap()
+    let mut reply = rpc::EncodedReply::<Postcard>::new(0, Ok(body));
+    let (PingServiceResponse::Ping(reply) | PingServiceResponse::Reject(reply)) =
+        reply.read::<PingServiceRequest>().unwrap();
+    reply.unwrap()
 }
 
 #[tokio::test]
@@ -710,7 +713,7 @@ mod drop_panics {
         const SERVICE: &'static str = "DropPanics";
         const METHODS: &'static [&'static str] =
             &["ok", "panic_in_poll", "admit_ok", "admit_panic_in_poll"];
-        type Response = ();
+        type Response<'r> = ();
 
         fn method_index(&self) -> u32 {
             match self {
@@ -829,7 +832,7 @@ mod dispatch_panics {
     impl ServiceRequest for Request {
         const SERVICE: &'static str = "DispatchPanics";
         const METHODS: &'static [&'static str] = &["boom", "admit"];
-        type Response = ();
+        type Response<'r> = ();
 
         fn method_index(&self) -> u32 {
             match self {
@@ -874,7 +877,7 @@ mod decode_panics {
     impl ServiceRequest for Request {
         const SERVICE: &'static str = "DecodePanics";
         const METHODS: &'static [&'static str] = &["m"];
-        type Response = ();
+        type Response<'r> = ();
 
         fn method_index(&self) -> u32 {
             0

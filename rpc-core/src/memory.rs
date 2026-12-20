@@ -1,5 +1,5 @@
 use crate::{
-    CallError, Dispatchers, Format, TransportError, codec,
+    Body, CallError, Dispatchers, EncodedReply, Format, TransportError, codec,
     local::Local,
     transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
 };
@@ -87,8 +87,9 @@ impl<F: Format> InMemoryTransport<F> {
 
 impl<F: Format> Transport for InMemoryTransport<F> {
     type Format = F;
+    type Held = Body<F>;
 
-    async fn call<R: CarryRequest<F>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<R: CarryRequest<F>>(&self, req: R) -> Result<EncodedReply<F>, CallError<!>> {
         // Encoding both ways, though both ends are here, keeps tests honest
         // about what would cross the wire. Unguarded, so a handler's panic
         // fails the test that made the call.
@@ -98,7 +99,7 @@ impl<F: Format> Transport for InMemoryTransport<F> {
             Ok(reply) => reply.await,
             Err(refusal) => refusal,
         };
-        codec::decode_reply::<F, R>(method, wire)
+        EncodedReply::from_wire(method, wire)
     }
 
     /// Runs the handler before returning, so fire-and-forget calls from one

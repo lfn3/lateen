@@ -3,6 +3,7 @@
 //! Each transport uses one [`Format`], and a service runs over it if its
 //! message types [`Carry`] that format. Messages themselves name no format.
 
+use crate::reply::Holds;
 use std::{any::Any, convert::Infallible, fmt, marker::PhantomData};
 
 /// A way of writing messages into frame bodies and reading them back.
@@ -22,7 +23,9 @@ pub trait Format: Sized + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// One encoded message, owned: the body of a frame.
-    type Body: Send + 'static;
+    // Each format implements `Holds` for its own body: a blanket impl over
+    // the projection would overlap, to coherence, every transport's own.
+    type Body: Holds<Self>;
 
     /// Memory that values read from a body may borrow besides the body
     /// itself, kept as long as they are.
@@ -150,6 +153,12 @@ impl Format for Direct {
     }
 }
 
+impl Holds<Direct> for Box<dyn Any + Send> {
+    fn incoming<'a>(&'a mut self, scratch: &'a ()) -> Box<dyn Any + Send> {
+        Direct::incoming(self, scratch)
+    }
+}
+
 impl<T: Send + 'static> Encodes<'_, T> for Direct {
     fn write(value: T, out: &mut Box<dyn Any + Send>) -> Result<(), WrongType> {
         *out = Box::new(value);
@@ -221,6 +230,18 @@ macro_rules! flat_format {
 flat_format!(Flat<L>, L);
 flat_format!(Fixed);
 
+impl<L: crate::flat::Limits> Holds<Flat<L>> for Vec<u8> {
+    fn incoming<'a>(&'a mut self, scratch: &'a crate::flat::Scratch) -> crate::flat::Input<'a> {
+        Flat::<L>::incoming(self, scratch)
+    }
+}
+
+impl Holds<Fixed> for Vec<u8> {
+    fn incoming<'a>(&'a mut self, scratch: &'a crate::flat::Scratch) -> crate::flat::Input<'a> {
+        Fixed::incoming(self, scratch)
+    }
+}
+
 impl<'a, L: crate::flat::Limits, T: crate::flat::Flat<'a>> Encodes<'a, T> for Flat<L> {
     fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
         *out = crate::flat::to_vec(&value)?;
@@ -265,6 +286,13 @@ impl Format for Bytes {
 
     fn incoming<'a>(body: &'a mut Vec<u8>, (): &'a ()) -> &'a [u8] {
         body
+    }
+}
+
+#[cfg(test)]
+impl Holds<Bytes> for Vec<u8> {
+    fn incoming<'a>(&'a mut self, scratch: &'a ()) -> &'a [u8] {
+        Bytes::incoming(self, scratch)
     }
 }
 

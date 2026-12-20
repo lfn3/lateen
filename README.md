@@ -31,6 +31,7 @@ such as [postcard](https://docs.rs/postcard).
 - [Several services on one server](#several-services-on-one-server)
 - [Wrapping a transport](#wrapping-a-transport)
 - [Formats](#formats)
+- [Reading replies in place](#reading-replies-in-place)
 - [Local services](#local-services)
 - [Rules for `#[rpc]` traits](#rules-for-rpc-traits)
 
@@ -666,7 +667,7 @@ cross-cutting behaviour such as logging or timing is a matter of wrapping
 another transport:
 
 ```rust
-use rpc::{CallError, CarryRequest, Transport, TransportError};
+use rpc::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -674,8 +675,9 @@ pub struct Timed<T>(pub T);
 
 impl<T: Transport> Transport for Timed<T> {
     type Format = T::Format;
+    type Held = T::Held;
 
-    async fn call<R>(&self, req: R) -> Result<R::Response, CallError<!>>
+    async fn call<R>(&self, req: R) -> Result<EncodedReply<T::Format, T::Held>, CallError<!>>
     where
         R: CarryRequest<Self::Format>,
     {
@@ -700,6 +702,10 @@ impl<T: Transport> Transport for Timed<T> {
 
 // let client = KvStoreClient::new(Timed(TcpTransport::<Postcard>::connect(addr).await?));
 ```
+
+A call's reply comes back still encoded, as an `EncodedReply` holding it in
+the transport's `Held` (for most transports, the frame's body), and the
+client method reads it; a wrapper passes it through.
 
 `Transport` takes each request by value, so a wrapper like this can send it
 only once. To send a request more than once, wrap an `EncodedTransport`
@@ -874,8 +880,75 @@ describes the layout. `Fixed` reads copies; to borrow a fixed-size value in
 place, as `&'a Tick`, use `Flat`. `Postcard` borrows what serde borrows,
 such as a `&'a str` field.
 
-`Direct` moves values, so it can't carry an argument that borrows: a
-service with one runs only over formats that encode.
+`Direct` moves values, so it can't carry an argument or a result that
+borrows: a service with one runs only over formats that encode.
+
+## Reading replies in place
+
+A result can borrow too: on the server from the handler or its argument,
+and on the client from the reply it arrives in. Awaiting a call copies its
+result out, so a borrowed result is read in place instead:
+`in_place().await` returns a `Received`, which holds the reply and lends
+the result from `get` for as long as it lives. A `Received` can be held
+across `.await` and sent to another task. Here the client reads the
+customer and the item names from the reply, and the handler sends a view
+of its own data.
+
+```rust
+use rpc::{Flat, InMemoryTransport};
+
+#[derive(rpc::Flat)]
+pub struct Order<'a> {
+    pub id: u64,
+    pub customer: &'a str,
+    pub items: &'a [&'a str],
+}
+
+#[rpc::rpc]
+pub trait Orders {
+    async fn latest(&self) -> Order<'_>;
+    async fn count(&self) -> u64;
+}
+
+struct Book {
+    customer: String,
+    items: Vec<&'static str>,
+}
+
+impl Orders for Book {
+    async fn latest(&self) -> Order<'_> {
+        Order { id: 7, customer: &self.customer, items: &self.items }
+    }
+
+    async fn count(&self) -> u64 {
+        1
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let book = Book { customer: "ferris".into(), items: vec!["apple", "pear"] };
+    let transport = InMemoryTransport::<Flat>::builder()
+        .register(OrdersDispatcher::new(book))
+        .build();
+    let client = OrdersClient::new(transport);
+
+    let latest = client.latest().in_place().await.unwrap();
+    tokio::task::yield_now().await;
+    let order = latest.get();
+    assert_eq!((order.id, order.customer), (7, "ferris"));
+    assert_eq!(order.items, ["apple", "pear"]);
+
+    assert_eq!(client.count().await.unwrap(), 1);
+}
+```
+
+A `Result<Order<'_>, E>` reads the same way, with `in_place` returning the
+error; the error itself is owned. Any call can be read in place, and over
+`DirectTransport` the `Received` holds the moved result. `Flat` lends
+strings and lists of fixed-size items from the reply; a list whose items
+borrow, such as `&[&str]`, or a reply whose bytes arrive misaligned, is
+read into memory the `Received` owns. `Postcard` lends what serde borrows.
 
 ## Local services
 
@@ -949,8 +1022,9 @@ same way, but runs a fire-and-forget request's handler before returning.
   `#[rpc(local)]` service can be any `Send + 'static` type.
 - The argument may borrow, as `Order<'_>`, `&str` or `Order<'a>` with `'a`
   declared on the method do. Write a borrowed type's lifetime, even as
-  `'_`: `#[rpc]` can't see one left out. `T` and `E` are owned, and so is
-  every argument of an `#[rpc(local)]` service.
+  `'_`: `#[rpc]` can't see one left out. `T` may borrow the same way, and
+  is then read with `in_place` rather than awaited. `E` is owned, and so is
+  every argument and result of an `#[rpc(local)]` service.
 - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
   or later.
 - Implementations must be `Send + Sync + 'static`, and their futures `Send`.
