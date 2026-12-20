@@ -748,7 +748,7 @@ fn a_reply_trickling_in_for_longer_than_the_timeout_is_unresponsive(tc: TestCase
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?;
         let (stream, _) = listener.accept().await?;
         let (mut read, mut write) = stream.into_split();
-        greet::<Bytes>(&mut read, &mut write).await?;
+        greet(&mut read, &mut write, &Hello::of::<Bytes>()).await?;
         let request = Batch::<RequestItem<Vec<u8>>>::from_bytes(read_frame(&mut read).await?)?;
         let call = request.items[0].call.unwrap();
         let heartbeat = Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::Heartbeat));
@@ -941,7 +941,7 @@ fn shutdown_answers_or_refuses_every_call(tc: TestCase) {
 /// of it, then hangs up without waiting for the reply.
 async fn hang_up_mid_call(whole: bool) -> turmoil::Result {
     let mut stream = TcpStream::connect((SERVER, PORT)).await?;
-    write_hello::<Bytes>(&mut stream).await?;
+    write_hello(&mut stream, &Hello::of::<Bytes>()).await?;
     let request = Batch::of(RequestItem {
         call: Some(CallId {
             session: 0,
@@ -1125,6 +1125,66 @@ fn the_driver_checks_before_sending() {
     sim.run().unwrap();
 }
 
+/// A client and server each of whose liveness timeouts outlasts the other's
+/// heartbeat interval connect and are served. Otherwise the client is refused
+/// at connect, or by the driver before it sends a request, with the pair that
+/// falls short, and nothing runs.
+#[hegel::test(test_cases = 30)]
+fn timeouts_that_do_not_outlast_the_peers_heartbeats_are_refused(tc: TestCase) {
+    let draw = || ms(tc.draw(gs::integers::<u64>().min_value(10).max_value(1000)));
+    let server = Timing {
+        heartbeat: draw(),
+        liveness: draw(),
+    };
+    let client = Timing {
+        heartbeat: draw(),
+        liveness: draw(),
+    };
+    let expected = if client.liveness <= server.heartbeat {
+        Some(Incompatible::HeartbeatTooSlow {
+            interval: server.heartbeat,
+            timeout: client.liveness,
+        })
+    } else if server.liveness <= client.heartbeat {
+        Some(Incompatible::TimeoutTooShort {
+            interval: client.heartbeat,
+            timeout: server.liveness,
+        })
+    } else {
+        None
+    };
+
+    // No latency: a pair that fits only just still fits a round trip.
+    let mut sim = sim(
+        tc.draw(gs::integers::<u64>()),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let harness = Harness::with_timing(server);
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    sim.client("client", async move {
+        let connected = connect_timed(client).await;
+        match &expected {
+            None => assert_eq!(echo(connected?.0.transport, 1, Duration::ZERO).await?, 1),
+            Some(why) => assert_incompatible(connected.map(|_| ()), why),
+        }
+
+        let (read, write) = TcpStream::connect((SERVER, PORT)).await?.into_split();
+        let (transport, driver) = client.client().with_parts(read, write, false);
+        tokio::spawn(driver);
+        let answered = echo(transport, 2, Duration::ZERO).await;
+        match &expected {
+            None => assert_eq!(answered?, 2),
+            Some(why) => assert_incompatible(answered, why),
+        }
+        sleep(ms(100)).await;
+        assert_eq!(log.started(1) || log.started(2), expected.is_none());
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
 /// A client whose values are in the other byte order hears the server's
 /// hello, then the connection closes with none of its requests run.
 #[test]
@@ -1148,7 +1208,10 @@ fn a_client_of_another_byte_order_is_refused() {
         write_frame(&mut stream, &request.to_bytes()?).await?;
 
         let hello = Hello::from_bytes(&read_frame(&mut stream).await?)?;
-        assert_eq!(hello, Hello::of::<Bytes>());
+        let timing = Timing::default();
+        let expected =
+            Hello::of::<Bytes>().with_liveness(Some(timing.heartbeat), Some(timing.liveness));
+        assert_eq!(hello, expected);
         assert!(
             timeout(Duration::from_secs(1), read_frame(&mut stream))
                 .await?
