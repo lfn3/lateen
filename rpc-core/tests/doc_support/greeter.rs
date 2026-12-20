@@ -1,5 +1,5 @@
 use rpc_core::{
-    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, Reply,
+    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, ReadRequestError, Reply,
     ServiceDispatcher, ServiceRequest,
 };
 
@@ -68,12 +68,12 @@ impl<F: Format> ReadRequest<'_, F> for GreeterRequest
 where
     String: Carry<F>,
 {
-    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, ReadRequestError<F::Error>> {
         match method {
             0 => CarryFrom::read(msg)
                 .map(Self::Greet)
-                .map_err(CarryError::Format),
-            _ => Err(CarryError::UnknownMethod),
+                .map_err(ReadRequestError::Format),
+            _ => Err(ReadRequestError::UnknownMethod),
         }
     }
 }

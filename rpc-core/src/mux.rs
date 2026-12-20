@@ -1,6 +1,6 @@
 use crate::{
     InFlight, Shutdown, WireResponse,
-    error::TransportError,
+    error::{SourceError, TransportError},
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
     hello::Incompatible,
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
@@ -364,7 +364,7 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
     loop {
         let batch = match source.recv().await {
             Ok(batch) => batch,
-            Err(TransportError::UndecodableResponse { calls, source }) => {
+            Err(SourceError::UndecodableResponse { calls, source }) => {
                 let Ok(mut guard) = lock(pending) else {
                     return Ended::Closed;
                 };
@@ -379,9 +379,9 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                 }
                 continue;
             }
-            Err(TransportError::Unresponsive) => return Ended::Unresponsive,
-            Err(TransportError::Incompatible(why)) => return Ended::Incompatible(why),
-            Err(_) => return Ended::Closed,
+            Err(SourceError::Unresponsive) => return Ended::Unresponsive,
+            Err(SourceError::Incompatible(why)) => return Ended::Incompatible(why),
+            Err(SourceError::Closed | SourceError::Failed(_)) => return Ended::Closed,
         };
         // A poisoned lock stops the driver; `CloseOnDrop` reports it.
         let Ok(mut guard) = lock(pending) else {
@@ -511,8 +511,8 @@ mod tests {
     impl RpcSource for ChannelSource {
         type Format = Bytes;
 
-        async fn recv(&mut self) -> Result<Outputs, TransportError> {
-            self.0.recv().await.ok_or(TransportError::ConnectionClosed)
+        async fn recv(&mut self) -> Result<Outputs, SourceError> {
+            self.0.recv().await.ok_or(SourceError::Closed)
         }
     }
 
@@ -769,7 +769,7 @@ mod tests {
 
         let heartbeat = Batch::of(OutputItem::Control(ControlItem::Heartbeat));
         responses.send(Ok(heartbeat)).unwrap();
-        responses.send(Err(TransportError::Unresponsive)).unwrap();
+        responses.send(Err(SourceError::Unresponsive)).unwrap();
         let err = call.await.unwrap().unwrap_err();
         assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
 
@@ -861,16 +861,13 @@ mod tests {
         );
     }
 
-    struct ResultSource(mpsc::UnboundedReceiver<Result<Outputs, TransportError>>);
+    struct ResultSource(mpsc::UnboundedReceiver<Result<Outputs, SourceError>>);
 
     impl RpcSource for ResultSource {
         type Format = Bytes;
 
-        async fn recv(&mut self) -> Result<Outputs, TransportError> {
-            self.0
-                .recv()
-                .await
-                .unwrap_or(Err(TransportError::ConnectionClosed))
+        async fn recv(&mut self) -> Result<Outputs, SourceError> {
+            self.0.recv().await.unwrap_or(Err(SourceError::Closed))
         }
     }
 
@@ -885,7 +882,7 @@ mod tests {
         let good_id = call_of(requests.recv().await.unwrap());
 
         responses
-            .send(Err(TransportError::UndecodableResponse {
+            .send(Err(SourceError::UndecodableResponse {
                 calls: vec![bad_id],
                 source: "garbled".into(),
             }))

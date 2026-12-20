@@ -1,7 +1,7 @@
 use crate::{
     BoxFuture, CallError, CancelOn, EncodedReply, Format, Shutdown, WireResponse, codec,
     dispatch::CatchUnwind,
-    error::TransportError,
+    error::{SourceError, TransportError},
     frame::{Batch, OutputItem, RequestItem},
     reply::Holds,
 };
@@ -120,11 +120,20 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
 /// A request that borrows nothing implements this for every `'a`.
 pub trait ReadRequest<'a, F: Format>: CarryRequest<F> {
     /// Reads the argument of method `method` from `msg`.
-    fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, CarryError<F::Error>>;
+    fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, ReadRequestError<F::Error>>;
 }
 
-/// Why a [`CarryRequest`] or [`ReadRequest`] could not write or read a
-/// message.
+/// Why a [`ReadRequest`] could not read a request.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReadRequestError<E> {
+    /// The service has no method with that index.
+    UnknownMethod,
+    /// The format could not read the argument.
+    Format(E),
+}
+
+/// Why a [`CarryRequest`] could not write or read a reply.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CarryError<E> {
@@ -252,9 +261,7 @@ impl<T: EncodedTransport> Transport for T {
         req: R,
     ) -> Result<(), TransportError> {
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         self.fire_and_forget_encoded(R::SERVICE, method, body).await
     }
 
@@ -303,17 +310,17 @@ pub trait RpcSink: Send + Sync + 'static {
 /// call at a time, so no external synchronization is needed.
 ///
 /// For a batch that arrived whole but would not decode, return
-/// [`TransportError::UndecodableResponse`] with the call ids that can still be
+/// [`SourceError::UndecodableResponse`] with the call ids that can still be
 /// read: only those calls fail. Any other error ends the connection. To end
 /// it because nothing has arrived for too long, return
-/// [`TransportError::Unresponsive`], which the calls waiting are given.
+/// [`SourceError::Unresponsive`].
 pub trait RpcSource: Send + 'static {
     /// The format of the bodies this source receives.
     type Format: Format;
 
     fn recv(
         &mut self,
-    ) -> impl Future<Output = Result<Batch<OutputItem<Body<Self::Format>>>, TransportError>> + Send + '_;
+    ) -> impl Future<Output = Result<Batch<OutputItem<Body<Self::Format>>>, SourceError>> + Send + '_;
 }
 
 /// Answers the requests of one service.

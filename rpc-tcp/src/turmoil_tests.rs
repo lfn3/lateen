@@ -16,7 +16,8 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use rpc_core::{
     BoxFuture, CarryError, CarryRequest, EncodedTransport, Flat, Format, InFlight, ReadRequest,
-    Reply, ServiceDispatcher, ServiceRequest, Shutdown, TransportError, WireResponse,
+    ReadRequestError, Reply, ServiceDispatcher, ServiceRequest, Shutdown, TransportError,
+    WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     hello::{ByteOrder, Hello, Incompatible},
 };
@@ -109,15 +110,15 @@ impl CarryRequest<Bytes> for EchoRequest {
 }
 
 impl ReadRequest<'_, Bytes> for EchoRequest {
-    fn read_request(method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
+    fn read_request(method: u32, body: &[u8]) -> Result<Self, ReadRequestError<io::Error>> {
         if method != 0 {
-            return Err(CarryError::UnknownMethod);
+            return Err(ReadRequestError::UnknownMethod);
         }
         let field = |at: usize| {
             body.get(at..at + 8)
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(u64::from_be_bytes)
-                .ok_or(CarryError::Format(io::ErrorKind::InvalidData.into()))
+                .ok_or(ReadRequestError::Format(io::ErrorKind::InvalidData.into()))
         };
         Ok(Self {
             id: field(0)?,

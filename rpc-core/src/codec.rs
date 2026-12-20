@@ -9,16 +9,22 @@
 //! a transport of your own that implements `Transport`.
 
 use crate::{
-    CallError, Format, WireResponse,
-    transport::{CarryError, CarryRequest, ReadRequest, Response, ServiceRequest, method_name},
+    Format, TransportError, WireResponse,
+    transport::{
+        CarryError, CarryRequest, ReadRequest, ReadRequestError, Response, ServiceRequest,
+        method_name,
+    },
 };
 
 /// Encodes a request's argument as the body of a
 /// [`RequestItem`](crate::frame::RequestItem). Its method's index, for the
 /// item's header, is [`req.method_index()`](crate::ServiceRequest::method_index).
-pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, CallError<!>> {
+///
+/// Fails with [`TransportError::Serialization`] if the format cannot write
+/// the argument.
+pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, TransportError> {
     req.write_request()
-        .map_err(|e| CallError::Serialization(Box::new(e)))
+        .map_err(|e| TransportError::Serialization(Box::new(e)))
 }
 
 /// Decodes the argument of method `method`, or returns the reply saying why
@@ -29,12 +35,12 @@ pub(crate) fn decode_request<'a, F: Format, R: ReadRequest<'a, F>>(
 ) -> Result<R, WireResponse<F::Body>> {
     R::read_request(method, msg).map_err(|e| {
         WireResponse::ProtocolError(match e {
-            CarryError::Format(e) => format!(
+            ReadRequestError::Format(e) => format!(
                 "could not decode the arguments of {} method #{method} ({}): {e}",
                 R::SERVICE,
                 method_name::<R>(method),
             ),
-            CarryError::UnknownMethod | CarryError::WrongReply => unknown_method::<R>(method),
+            ReadRequestError::UnknownMethod => unknown_method::<R>(method),
         })
     })
 }
@@ -87,7 +93,9 @@ fn wrong_reply<R: ServiceRequest>(method: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Carry, CarryFrom, Direct, EncodedReply, ServiceRequest, TransportError};
+    use crate::{
+        CallError, Carry, CarryFrom, Direct, EncodedReply, ServiceRequest, TransportError,
+    };
 
     /// Reads the reply to method `method` from `wire`, as a client does.
     fn decode_reply(
@@ -171,13 +179,16 @@ mod tests {
         String: Carry<F>,
         (): Carry<F>,
     {
-        fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+        fn read_request(
+            method: u32,
+            msg: F::Incoming<'_>,
+        ) -> Result<Self, ReadRequestError<F::Error>> {
             match method {
                 0 => CarryFrom::read(msg).map(Self::Div),
                 1 => CarryFrom::read(msg).map(|()| Self::Ping),
-                _ => return Err(CarryError::UnknownMethod),
+                _ => return Err(ReadRequestError::UnknownMethod),
             }
-            .map_err(CarryError::Format)
+            .map_err(ReadRequestError::Format)
         }
     }
 

@@ -526,9 +526,9 @@
 //! | Variant | When you get it |
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
-//! | `Transport(TransportError)` | The connection failed, closed or went silent (`Unresponsive`), the server is shutting down (`ShuttingDown`, and the call did not run), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
+//! | `Transport(TransportError)` | The connection failed, closed or went silent (`Unresponsive`), the server is shutting down (`ShuttingDown`, and the call did not run), the request could not be encoded (`Serialization`, and the call was not sent), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
 //! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
-//! | `Serialization(BoxError)` | The transport's format could not write the request or read the reply. With `Postcard`, the error is a `PostcardError`. |
+//! | `Serialization(BoxError)` | The transport's format could not read the reply. With `Postcard`, the error is a `PostcardError`. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with
 //! `CallError::Transport`, and so does every later call on that transport.
