@@ -94,15 +94,7 @@ impl<F: Format> Dispatchers<F> {
         method: u32,
         body: F::Body,
     ) -> impl Future<Output = WireResponse<F::Body>> + Send + use<F> {
-        let (name, reply) = self.admit_catching(service, method, body).await;
-        let service = service.to_string();
-        async move {
-            // A panicking handler must still produce a reply, or its caller
-            // waits forever.
-            CatchUnwind(Some(reply))
-                .await
-                .unwrap_or_else(|_panic| panicked(&service, name))
-        }
+        admit(self.get(service).cloned(), service, method, body).await
     }
 
     /// Admits the request and runs it, returning its encoded reply:
@@ -112,55 +104,75 @@ impl<F: Format> Dispatchers<F> {
         self.admit(service, method, body).await.await
     }
 
-    /// The names of the registered services.
-    pub(crate) fn services(&self) -> impl Iterator<Item = &str> {
-        self.by_service.keys().map(String::as_str)
+    /// Each registered service's name and dispatcher.
+    pub(crate) fn into_services(
+        self,
+    ) -> impl Iterator<Item = (String, Arc<dyn ErasedDispatcher<F>>)> {
+        self.by_service.into_iter()
     }
 
     pub(crate) fn get(&self, service: &str) -> Option<&Arc<dyn ErasedDispatcher<F>>> {
         self.by_service.get(service)
     }
+}
 
-    /// Routes one request to its service's dispatcher and admits it, turning
-    /// a panic in reading the request, the dispatcher or its admission into a
-    /// protocol error. Returns the method, if the request was read, and the
-    /// future that runs it.
-    async fn admit_catching(
-        &self,
-        service: &str,
-        method: u32,
-        body: F::Body,
-    ) -> (
-        Option<&'static str>,
-        BoxFuture<'static, WireResponse<F::Body>>,
-    ) {
-        let now = |response| -> BoxFuture<'static, WireResponse<F::Body>> {
-            Box::pin(std::future::ready(response))
-        };
-        let Some(dispatcher) = self.get(service) else {
-            let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
-            return (None, now(unknown));
-        };
+/// Admits a request to `dispatcher`, `service`'s if it has one, as
+/// [`Dispatchers::admit`] does.
+pub(crate) async fn admit<F: Format>(
+    dispatcher: Option<Arc<dyn ErasedDispatcher<F>>>,
+    service: &str,
+    method: u32,
+    body: F::Body,
+) -> impl Future<Output = WireResponse<F::Body>> + Send + use<F> {
+    let (name, reply) = admit_catching(dispatcher, service, method, body).await;
+    let service = service.to_string();
+    async move {
+        // A panicking handler must still produce a reply, or its caller
+        // waits forever.
+        CatchUnwind(Some(reply))
+            .await
+            .unwrap_or_else(|_panic| panicked(&service, name))
+    }
+}
 
-        // The dispatcher's future goes straight into `CatchUnwind`, not behind
-        // an `.await` in this function: if it were awaited here, a panic in its
-        // `poll` would drop it while unwinding, and a second panic from its
-        // destructor would abort the process.
-        let dispatcher = Arc::clone(dispatcher);
-        match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, body))) {
-            Ok(Ok(Dispatch {
-                method,
-                progress,
-                run,
-            })) => match CatchUnwind(Some(Admit::new(run, Arc::clone(&progress)))).await {
-                Ok(reply) => (Some(method), reply),
-                // Reading the argument panicked: no handler has run.
-                Err(_panic) if !progress.read() => (None, now(panicked(service, None))),
-                Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
-            },
-            Ok(Err(refusal)) => (None, now(refusal)),
-            Err(_panic) => (None, now(panicked(service, None))),
-        }
+/// Admits one request to `dispatcher`, `service`'s if it has one, turning
+/// a panic in reading the request, the dispatcher or its admission into a
+/// protocol error. Returns the method, if the request was read, and the
+/// future that runs it.
+async fn admit_catching<F: Format>(
+    dispatcher: Option<Arc<dyn ErasedDispatcher<F>>>,
+    service: &str,
+    method: u32,
+    body: F::Body,
+) -> (
+    Option<&'static str>,
+    BoxFuture<'static, WireResponse<F::Body>>,
+) {
+    let now = |response| -> BoxFuture<'static, WireResponse<F::Body>> {
+        Box::pin(std::future::ready(response))
+    };
+    let Some(dispatcher) = dispatcher else {
+        let unknown = WireResponse::ProtocolError(format!("unknown service: {service}"));
+        return (None, now(unknown));
+    };
+
+    // The dispatcher's future goes straight into `CatchUnwind`, not behind
+    // an `.await` in this function: if it were awaited here, a panic in its
+    // `poll` would drop it while unwinding, and a second panic from its
+    // destructor would abort the process.
+    match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, body))) {
+        Ok(Ok(Dispatch {
+            method,
+            progress,
+            run,
+        })) => match CatchUnwind(Some(Admit::new(run, Arc::clone(&progress)))).await {
+            Ok(reply) => (Some(method), reply),
+            // Reading the argument panicked: no handler has run.
+            Err(_panic) if !progress.read() => (None, now(panicked(service, None))),
+            Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
+        },
+        Ok(Err(refusal)) => (None, now(refusal)),
+        Err(_panic) => (None, now(panicked(service, None))),
     }
 }
 

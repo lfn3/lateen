@@ -251,7 +251,7 @@ As built, for borrowed replies:
   read from them with its lifetime erased to `'static`. `get` lends the view
   for the borrow of the guard, through the marker's `shorten`, generated as
   `{ ok }`, which compiles only if the result type is covariant. It is
-  rpc-core's only unsafe code, about six small sites with the soundness
+  rpc-core's only unsafe code outside its tests, about six small sites with the soundness
   argument in the module docs, and its tests run under Miri, with both
   Stacked and Tree Borrows, in CI.
 - A service error is read owned and returned by `in_place`, so `get` can't
@@ -301,7 +301,15 @@ order; peers can disappear mid-call.
   in, so a transport's loan lives as long as the guard.
 - **Peer check.** When connecting, transports check only what can never be
   compatible: the format and endianness. Whether two versions of a message
-  are compatible is for versioning (below), not a layout comparison.
+  are compatible is for versioning (below), not a layout comparison. Each
+  side sends a hello (`rpc_core::hello`): a magic value, the protocol
+  version, the format's name and, for formats whose bytes depend on it, the
+  byte order. `Flat` and `Fixed` share a name, since their bytes are the
+  same: a server has one format, but a `Fixed` client may call a `Flat`
+  server. The hello also carries the side's heartbeat interval and liveness
+  timeout, and a connection where either side's timeout isn't longer than
+  the other's interval is refused, since its quiet spells would be taken for
+  a dead peer.
 
 ### iceoryx2
 
@@ -369,11 +377,12 @@ completes.
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
 2. **Flat and Fixed.** Done: the derives and layout, the `Flat` and
    `Fixed` formats over TCP and in memory, the direct transport
-   (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), and borrowed
-   arguments read in place by generated and hand-written handlers, and
-   borrowed replies read in place through `Received`. To do: lent buffers,
-   and the peer check (until then, flat messages go only between peers of
-   the same target architecture).
+   (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), borrowed
+   arguments read in place by generated and hand-written handlers, borrowed
+   replies read in place through `Received`, and the peer check over TCP, of
+   format and byte order. Alignment and enum tag sizes are not checked, so
+   flat messages still go only between peers of the same target
+   architecture. To do: lent buffers.
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 

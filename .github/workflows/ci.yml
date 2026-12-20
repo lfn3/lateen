@@ -153,8 +153,8 @@ jobs:
       # Swatinem/rust-cache v2.9.3, released 2026-10-20
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
 
-      # `Received` is rpc-core's only unsafe code; its tests run under both of
-      # Miri's aliasing models.
+      # `Received` is rpc-core's only unsafe code outside its tests; its tests
+      # run under both of Miri's aliasing models.
       - name: Received under Stacked Borrows
         run: cargo +nightly-2026-12-18 miri test -p rpc-core --lib --locked received
 

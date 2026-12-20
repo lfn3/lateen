@@ -3,10 +3,12 @@
 //! transports live in crates of their own, such as `rpc-tcp`. Depend on `rpc`
 //! rather than on this crate; it re-exports everything here.
 
-// Only `received` may use unsafe code; its module docs say why it is sound.
+// Only `received` may use unsafe code, and the test allocator in `peak`;
+// `received`'s module docs say why it is sound.
 #![deny(unsafe_code)]
 
 mod call;
+pub mod cancel;
 pub mod codec;
 pub mod direct;
 pub mod dispatch;
@@ -14,25 +16,30 @@ pub mod error;
 pub mod flat;
 pub mod format;
 pub mod frame;
+pub mod hello;
 mod local;
 pub mod memory;
 pub mod mux;
+#[cfg(test)]
+mod peak;
 pub mod received;
 pub mod reply;
 pub mod shutdown;
 pub mod transport;
 
 pub use call::Call;
+pub use cancel::CancelOn;
 pub use direct::{DirectBuilder, DirectTransport, WeakDirectTransport};
 pub use dispatch::Dispatchers;
 pub use error::{BoxError, CallError, TransportError};
 pub use format::{Carry, CarryFrom, Direct, Encodes, Fixed, Flat, Format};
 pub use frame::{CallId, WireResponse};
+pub use hello::FormatId;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use received::Received;
 pub use reply::{EncodedReply, Holds, Method, OwnedReply};
-pub use shutdown::Shutdown;
+pub use shutdown::{InFlight, Shutdown};
 pub use transport::{
     Body, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, Response, RpcSink,
     RpcSource, ServiceDispatcher, ServiceRequest, Transport,

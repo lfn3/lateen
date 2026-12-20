@@ -54,6 +54,10 @@ zerocopy = { version = "0.8", features = ["derive"] }
 # Tests that send messages with Postcard, and those that also use TCP. The
 # rest run without default features.
 [[test]]
+name = "conformance_test"
+required-features = ["serde", "tcp"]
+
+[[test]]
 name = "encoded_test"
 required-features = ["serde"]
 
@@ -75,6 +79,10 @@ required-features = ["serde"]
 
 [[test]]
 name = "no_spawn_test"
+required-features = ["serde", "tcp"]
+
+[[test]]
+name = "peer_check_test"
 required-features = ["serde", "tcp"]
 
 [[test]]

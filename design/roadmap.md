@@ -31,6 +31,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
 | Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
 | Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
+| `DirectTransport` fixes: a bounded queue whose place is taken before admitting, a bounded drain per poll, `WeakDirectTransport` | #51 |
 | Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | pending |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
@@ -44,6 +45,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
 | Tells that queue rather than run the receiver inline | `DirectTransport` | now |
+| Stopping actors, including ones that hold each other's references | Shutdown for every transport | stage 2c |
 | Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
 | Shared-memory and network transports | iceoryx2, Aeron, `Publication`, `Subscription` | stage 3 |
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
@@ -64,6 +66,8 @@ actors                      └─► A1 local actors ───►└─► A2 r
 - 2a is small and unblocks A1. The two can be written side by side, but A1
   merges after 2a.
 - 2b and A1 are independent of each other.
+- 2c, shutdown, needs only 2a, and can run alongside 2b and A1. A1 can
+  stop actors only by dropping them until it lands.
 - Instance addressing (see open questions) must be settled before stage 3
   fixes `Publication` and `Subscription`.
 
@@ -106,7 +110,120 @@ connection. They differ in when a tell runs and what a panic does.
   handlers from running;
 - has no going-away signal yet: the driver completes only once every clone
   is dropped. A handler that sends to its own transport holds a
-  `WeakDirectTransport`, so it doesn't keep the transport alive.
+  `WeakDirectTransport`, so it doesn't keep the transport alive. Stage 2c
+  adds shutdown.
+
+### 2c. Shutdown for every transport
+
+A transport ends only once every clone of it is dropped, and in an actor
+system handlers hold the clones that live longest:
+
+- **A handler that holds its own transport** keeps it alive.
+  `WeakDirectTransport` avoids that, but only if its author thinks to use it.
+- **Two actors that hold each other's transports** keep both alive. Weak
+  handles don't help there, short of using them everywhere.
+- **A process can't stop gracefully.** It can drop a driver, abandoning what
+  it queued, or wait for good.
+
+Shutdown ends a transport whoever still holds it.
+
+**One model.** Every transport goes from open, to closing, to closed:
+
+- *Closing* refuses new requests and settles the ones in flight, as the
+  mode says (below).
+- *Closed* means the driver, if there is one, has completed, and the
+  transport has dropped its dispatchers or its connection. Dropping the
+  dispatchers drops their handlers, and the transports those hold, so
+  cycles break.
+
+Closing starts when the `Shutdown` given to the transport's builder
+(`.shutdown(shutdown)`) is triggered, when the far end goes away, or when
+the last clone is dropped. `Server` already takes a `Shutdown`, so one
+trigger can stop a server, its clients and its actors together. There is no
+`close` on `Transport`: every wrapping transport would have to forward it,
+as it does `flush`.
+
+**Errors.** A request refused before it is admitted fails with
+`TransportError::ShuttingDown`, which already means it did not run. One
+cancelled in flight fails with `ConnectionClosed`, which already means it
+may have run. Retrying wrappers need no change.
+
+**Modes.** What happens to the requests in flight:
+
+| Mode | Tells, on the driver | Calls on `DirectTransport` and `InMemoryTransport`, on the caller's task | Calls on `MultiplexedTransport` and TCP |
+|---|---|---|---|
+| Continue | The driver runs them to completion | They finish on their callers' tasks | The going-away path: they wait for their replies |
+| Cancel | The driver drops them | See below | Fail them and drop the connection |
+| Grace | Continue until a deadline, then cancel | See below | Continue until a deadline, then cancel |
+
+Core has no timer, so the deadline is a future the caller gives, such as
+`tokio::time::sleep(d)`.
+
+**No cost per request.** Admission is the only point a request reaches its
+dispatcher through the transport: from then on a request owns its own
+`Arc` to the dispatcher (as it has since borrowed arguments, 2b), taken
+under the admission lock it already holds. So that lock guards the
+dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
+
+- Admitting reads the slot under the lock it already takes, and refuses if
+  it is empty.
+- On close, the driver takes each service's lock in turn, waiting out any
+  admission in progress, and empties its slot.
+- Tells are refused by closing the queue's channel, which `fire_and_forget`
+  already checks. Senders waiting for room are woken with
+  `Semaphore::add_permits`, and see the close.
+
+So `Local` holds each service's dispatcher under its lock rather than
+wrapping a `Dispatchers` map, and the panic catching in `Dispatchers::admit`
+is split out to take a dispatcher rather than a name. `Server` keeps
+`Dispatchers` as it is.
+
+**In-process calls belong to their callers.** On `DirectTransport` and
+`InMemoryTransport` a call's handler runs inside the caller's future, so a
+call stops when its caller's task stops. Most applications already stop
+their tasks on shutdown (`JoinSet::abort_all`, a cancellation token), and
+need nothing more. The transport cancels what it owns: tells, and the calls
+their handlers make on the driver. For a caller whose task outlives
+shutdown, a wrapping transport, `transport.cancel_on(shutdown)`, races every
+call through it against the trigger. It registers for the trigger only when
+a reply returns `Pending`, so a call that finishes on its first poll pays
+nothing, and one that waits pays one listener registration. Clients built
+without it pay nothing. The docs say that in-process calls run on the
+caller's task: that is what lets most users skip the wrapper.
+
+**Pull requests:**
+
+1. `Local`, `DirectTransport` and `InMemoryTransport`: dispatchers under
+   their admission locks, refusal, the three modes for tells, waking senders
+   waiting for room, and `cancel_on`.
+2. `MultiplexedTransport` and `TcpTransport`: a local shutdown enters the
+   going-away state the server's `GoingAway` already sets, then the modes
+   for pending calls.
+3. The README: a section on shutdown across transports, replacing "no
+   going-away signal yet".
+
+As built, the first:
+
+- The modes are `InFlight::{Continue, Cancel, Grace}`, given with the
+  `Shutdown` to `DirectBuilder::shutdown`. `InFlight::grace(|| deadline)`
+  makes the deadline when the shutdown is triggered.
+- Emptying a slot drops the transport's reference to the dispatcher; the
+  requests in flight hold theirs until they finish or are dropped, so a
+  cycle breaks once they do. Cancel and Grace's deadline drop the tells at
+  once, and with them their references.
+- `InMemoryTransport` has no driver, and every request runs on its caller's
+  task, so it takes no mode: its first request after the trigger empties
+  the slots and is refused.
+- `Shutdown::is_triggered` reads an atomic, not the trigger's lock, as
+  `InMemoryTransport` and `CancelOn` check it on every request.
+
+**Open:**
+
+- Whether "drained" includes in-process calls in flight, which would mean
+  `Local` counts them.
+- Tells sent while closing are refused, so actors must handle
+  `ShuttingDown`. A system that stops in phases, outside input before
+  actors say, uses a `Shutdown` per phase.
 
 ### 2b. Flat and Fixed
 

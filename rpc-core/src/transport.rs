@@ -1,5 +1,5 @@
 use crate::{
-    BoxFuture, CallError, EncodedReply, Format, WireResponse, codec,
+    BoxFuture, CallError, CancelOn, EncodedReply, Format, Shutdown, WireResponse, codec,
     dispatch::CatchUnwind,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
@@ -172,6 +172,15 @@ pub trait Transport: Clone + Send + Sync + 'static {
     /// the connection failed or was dropped before they all were. A wrapping
     /// transport must forward this.
     fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+
+    /// This transport, with every request through it stopped when `shutdown`
+    /// is triggered (see [`CancelOn`]).
+    fn cancel_on(self, shutdown: Shutdown) -> CancelOn<Self>
+    where
+        Self: Sized,
+    {
+        CancelOn::new(self, shutdown)
+    }
 }
 
 /// The body of a frame in format `F`: one encoded value.

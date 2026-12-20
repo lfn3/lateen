@@ -99,6 +99,16 @@ async fn client(addr: std::net::SocketAddr) -> JobClient<TcpTransport<Postcard>>
     JobClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap())
 }
 
+/// Makes the peer check on a raw connection, as a client of this crate does.
+async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
+    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
+}
+
 async fn until(mut done: impl FnMut() -> bool) {
     within(async {
         while !done() {
@@ -224,6 +234,7 @@ async fn idle_connections_close_without_waiting_for_the_grace_period() {
 async fn requests_read_after_shutdown_are_refused_unrun() {
     let s = serve(NEVER).await;
     let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    hello(&mut stream).await;
     write_frame(&mut stream, &run_request(1)).await.unwrap();
     until(|| s.state.started.load(SeqCst) == 1).await;
 
@@ -255,6 +266,7 @@ async fn requests_read_after_shutdown_are_refused_unrun() {
 async fn the_grace_period_drops_connections_a_client_holds_open() {
     let s = serve(Duration::from_millis(100)).await;
     let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    hello(&mut stream).await;
     write_frame(&mut stream, &run_request(1)).await.unwrap();
     until(|| s.state.started.load(SeqCst) == 1).await;
 
@@ -337,7 +349,9 @@ async fn serve_connection_shuts_down_without_spawning() {
         let (run, ()) = tokio::join!(run, rest);
         assert_eq!(run.unwrap(), 1);
     };
-    within(async { tokio::join!(server.serve_connection(stream), calls, driver) }).await;
+    let (served, (), ()) =
+        within(async { tokio::join!(server.serve_connection(stream), calls, driver) }).await;
+    served.unwrap();
     assert!(is_shutting_down(&client.ping().await));
     assert_eq!(
         tokio::runtime::Handle::current()
@@ -364,11 +378,14 @@ async fn serve_connection_drops_the_connection_after_the_grace_period() {
     let (stream, _) = listener.accept().await.unwrap();
 
     let held_open = async {
+        hello(&mut client).await;
         write_frame(&mut client, &run_request(1)).await.unwrap();
         until(|| state.started.load(SeqCst) == 1).await;
         stop.trigger();
     };
-    within(async { tokio::join!(server.serve_connection(stream), held_open) }).await;
+    let (served, ()) =
+        within(async { tokio::join!(server.serve_connection(stream), held_open) }).await;
+    served.unwrap();
 
     read_going_away(&mut client).await;
     assert!(within(read_frame(&mut client)).await.is_err());
@@ -416,8 +433,15 @@ async fn dropping_serve_without_triggering_leaves_connections_serving() {
 async fn connections_waiting_to_be_accepted_are_told_the_server_is_going_away() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    // Connected before the server runs, so they wait in the backlog.
-    let clients = [client(addr).await, client(addr).await];
+    // Connected before the server runs, so they wait in the backlog, with
+    // the peer check left to their drivers.
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (transport, driver) = TcpTransport::<Postcard>::from_stream(stream);
+        tokio::spawn(driver);
+        clients.push(JobClient::new(transport));
+    }
     let stop = Shutdown::new();
     stop.trigger();
     let s = serve_on(listener, stop, NEVER);
@@ -440,6 +464,7 @@ async fn connections_waiting_to_be_accepted_are_told_the_server_is_going_away() 
 async fn serve_waits_for_cancelled_handlers_to_stop() {
     let s = serve(Duration::from_millis(50)).await;
     let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    hello(&mut stream).await;
     write_frame(&mut stream, &request(1, JobRequest::Block(500)))
         .await
         .unwrap();

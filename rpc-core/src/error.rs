@@ -26,6 +26,10 @@ pub enum TransportError {
     },
     #[error("connection closed")]
     ConnectionClosed,
+    /// The peer's [hello](crate::hello) did not match this side's, so the
+    /// connection was refused before any call was sent on it.
+    #[error("incompatible peer")]
+    Incompatible(#[from] crate::hello::Incompatible),
     /// Nothing arrived on the connection for its liveness timeout, so it was
     /// closed. As with `ConnectionClosed`, the call may have run.
     #[error("connection unresponsive")]

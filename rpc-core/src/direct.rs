@@ -1,11 +1,12 @@
 use crate::{
-    Body, BoxFuture, CallError, Direct, Dispatchers, EncodedReply, TransportError, codec,
+    Body, BoxFuture, CallError, Direct, Dispatchers, EncodedReply, Shutdown, TransportError, codec,
     local::Local,
+    shutdown::InFlight,
     transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
 };
 use async_lock::{Semaphore, SemaphoreGuardArc};
 use futures_channel::mpsc::{self, UnboundedSender};
-use futures_util::{Stream, StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use std::{
     future::{Future, poll_fn},
     sync::{Arc, Weak},
@@ -35,11 +36,13 @@ pub const DEFAULT_QUEUE_LEN: usize = 1024;
 /// A handler that sends to its own transport should hold a
 /// [`WeakDirectTransport`] (see [`downgrade`](Self::downgrade)): a
 /// `DirectTransport` held by one of its own handlers keeps the transport,
-/// and its driver, running for good.
+/// and its driver, running until it is shut down (see
+/// [`DirectBuilder::shutdown`]).
 ///
 /// A call runs its handler on the caller's task, and dropping the call
-/// cancels it. Its errors are those a TCP server gives: a panicking handler,
-/// say, fails the call with [`CallError::Protocol`].
+/// cancels it, so a call stops when the task that made it stops. Its errors
+/// are those a TCP server gives: a panicking handler, say, fails the call
+/// with [`CallError::Protocol`].
 ///
 /// # Example
 /// ```rust
@@ -83,6 +86,8 @@ struct Inner {
     room: Arc<Semaphore>,
     // Fire-and-forget requests admitted and waiting to run on the driver.
     runs: UnboundedSender<Queued>,
+    // Read only once the queue has closed, to say why.
+    shutdown: Option<Shutdown>,
 }
 
 struct Queued {
@@ -94,6 +99,7 @@ struct Queued {
 pub struct DirectBuilder {
     dispatchers: Dispatchers<Direct>,
     queue_len: usize,
+    shutdown: Option<(Shutdown, InFlight)>,
 }
 
 impl Default for DirectBuilder {
@@ -101,6 +107,7 @@ impl Default for DirectBuilder {
         Self {
             dispatchers: Dispatchers::default(),
             queue_len: DEFAULT_QUEUE_LEN,
+            shutdown: None,
         }
     }
 }
@@ -123,28 +130,54 @@ impl DirectBuilder {
         self
     }
 
+    /// Shuts the transport down when `shutdown` is triggered, whoever still
+    /// holds it, settling the fire-and-forget requests it is running as
+    /// `in_flight` says.
+    ///
+    /// Once it is triggered, the driver refuses new fire-and-forget requests,
+    /// including those waiting for room, with
+    /// [`TransportError::ShuttingDown`], and takes each service's dispatcher
+    /// away once the admission in progress for it has finished, so new calls
+    /// are refused too. A dispatcher, and the handler it holds, is dropped
+    /// once the requests it is running have finished. Queued requests are run
+    /// or dropped with the running ones.
+    ///
+    /// Calls already admitted run on their callers' tasks, so they are left
+    /// to finish or be dropped there. To stop them on shutdown too, use
+    /// [`Transport::cancel_on`].
+    pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
+        self.shutdown = Some((shutdown, in_flight));
+        self
+    }
+
     /// Creates the transport and the future that drives it, without
     /// spawning anything.
     ///
     /// The driver runs the handlers of fire-and-forget requests, all on
     /// whichever task polls it: spawn it, or poll it alongside the senders.
-    /// It completes once every clone of the transport has been dropped and
-    /// the handlers it was running have finished. Once it completes or is
-    /// dropped, fire-and-forget requests fail with
-    /// [`TransportError::ConnectionClosed`]; calls don't need it.
+    /// It carries out the shutdown, if one is set. It completes once every
+    /// clone of the transport has been dropped or the transport has shut
+    /// down, and the handlers it was running have finished or been dropped.
+    /// Once it completes or is dropped, fire-and-forget requests fail with
+    /// [`TransportError::ConnectionClosed`], or `ShuttingDown` after a
+    /// shutdown; calls don't need it.
     pub fn build(self) -> (DirectTransport, impl Future<Output = ()> + Send + 'static) {
         let len = self.queue_len.max(1);
         let (runs, queued) = mpsc::unbounded();
-        let transport = DirectTransport {
-            inner: Arc::new(Inner {
-                local: self.dispatchers.into(),
-                room: Arc::new(Semaphore::new(len)),
-                runs,
-            }),
-        };
+        let inner = Arc::new(Inner {
+            local: self.dispatchers.into(),
+            room: Arc::new(Semaphore::new(len)),
+            runs,
+            shutdown: self.shutdown.as_ref().map(|(shutdown, _)| shutdown.clone()),
+        });
+        let closing = self.shutdown.map(|(shutdown, in_flight)| Closing {
+            triggered: Box::pin(shutdown.triggered()),
+            in_flight,
+            inner: Arc::downgrade(&inner),
+        });
         // Dropping each request's permit as it is taken frees its place.
         let queued = queued.map(|Queued { run, .. }| run);
-        (transport, drive(queued, len))
+        (DirectTransport { inner }, drive(queued, len, closing))
     }
 }
 
@@ -168,12 +201,80 @@ impl WeakDirectTransport {
     }
 }
 
+impl Inner {
+    /// Why a fire-and-forget request found the queue closed.
+    fn refusal(&self) -> TransportError {
+        match &self.shutdown {
+            Some(shutdown) if shutdown.is_triggered() => TransportError::ShuttingDown,
+            _ => TransportError::ConnectionClosed,
+        }
+    }
+}
+
+/// The driver's shutdown, until it is triggered.
+struct Closing {
+    triggered: BoxFuture<'static, ()>,
+    in_flight: InFlight,
+    // Weak, so the driver doesn't keep the transport open.
+    inner: Weak<Inner>,
+}
+
+// More permits than senders can be waiting for: adding them wakes every one.
+const WAKE_EVERY_SENDER: usize = usize::MAX >> 2;
+
+/// Closes the queue and wakes every sender waiting for room, so new
+/// fire-and-forget requests are refused, and returns the future that takes
+/// the dispatchers away.
+fn close(inner: &Weak<Inner>) -> BoxFuture<'static, ()> {
+    // Gone already: every clone was dropped, which closed the queue.
+    let Some(inner) = inner.upgrade() else {
+        return Box::pin(std::future::ready(()));
+    };
+    inner.runs.close_channel();
+    inner.room.add_permits(WAKE_EVERY_SENDER);
+    Box::pin(async move { inner.local.close().await })
+}
+
 /// Runs each queued handler to completion, concurrently, until the queue
 /// closes and none is left. Takes at most `batch` from the queue per poll.
-async fn drive(mut queued: impl Stream<Item = Run> + Unpin, batch: usize) {
+/// Once `closing` is triggered, shuts the transport down.
+async fn drive(
+    mut queued: impl Stream<Item = Run> + Unpin,
+    batch: usize,
+    mut closing: Option<Closing>,
+) {
     let mut running = FuturesUnordered::new();
     let mut open = true;
+    // Taking the dispatchers away, once triggered.
+    let mut closing_local: Option<BoxFuture<'static, ()>> = None;
+    let mut deadline: Option<BoxFuture<'static, ()>> = None;
+    let mut cancelled = false;
     poll_fn(|cx| {
+        // Before taking from the queue, so senders waiting for room are
+        // refused rather than let in.
+        if let Some(Closing { triggered, .. }) = &mut closing
+            && triggered.poll_unpin(cx).is_ready()
+            && let Some(Closing {
+                in_flight, inner, ..
+            }) = closing.take()
+        {
+            closing_local = Some(close(&inner));
+            match in_flight {
+                InFlight::Continue => {}
+                InFlight::Cancel => cancelled = true,
+                InFlight::Grace(deadline_in) => deadline = Some(deadline_in()),
+            }
+        }
+        if let Some(until) = &mut deadline
+            && until.poll_unpin(cx).is_ready()
+        {
+            deadline = None;
+            cancelled = true;
+        }
+        if cancelled {
+            running.clear();
+        }
+
         // Take what is queued before running any, so a burst runs together,
         // but no more than `batch`: senders that keep the queue full must
         // not keep the handlers from running.
@@ -181,7 +282,9 @@ async fn drive(mut queued: impl Stream<Item = Run> + Unpin, batch: usize) {
         while open && taken < batch {
             match queued.poll_next_unpin(cx) {
                 Poll::Ready(Some(run)) => {
-                    running.push(run);
+                    if !cancelled {
+                        running.push(run);
+                    }
                     taken += 1;
                 }
                 Poll::Ready(None) => open = false,
@@ -189,11 +292,16 @@ async fn drive(mut queued: impl Stream<Item = Run> + Unpin, batch: usize) {
             }
         }
         while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
+        if let Some(local) = &mut closing_local
+            && local.poll_unpin(cx).is_ready()
+        {
+            closing_local = None;
+        }
         if taken == batch {
             // The queue may hold more, and nothing else will wake us for it.
             cx.waker().wake_by_ref();
         }
-        if open || !running.is_empty() {
+        if open || !running.is_empty() || closing_local.is_some() {
             Poll::Pending
         } else {
             Poll::Ready(())
@@ -213,8 +321,10 @@ impl Transport for DirectTransport {
         // `Direct` moves the value into its body, so this costs no encoding.
         let method = req.method_index();
         let body = codec::encode_request(req)?;
-        let wire = self.inner.local.admit(R::SERVICE, method, body).await.await;
-        EncodedReply::from_wire(method, wire)
+        let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
+            return Err(CallError::Transport(TransportError::ShuttingDown));
+        };
+        EncodedReply::from_wire(method, reply.await)
     }
 
     /// Returns once there is room in the queue and the request is admitted.
@@ -222,7 +332,7 @@ impl Transport for DirectTransport {
     /// here too.
     async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
         if self.inner.runs.is_closed() {
-            return Err(TransportError::ConnectionClosed);
+            return Err(self.inner.refusal());
         }
         let method = req.method_index();
         let body = req
@@ -231,18 +341,21 @@ impl Transport for DirectTransport {
         // Room is taken before admitting, so an admitted request is queued
         // unless the driver has gone.
         let room = self.inner.room.acquire_arc().await;
-        // A dropped driver frees the queue's places, waking senders that
-        // waited for room.
+        // Closing the queue frees its places, waking senders that waited for
+        // room.
         if self.inner.runs.is_closed() {
-            return Err(TransportError::ConnectionClosed);
+            return Err(self.inner.refusal());
         }
         // Admitting catches a handler's panic, so one can't stop the driver
         // running the others.
-        let reply = self.inner.local.admit(R::SERVICE, method, body).await;
+        let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
+            return Err(TransportError::ShuttingDown);
+        };
         let run: Run = Box::pin(async move {
             reply.await;
         });
-        // Fails only if the driver went while this was admitted.
+        // Fails only if the driver went, or shut down, while this was
+        // admitted, so it may have run.
         self.inner
             .runs
             .unbounded_send(Queued { run, _room: room })
@@ -299,7 +412,7 @@ mod tests {
                 })
             })
         };
-        let mut driver = std::pin::pin!(drive(runs, 8));
+        let mut driver = std::pin::pin!(drive(runs, 8, None));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(driver.as_mut().poll(&mut cx).is_pending());
         assert_eq!(ran.load(Ordering::SeqCst), 8);

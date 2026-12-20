@@ -22,21 +22,23 @@
 //!   as a struct.
 //! - Lengths and variant indexes are `u32`s.
 //!
-//! Padding is counted from the start of the message, and values are in the
-//! machine's byte order. Reading a borrowed field in place needs the message
-//! to start at an address aligned for it.
+//! Padding is counted from the start of the message and is always zero, so a
+//! value has exactly one encoding; reading refuses padding that isn't. Values
+//! are in the machine's byte order. Reading a borrowed field in place needs
+//! the message to start at an address aligned for it.
 //!
 //! Byte order, alignment and the size of `repr(C)` enum tags all depend on
-//! the target, and nothing yet checks that two peers agree on them, so a
-//! message read on another kind of machine than wrote it can be misread
-//! without an error. Use the flat layout only between peers built for the
-//! same target architecture.
+//! the target. Peers check that they agree on byte order when they connect
+//! (see [`hello`](crate::hello)), but nothing checks alignment, enum tags or
+//! the fields of each message, so a message read on another kind of machine
+//! than wrote it can still be misread without an error. Use the flat layout
+//! only between peers built for the same target architecture.
 //!
 //! Reading refuses values nested deeper than a limit (lists and boxes within
-//! one another), and lists of items that take no bytes, such as `()`, longer
-//! than a limit or the message's length in bytes. [`ReadLimits`] holds the
-//! limits; [`read_with`] and [`Reader::with_limits`] take them, and the
-//! formats take them as a type that implements [`Limits`].
+//! one another), and messages whose lists hold more items that take no bytes,
+//! such as `()`, in all than a limit or the message's length in bytes.
+//! [`ReadLimits`] holds the limits; [`read_with`] and [`Reader::with_limits`]
+//! take them, and the formats take them as a type that implements [`Limits`].
 
 #[doc(hidden)]
 pub mod fixed;
@@ -119,11 +121,14 @@ pub enum FlatError {
     Invalid(&'static str),
     /// A string's bytes are not UTF-8.
     NotUtf8,
+    /// Padding bytes are not zero.
+    NonZeroPadding,
     /// A string or list is longer than a `u32` can count.
     TooLong(usize),
-    /// A list of items that take no bytes claims more items than the reader
-    /// accepts: [`ReadLimits::empty_items`], or as many as the message has
-    /// bytes if that is more.
+    /// The message's lists hold more items that take no bytes, in all, than
+    /// the reader accepts: [`ReadLimits::empty_items`], or as many as the
+    /// message has bytes if that is more. The count is the length of the list
+    /// that went past it.
     TooMany(usize),
     /// Values are nested, as lists or boxes in one another, deeper than this
     /// limit ([`ReadLimits::depth`]).
@@ -147,8 +152,12 @@ impl fmt::Display for FlatError {
             ),
             Self::Invalid(ty) => write!(f, "the bytes are not a valid `{ty}`"),
             Self::NotUtf8 => f.write_str("a string is not UTF-8"),
+            Self::NonZeroPadding => f.write_str("padding bytes are not zero"),
             Self::TooLong(n) => write!(f, "{n} items are too many for a u32 length"),
-            Self::TooMany(n) => write!(f, "a list of {n} items that take no bytes is too long"),
+            Self::TooMany(n) => write!(
+                f,
+                "a list of {n} items that take no bytes goes past the limit on such items"
+            ),
             Self::TooDeep(depth) => write!(f, "values are nested more than {depth} deep"),
             Self::Overrun => f.write_str("the value wrote more bytes than it measured"),
         }
@@ -220,6 +229,8 @@ pub struct Reader<'a> {
     scratch: &'a Scratch,
     limits: ReadLimits,
     depth: usize,
+    // Items that take no bytes left to read, across all lists.
+    empty_items: usize,
 }
 
 /// How much of an untrusted message reading accepts before refusing it.
@@ -228,9 +239,10 @@ pub struct ReadLimits {
     /// How deep values may nest, as lists or boxes in one another.
     // Reading recurses once per level, so this bounds the stack it uses.
     pub depth: usize,
-    /// How many items a list of items that take no bytes, such as `()`, may
-    /// have, unless the message has more bytes than this.
-    // The message's length can't bound the work of reading such a list.
+    /// How many items that take no bytes, such as `()`, a message's lists may
+    /// hold in all, unless the message has more bytes than this.
+    // The message's length can't bound the work of reading such items. One
+    // budget per message, not per list, so many short lists can't multiply it.
     pub empty_items: usize,
 }
 
@@ -294,6 +306,7 @@ impl<'a> Reader<'a> {
             scratch,
             limits,
             depth: 0,
+            empty_items: buf.len().max(limits.empty_items),
         }
     }
 
@@ -317,12 +330,15 @@ impl<'a> Reader<'a> {
         n.min(self.remaining() / size_of::<T>().max(1))
     }
 
-    /// Refuses a list of `n` items whose item, read from `start`, took no
-    /// bytes, past the limit on such lists.
-    // Then only the untrusted length bounds the work of reading the list.
-    fn check_item(&self, n: usize, start: usize) -> Result<(), FlatError> {
-        if self.pos == start && n > self.buf.len().max(self.limits.empty_items) {
-            return Err(FlatError::TooMany(n));
+    /// Counts an item of a list of `n`, read from `start`, against the limit
+    /// on items that take no bytes if it took none.
+    // Only such items escape the bound the message's length puts on the work.
+    fn check_item(&mut self, n: usize, start: usize) -> Result<(), FlatError> {
+        if self.pos == start {
+            self.empty_items = self
+                .empty_items
+                .checked_sub(1)
+                .ok_or(FlatError::TooMany(n))?;
         }
         Ok(())
     }
@@ -332,10 +348,17 @@ impl<'a> Reader<'a> {
         self.buf.len() - self.pos
     }
 
-    /// Skips the padding up to the next multiple of `align` from the start.
+    /// Skips the padding up to the next multiple of `align` from the start,
+    /// refusing it unless it is zero.
     pub fn align(&mut self, align: usize) -> Result<(), FlatError> {
         let pos = self.pos.next_multiple_of(align);
-        self.take(pos - self.pos).map(drop)
+        // Zero padding keeps encodings canonical, so peers that compare or
+        // hash messages by their bytes agree on which are equal.
+        if self.take(pos - self.pos)?.iter().all(|&b| b == 0) {
+            Ok(())
+        } else {
+            Err(FlatError::NonZeroPadding)
+        }
     }
 
     /// Reads the next `n` bytes.
@@ -514,6 +537,26 @@ mod tests {
         round_trip(tc.draw(gs::optional(gs::integers::<i16>())));
     }
 
+    /// Any bytes that read as a value are the bytes that value writes, so
+    /// one value has one encoding. Driven by valid encodings with one byte
+    /// overwritten, which get past the length and tag checks.
+    #[hegel::test(test_cases = 1000)]
+    fn reads_are_canonical(tc: TestCase) {
+        type Mixed = (u8, Vec<(bool, u64)>, Option<String>, char);
+        let value: Mixed = (
+            tc.draw(gs::integers()),
+            tc.draw(gs::vecs(gs::tuples2(gs::booleans(), gs::integers())).max_size(4)),
+            tc.draw(gs::optional(gs::text().max_size(8))),
+            tc.draw(gs::characters()),
+        );
+        let mut bytes = to_vec(&value).unwrap();
+        let at = tc.draw(gs::integers::<usize>().max_value(bytes.len() - 1));
+        bytes[at] = tc.draw(gs::integers());
+        if let Ok(read) = read::<Mixed>(&bytes, &Scratch::new()) {
+            assert_eq!(to_vec(&read).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn fixed_fields_come_first() {
         let bytes = to_vec(&("ab", 1u8, 2u32)).unwrap();
@@ -571,6 +614,17 @@ mod tests {
         assert_eq!(read::<u64>(unaligned, &Scratch::new()), Ok(7));
     }
 
+    /// An empty list has no padding, so it reads wherever its length ends.
+    #[test]
+    fn empty_lists_of_aligned_items_read_in_place() {
+        let bytes = to_vec(&(1u32, &[][..] as &[u64])).unwrap();
+        assert_eq!(bytes.len(), 8);
+        let buf = aligned(&bytes);
+        let scratch = Scratch::new();
+        let read: (u32, &[u64]) = read(&buf.as_bytes()[..8], &scratch).unwrap();
+        assert_eq!(read, (1, &[][..]));
+    }
+
     #[test]
     fn bad_bytes_are_refused() {
         let scratch = Scratch::new();
@@ -590,11 +644,146 @@ mod tests {
         assert_eq!(read::<Vec<u64>>(&huge, &scratch), Err(FlatError::Truncated));
         assert_eq!(read::<&[u64]>(&huge, &scratch), Err(FlatError::Truncated));
 
+        let mut padded = to_vec(&(1u8, 2u32)).unwrap();
+        padded[1] = 1;
+        assert_eq!(
+            read::<(u8, u32)>(&padded, &scratch),
+            Err(FlatError::NonZeroPadding)
+        );
+
         let mut two = to_vec(&Some(1u8)).unwrap();
         two[0] = 2;
         assert_eq!(
             read::<Option<u8>>(&two, &scratch),
             Err(FlatError::Invalid("Option"))
+        );
+    }
+
+    /// The most memory `read` holds at once, scratch memory included.
+    fn peak_reading(read: impl FnOnce(&Scratch)) -> usize {
+        crate::peak::start();
+        read(&Scratch::new());
+        crate::peak::stop()
+    }
+
+    /// Untrusted bytes: a list of strings, lists or options, with some bytes
+    /// overwritten and perhaps cut short, or bytes of any kind.
+    fn untrusted(tc: &TestCase) -> Vec<u8> {
+        // Drawn first, as Hegel otherwise keeps lists short.
+        let n = tc.draw(gs::integers::<usize>().max_value(2000));
+        let mut bytes = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => to_vec(&tc.draw(gs::vecs(gs::text().max_size(4)).min_size(n).max_size(n))),
+            1 => to_vec(
+                &tc.draw(
+                    gs::vecs(gs::vecs(gs::integers::<u16>()).max_size(4))
+                        .min_size(n)
+                        .max_size(n),
+                ),
+            ),
+            2 => to_vec(
+                &tc.draw(
+                    gs::vecs(gs::optional(gs::tuples!(
+                        gs::integers::<u8>(),
+                        gs::text().max_size(4)
+                    )))
+                    .min_size(n)
+                    .max_size(n),
+                ),
+            ),
+            _ => Ok(tc.draw(gs::binary().min_size(n).max_size(n))),
+        }
+        .unwrap();
+        let edits = gs::vecs(gs::tuples!(gs::integers::<usize>(), gs::integers::<u8>()));
+        for (at, byte) in tc.draw(edits.max_size(4)) {
+            let len = bytes.len().max(1);
+            if let Some(b) = bytes.get_mut(at % len) {
+                *b = byte;
+            }
+        }
+        if tc.draw(gs::booleans()) {
+            bytes.truncate(tc.draw(gs::integers::<usize>().max_value(bytes.len())));
+        }
+        bytes
+    }
+
+    /// Reading untrusted bytes holds memory at most a constant times their
+    /// length at once, plus the scratch memory's first chunk.
+    #[hegel::test(test_cases = 300)]
+    fn reading_untrusted_bytes_holds_memory_linear_in_their_length(tc: TestCase) {
+        // Each item read here takes at least 4 bytes, and at most 24 in
+        // memory (a `String`), and a list's room may double past its items.
+        // A borrowed list also keeps the room it outgrew, in scratch memory
+        // that grows by doubling chunks. Types whose items are larger in
+        // memory than on the wire, such as `Option<[u8; 1024]>`, need more.
+        const OWNED: usize = 16;
+        const BORROWED: usize = 40;
+        const FIRST_CHUNK: usize = 1024;
+        let bytes = untrusted(&tc);
+        let buf = aligned(&bytes);
+        let bytes = &buf.as_bytes()[..bytes.len()];
+        let owned = [
+            peak_reading(|s| drop(read::<Vec<String>>(bytes, s))),
+            peak_reading(|s| drop(read::<Vec<Vec<u16>>>(bytes, s))),
+            peak_reading(|s| drop(read::<Vec<Option<Box<(u8, String)>>>>(bytes, s))),
+            peak_reading(|s| drop(read::<(String, Vec<u64>, Option<Vec<String>>)>(bytes, s))),
+            peak_reading(|s| drop(read::<Box<Option<Vec<Box<u32>>>>>(bytes, s))),
+        ];
+        let borrowed = [
+            peak_reading(|s| drop(read::<&[(&str, u64)]>(bytes, s))),
+            peak_reading(|s| drop(read::<&[&[u32]]>(bytes, s))),
+            peak_reading(|s| drop(read::<&[Option<&str>]>(bytes, s))),
+        ];
+        let ratio = |peaks: &[usize], k: usize| {
+            let most = peaks.iter().copied().max().unwrap_or(0);
+            #[allow(clippy::cast_precision_loss)]
+            let ratio = most as f64 / (k * bytes.len() + FIRST_CHUNK) as f64;
+            ratio
+        };
+        let (owned_ratio, borrowed_ratio) = (ratio(&owned, OWNED), ratio(&borrowed, BORROWED));
+        tc.target(owned_ratio.max(borrowed_ratio));
+        assert!(
+            owned_ratio <= 1.0 && borrowed_ratio <= 1.0,
+            "{} bytes held {owned:?} owned, {borrowed:?} borrowed",
+            bytes.len()
+        );
+    }
+
+    thread_local! {
+        static EMPTY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An item that takes no bytes and counts its reads, to measure the work
+    /// of reading without timing it.
+    struct Counted;
+
+    impl<'a> Flat<'a> for Counted {
+        fn write(_: &Self, _: &mut Writer<'_>) -> Result<(), FlatError> {
+            Ok(())
+        }
+
+        fn read(_: &mut Reader<'a>) -> Result<Self, FlatError> {
+            EMPTY_READS.with(|reads| reads.set(reads.get() + 1));
+            Ok(Counted)
+        }
+    }
+
+    #[hegel::test]
+    fn reading_is_linear_in_the_message(tc: TestCase) {
+        // Lists of lists, each inner list claiming up to twice the limit.
+        let lens = tc.draw(gs::vecs(gs::integers::<u32>().max_value(2 << 16)).max_size(16));
+        let mut bytes = (lens.len() as u32).to_ne_bytes().to_vec();
+        for len in &lens {
+            bytes.extend(len.to_ne_bytes());
+        }
+
+        EMPTY_READS.with(|reads| reads.set(0));
+        let _ = read::<Vec<Vec<Counted>>>(&bytes, &Scratch::new());
+        let reads = EMPTY_READS.with(|reads| reads.get());
+        tc.target(reads as f64 / bytes.len() as f64);
+        assert!(
+            reads <= bytes.len() + ReadLimits::DEFAULT.empty_items,
+            "{reads} reads of a {}-byte message",
+            bytes.len()
         );
     }
 

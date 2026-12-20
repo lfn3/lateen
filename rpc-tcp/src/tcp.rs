@@ -1,11 +1,15 @@
 use crate::{
-    framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame, write_frame},
+    framing::{
+        DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, greet, read_frame, read_hello, write_frame,
+        write_hello,
+    },
     server::DEFAULT_HEARTBEAT_INTERVAL,
 };
 use rpc_core::{
     Format, WireResponse,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
+    hello::Hello,
     mux::MultiplexedTransport,
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
@@ -19,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt, BufWriter},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
     net::{TcpStream, ToSocketAddrs, tcp::OwnedReadHalf},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
@@ -82,9 +86,13 @@ impl<F> TcpSink<F> {
     }
 }
 
-/// Reads length-prefixed frames from a TCP read half.
-pub struct TcpSource<F> {
-    read_half: OwnedReadHalf,
+/// Reads length-prefixed frames from a TCP read half, after the server's
+/// [hello](rpc_core::hello).
+pub struct TcpSource<F, R = OwnedReadHalf> {
+    read_half: R,
+    /// This client's hello, to check the server's against, and whom to tell
+    /// once it has been, if it is still to be.
+    greeted: Option<(Hello, oneshot::Sender<()>)>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -131,10 +139,18 @@ impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
     }
 }
 
-impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
+impl<F, R> RpcSource for TcpSource<F, R>
+where
+    F: Format<Body = Vec<u8>>,
+    R: AsyncRead + Unpin + Send + 'static,
+{
     type Format = F;
 
     async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+        if let Some((ours, greeted)) = self.greeted.take() {
+            read_hello(&mut self.read_half, &ours).await?;
+            let _ = greeted.send(());
+        }
         decode_outputs(read_frame(&mut self.read_half).await?)
     }
 }
@@ -180,10 +196,17 @@ impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
         TcpTransportBuilder::default()
     }
 
-    /// Connects to `addr` and spawns the connection's driver onto the current
-    /// tokio runtime. See [`from_stream`](Self::from_stream) to run the driver
-    /// yourself.
-    pub async fn connect(addr: impl ToSocketAddrs) -> std::io::Result<Self> {
+    /// Connects to `addr`, checks that the server can talk to this client,
+    /// and spawns the connection's driver onto the current tokio runtime. See
+    /// [`from_stream`](Self::from_stream) to run the driver yourself.
+    ///
+    /// Fails with [`TransportError::Incompatible`] if the server uses another
+    /// format, or the same one in another byte order, or if either side's
+    /// liveness timeout isn't longer than the other's heartbeat interval (see
+    /// [`hello`](rpc_core::hello)), and with [`TransportError::Unresponsive`]
+    /// if it says nothing for the
+    /// [liveness timeout](TcpTransportBuilder::liveness_timeout).
+    pub async fn connect(addr: impl ToSocketAddrs) -> Result<Self, TransportError> {
         Self::builder().connect(addr).await
     }
 
@@ -198,6 +221,12 @@ impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     /// sending side, after which the server closes the connection. As with
     /// [`MultiplexedTransport::with_driver`], calls fail once the driver has
     /// completed or been dropped.
+    ///
+    /// The driver starts with the [peer check](rpc_core::hello) that
+    /// [`connect`](Self::connect) makes, and sends requests only once it
+    /// passes. If it fails, the calls waiting fail with its error, such as
+    /// [`TransportError::Incompatible`], and later calls with
+    /// [`TransportError::ConnectionClosed`].
     ///
     /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
     /// does.
@@ -301,7 +330,8 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// Heartbeats let the server tell a quiet client from a dead one: it stops
     /// reading from a connection once nothing has arrived for its
     /// [liveness timeout](crate::Server::liveness_timeout), which must be
-    /// longer than this.
+    /// longer than this: a server whose timeout isn't refuses the connection,
+    /// with [`Incompatible::TimeoutTooShort`](rpc_core::hello::Incompatible::TimeoutTooShort).
     pub fn heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
         self.heartbeat_interval = interval;
         self
@@ -320,7 +350,10 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// The server sends a heartbeat whenever it has sent nothing for its
     /// [heartbeat interval](crate::Server::heartbeat_interval), so make this
     /// longer than that interval plus a round trip, and than the time the
-    /// largest reply takes to arrive. With a timeout, the driver needs a
+    /// largest reply takes to arrive. Connecting fails with
+    /// [`Incompatible::HeartbeatTooSlow`](rpc_core::hello::Incompatible::HeartbeatTooSlow)
+    /// if it isn't longer than the interval. It also bounds the wait for the
+    /// server's [hello](rpc_core::hello). With a timeout, the driver needs a
     /// tokio runtime with its timer enabled.
     pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.liveness_timeout = timeout;
@@ -328,12 +361,16 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     }
 
     /// As [`TcpTransport::connect`], with these settings.
-    pub async fn connect(self, addr: impl ToSocketAddrs) -> std::io::Result<TcpTransport<F>> {
+    pub async fn connect(
+        self,
+        addr: impl ToSocketAddrs,
+    ) -> Result<TcpTransport<F>, TransportError> {
         let stream = TcpStream::connect(addr).await?;
         // Send each request as soon as it is made, rather than holding it
         // back until the server ACKs the one before.
         stream.set_nodelay(true)?;
-        let (transport, driver) = self.from_stream(stream);
+        let (read_half, write_half) = stream.into_split();
+        let (transport, driver) = self.greet(read_half, write_half).await?;
         tokio::spawn(driver);
         Ok(transport)
     }
@@ -341,22 +378,58 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// As [`TcpTransport::from_stream`], with these settings.
     pub fn from_stream(self, stream: TcpStream) -> (TcpTransport<F>, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
-        let source = TcpSource {
-            read_half,
-            format: PhantomData,
-        };
-        self.with_parts(source, write_half)
+        self.with_parts(read_half, write_half, false)
     }
 
-    /// As [`from_stream`](Self::from_stream), reading responses from `source`
-    /// and writing requests to `write_half`.
-    // The seam for streams other than tokio's, such as turmoil's simulated
-    // ones in tests.
-    pub(crate) fn with_parts(
+    /// What this client says in its [hello](rpc_core::hello).
+    fn hello(&self) -> Hello {
+        Hello::of::<F>().with_liveness(self.heartbeat_interval, self.liveness_timeout)
+    }
+
+    /// Makes the peer check on a connection's halves, then wraps them as
+    /// [`from_stream`](Self::from_stream) does.
+    // This and `with_parts` are the seams for streams other than tokio's,
+    // such as turmoil's simulated ones in tests.
+    pub(crate) async fn greet<R, W>(
         self,
-        source: impl RpcSource<Format = F>,
-        write_half: impl AsyncWrite + Unpin,
-    ) -> (TcpTransport<F>, impl Future<Output = ()>) {
+        mut read_half: R,
+        mut write_half: W,
+    ) -> Result<(TcpTransport<F>, impl Future<Output = ()>), TransportError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin,
+    {
+        let hello = self.hello();
+        let greeting = greet(&mut read_half, &mut write_half, &hello);
+        match self.liveness_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, greeting)
+                .await
+                .unwrap_or(Err(TransportError::Unresponsive))?,
+            None => greeting.await?,
+        }
+        Ok(self.with_parts(read_half, write_half, true))
+    }
+
+    /// As [`from_stream`](Self::from_stream), reading responses from
+    /// `read_half` and writing requests to `write_half`, after the peer check
+    /// unless `greeted`.
+    pub(crate) fn with_parts<R, W>(
+        self,
+        read_half: R,
+        mut write_half: W,
+        greeted: bool,
+    ) -> (TcpTransport<F>, impl Future<Output = ()>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin,
+    {
+        let (greeted_tx, greeted_rx) = oneshot::channel();
+        let hello = self.hello();
+        let source = TcpSource {
+            read_half,
+            greeted: (!greeted).then(|| (hello.clone(), greeted_tx)),
+            format: PhantomData,
+        };
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::new(write_tx, self.send_queue_bytes);
         let wrote_all = Arc::clone(&sink.wrote_all);
@@ -370,6 +443,15 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
 
         let driver = async move {
             let write = async {
+                // Requests wait for the server's hello, so a server that
+                // refuses this client reads none of them. The source drops
+                // `greeted_tx` if the check fails, ending the driver.
+                if !greeted
+                    && (write_hello(&mut write_half, &hello).await.is_err()
+                        || greeted_rx.await.is_err())
+                {
+                    return;
+                }
                 write_requests(write_half, write_rx, &wrote_all, heartbeat).await;
                 // The write half is closed now. Keep reading until the server
                 // closes its side, so calls already sent still get answers.
@@ -663,10 +745,19 @@ mod tests {
         use crate::framing::write_frame;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let t = TcpTransport::<Bytes>::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut server, _) = listener.accept().await.unwrap();
+        let accept = async {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let (mut read, mut write) = server.split();
+            greet(&mut read, &mut write, &Hello::of::<Bytes>())
+                .await
+                .unwrap();
+            server
+        };
+        let (t, mut server) = tokio::join!(
+            TcpTransport::<Bytes>::connect(listener.local_addr().unwrap()),
+            accept
+        );
+        let t = t.unwrap();
         let mut next_request_id = async || {
             let raw = read_frame(&mut server).await.unwrap();
             let batch = Batch::<RequestItem<Vec<u8>>>::from_bytes(raw).unwrap();
@@ -703,3 +794,6 @@ mod tests {
         assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
     }
 }
+
+#[cfg(test)]
+mod sink_model_tests;

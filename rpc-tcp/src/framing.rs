@@ -5,7 +5,13 @@
 //! allocate an arbitrary amount of memory with a single length prefix, and
 //! so that a payload whose length does not fit in the prefix is refused
 //! rather than written with a wrapped (wrong) length.
+//!
+//! The first frame each way is a [`Hello`]: see [`greet`].
 
+use rpc_core::{
+    TransportError,
+    hello::{Hello, Incompatible},
+};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -101,6 +107,51 @@ pub async fn read_frame_with_limit(
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+/// The largest hello frame [`read_hello`] accepts, in bytes.
+const MAX_HELLO_SIZE: usize = 1024;
+
+/// Sends `ours` as a frame, and flushes it.
+pub async fn write_hello(writer: &mut (impl AsyncWrite + Unpin), ours: &Hello) -> io::Result<()> {
+    write_frame(writer, &ours.to_bytes()).await?;
+    writer.flush().await
+}
+
+/// Reads the peer's [`Hello`] frame and [checks](Hello::check) it against
+/// `ours`.
+///
+/// Fails with [`TransportError::Incompatible`] if it doesn't match, and with
+/// [`TransportError::ConnectionClosed`] if the peer closes first.
+pub async fn read_hello(
+    reader: &mut (impl AsyncRead + Unpin),
+    ours: &Hello,
+) -> Result<(), TransportError> {
+    let bytes = match read_frame_with_limit(reader, MAX_HELLO_SIZE).await {
+        Ok(bytes) => bytes,
+        // Over the limit: the peer speaks something else.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(Incompatible::NoHello.into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(TransportError::ConnectionClosed);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(ours.check_bytes(&bytes)?)
+}
+
+/// The peer check over a byte stream: sends `ours`, then reads the peer's
+/// [`Hello`] and checks it, as [`read_hello`] does. Each side of a
+/// connection greets the other before sending anything else.
+pub async fn greet(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    ours: &Hello,
+) -> Result<(), TransportError> {
+    // Each side writes before it reads, so neither waits on the other.
+    write_hello(writer, ours).await?;
+    read_hello(reader, ours).await
 }
 
 #[cfg(test)]
