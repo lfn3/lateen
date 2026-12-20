@@ -26,3 +26,5 @@ libc = "0.2"
 # test-util pauses time, so backoff tests don't sleep.
 tokio = { version = "1", features = ["full", "test-util"] }
 hegeltest = "0.54"
+# Simulated network for the TCP transport and server (src/turmoil_tests.rs).
+turmoil = "0.7"

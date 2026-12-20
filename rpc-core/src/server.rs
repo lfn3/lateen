@@ -455,7 +455,7 @@ impl Listener for TcpListener {
 
 /// A single accept attempt with no error policy. Separate from [`Listener`]
 /// so the policy in [`accept_retrying`] can be tested against scripted errors.
-trait AcceptOnce {
+pub(crate) trait AcceptOnce {
     type Io;
 
     /// Must be cancel-safe, as [`Listener::accept`] must.
@@ -474,7 +474,7 @@ impl AcceptOnce for TcpListener {
 
 /// The policy documented on `impl Listener for TcpListener`. Cancel-safe if
 /// `accept_once` is; the backoff starts over on each call.
-async fn accept_retrying<A: AcceptOnce>(source: &mut A) -> io::Result<A::Io> {
+pub(crate) async fn accept_retrying<A: AcceptOnce>(source: &mut A) -> io::Result<A::Io> {
     let mut backoff = MIN_ACCEPT_BACKOFF;
     loop {
         match source.accept_once().await {
