@@ -98,7 +98,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     ///
     /// Once the driver completes or is dropped, every call still waiting
     /// fails with [`TransportError::ConnectionClosed`], and so does every
-    /// later call.
+    /// later call. A source that gives up on a silent connection returns
+    /// [`TransportError::Unresponsive`], and the calls waiting fail with that
+    /// instead.
     ///
     /// When the server says it is shutting down, calls already sent still get
     /// their answers, but later calls fail with
@@ -118,9 +120,13 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
         });
         // Weak, so that dropping every transport still drops the sink.
         let sink = Arc::downgrade(&inner);
-        let close = CloseOnDrop(pending);
+        let mut close = CloseOnDrop {
+            pending,
+            unresponsive: false,
+        };
         let driver = async move {
-            read_responses(source, session, &close.0, &sink).await;
+            let ended = read_responses(source, session, &close.pending, &sink).await;
+            close.unresponsive = ended == Ended::Unresponsive;
             drop(close);
         };
         (Self { inner }, driver)
@@ -276,20 +282,29 @@ impl<Si: RpcSink> Drop for Sending<'_, Si> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Closed,
+    /// The source gave up on a silent connection.
+    Unresponsive,
+}
+
 /// Hands each reply from `source` to the call waiting for it, until the
 /// source fails or closes. Replies for another session, or for no waiting
-/// call, are dropped, and so are events.
+/// call, are dropped, and so are events and heartbeats.
 async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
     mut source: So,
     session: u64,
     pending: &Mutex<Pending<Body<Si::Format>>>,
     transport: &Weak<Inner<Si>>,
-) {
+) -> Ended {
     loop {
         let batch = match source.recv().await {
             Ok(batch) => batch,
             Err(TransportError::UndecodableResponse { calls, source }) => {
-                let Ok(mut guard) = lock(pending) else { break };
+                let Ok(mut guard) = lock(pending) else {
+                    return Ended::Closed;
+                };
                 let source = SharedError(Arc::from(source));
                 for call in calls.iter().filter(|call| call.session == session) {
                     if let Some(tx) = guard.waiters.remove(&call.number) {
@@ -301,10 +316,13 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(TransportError::Unresponsive) => return Ended::Unresponsive,
+            Err(_) => return Ended::Closed,
         };
         // A poisoned lock stops the driver; `CloseOnDrop` reports it.
-        let Ok(mut guard) = lock(pending) else { break };
+        let Ok(mut guard) = lock(pending) else {
+            return Ended::Closed;
+        };
         let mut close = false;
         for item in batch.items {
             match item {
@@ -321,7 +339,9 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                     guard.going_away = true;
                     close |= guard.take_sink_close();
                 }
-                OutputItem::Reply(_) | OutputItem::Event(_) => {}
+                OutputItem::Reply(_)
+                | OutputItem::Event(_)
+                | OutputItem::Control(ControlItem::Heartbeat) => {}
             }
         }
         drop(guard);
@@ -349,7 +369,12 @@ impl Error for SharedError {
 
 /// Closes the transport when the driver completes or is dropped, whether or
 /// not it was ever polled: no response can arrive after that.
-struct CloseOnDrop<B>(PendingMap<B>);
+struct CloseOnDrop<B> {
+    pending: PendingMap<B>,
+    /// Set if the driver gave up on a silent connection, which the calls
+    /// waiting are told.
+    unresponsive: bool,
+}
 
 impl<B> Drop for CloseOnDrop<B> {
     /// Fails every in-flight call. If the lock is poisoned, the waiters are
@@ -357,7 +382,7 @@ impl<B> Drop for CloseOnDrop<B> {
     /// no other way to reach them, and they would otherwise wait forever. New
     /// calls see the poison themselves and fail in `call`.
     fn drop(&mut self) {
-        let (waiters, poisoned): (Vec<Waiter<B>>, bool) = match self.0.lock() {
+        let (waiters, poisoned): (Vec<Waiter<B>>, bool) = match self.pending.lock() {
             Ok(mut guard) => {
                 guard.closed = true;
                 (guard.waiters.drain().map(|(_, tx)| tx).collect(), false)
@@ -370,6 +395,8 @@ impl<B> Drop for CloseOnDrop<B> {
         for tx in waiters {
             let err = if poisoned {
                 TransportError::LockPoisoned
+            } else if self.unresponsive {
+                TransportError::Unresponsive
             } else {
                 TransportError::ConnectionClosed
             };
@@ -652,6 +679,30 @@ mod tests {
 
     fn waiter_count<Si: RpcSink>(t: &MultiplexedTransport<Si>) -> usize {
         t.inner.pending.lock().unwrap().waiters.len()
+    }
+
+    /// Heartbeats are dropped. A source that gives up on a silent connection
+    /// fails the waiting call with `Unresponsive`, and later calls with
+    /// `ConnectionClosed`.
+    #[tokio::test]
+    async fn an_unresponsive_source_fails_the_waiting_calls() {
+        let (req_tx, mut requests) = mpsc::unbounded_channel();
+        let (responses, resp_rx) = mpsc::unbounded_channel();
+        let t = spawned(ChannelSink(req_tx), ResultSource(resp_rx));
+        let call = spawn_call(&t);
+        requests.recv().await.unwrap();
+
+        let heartbeat = Batch::of(OutputItem::Control(ControlItem::Heartbeat));
+        responses.send(Ok(heartbeat)).unwrap();
+        responses.send(Err(TransportError::Unresponsive)).unwrap();
+        let err = call.await.unwrap().unwrap_err();
+        assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
+
+        let err = t.call_encoded("Svc", 0, vec![]).await.unwrap_err();
+        assert!(
+            matches!(err, TransportError::ConnectionClosed),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]

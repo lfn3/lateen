@@ -14,7 +14,8 @@
 //!   Nothing sends events yet; clients skip them.
 //! - A **control** item is about the connection itself, such as
 //!   [`ControlItem::GoingAway`], which the server sends when it starts
-//!   shutting down.
+//!   shutting down, and [`ControlItem::Heartbeat`], which it sends while it
+//!   has nothing else to send.
 //!
 //! A batch's items are sent, and arrive, together. Over TCP every batch has
 //! one item.
@@ -32,7 +33,7 @@
 //! | Call item | `kind: u8` = 1, `session: u64`, `call: u64`, then as a request item |
 //! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or an empty body |
 //! | Event item | `kind: u8` = 3, `method: u32`, the body |
-//! | Control item | `kind: u8` = 4, `code: u8` (0 going away) |
+//! | Control item | `kind: u8` = 4, `code: u8` (0 going away, 1 heartbeat) |
 
 use std::{fmt, ops::Range};
 
@@ -122,6 +123,10 @@ pub enum ControlItem {
     /// on, and closes the connection once the client closes its sending
     /// side.
     GoingAway,
+    /// The server is still there. It sends one whenever it has sent nothing
+    /// else for its heartbeat interval, so a client can tell a quiet
+    /// connection from a dead one.
+    Heartbeat,
 }
 
 /// The result of dispatching a single RPC call, carried inside a
@@ -189,6 +194,7 @@ const STATUS_PROTOCOL_ERROR: u8 = 2;
 const STATUS_SHUTTING_DOWN: u8 = 3;
 
 const CONTROL_GOING_AWAY: u8 = 0;
+const CONTROL_HEARTBEAT: u8 = 1;
 
 impl Batch<RequestItem<Vec<u8>>> {
     /// The batch laid out as bytes. Fails if a service name is longer than
@@ -281,8 +287,12 @@ impl Batch<OutputItem<Vec<u8>>> {
                     out.extend_from_slice(&event.method.to_le_bytes());
                     write_body(&event.body, out)?;
                 }
-                OutputItem::Control(ControlItem::GoingAway) => {
-                    out.extend_from_slice(&[KIND_CONTROL, CONTROL_GOING_AWAY]);
+                OutputItem::Control(control) => {
+                    let code = match control {
+                        ControlItem::GoingAway => CONTROL_GOING_AWAY,
+                        ControlItem::Heartbeat => CONTROL_HEARTBEAT,
+                    };
+                    out.extend_from_slice(&[KIND_CONTROL, code]);
                 }
             }
         }
@@ -469,6 +479,7 @@ fn read_raw(
             },
             (Direction::Outputs, KIND_CONTROL) => match r.u8("a control code")? {
                 CONTROL_GOING_AWAY => Raw::Control(ControlItem::GoingAway),
+                CONTROL_HEARTBEAT => Raw::Control(ControlItem::Heartbeat),
                 other => return Err(format!("unknown control code {other}")),
             },
             (Direction::Requests, KIND_REPLY | KIND_EVENT | KIND_CONTROL) => {
@@ -635,7 +646,7 @@ mod tests {
 
         pub fn outputs() -> impl PrintableGenerator<OutputItem<Vec<u8>>> {
             hegel::compose!(|tc| {
-                match tc.draw(gs::integers::<u8>().max_value(2)) {
+                match tc.draw(gs::integers::<u8>().max_value(3)) {
                     0 => OutputItem::Reply(ReplyItem {
                         call: tc.draw(call_ids()),
                         payload: tc.draw(responses()),
@@ -644,7 +655,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: tc.draw(bodies()),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    2 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             })
         }
@@ -688,6 +700,7 @@ mod tests {
             ShuttingDown(CallId),
             Event(u32, &'a [u8]),
             GoingAway,
+            Heartbeat,
         }
 
         fn output(item: &OutputItem<Vec<u8>>) -> Output<'_> {
@@ -700,6 +713,7 @@ mod tests {
                 },
                 OutputItem::Event(EventItem { method, body }) => Output::Event(*method, body),
                 OutputItem::Control(ControlItem::GoingAway) => Output::GoingAway,
+                OutputItem::Control(ControlItem::Heartbeat) => Output::Heartbeat,
             }
         }
 
@@ -822,6 +836,7 @@ mod tests {
             body: vec![9, 9],
         }));
         items.push(OutputItem::Control(ControlItem::GoingAway));
+        items.push(OutputItem::Control(ControlItem::Heartbeat));
         let batch = Batch {
             origin: None,
             committed: None,
@@ -979,7 +994,7 @@ mod tests {
                         payload,
                     })
                 };
-                match tc.draw(gs::integers::<u8>().max_value(5)) {
+                match tc.draw(gs::integers::<u8>().max_value(6)) {
                     0 => reply(WireResponse::Ok(draw_body(tc))),
                     1 => reply(WireResponse::Err(draw_body(tc))),
                     2 => reply(WireResponse::ProtocolError(tc.draw(gs::text().max_size(8)))),
@@ -988,7 +1003,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: draw_body(tc),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    5 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             }
 

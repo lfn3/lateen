@@ -464,14 +464,24 @@ async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<
 | Variant | When you get it |
 | --- | --- |
 | `Service(E)` | The handler returned `Err(E)`. |
-| `Transport(TransportError)` | The connection failed or closed, the server is shutting down (`ShuttingDown`, and the call did not run), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
+| `Transport(TransportError)` | The connection failed, closed or went silent (`Unresponsive`), the server is shutting down (`ShuttingDown`, and the call did not run), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
 | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
 | `Serialization(BoxError)` | The transport's format could not write the request or read the reply. With `Postcard`, the error is a `PostcardError`. |
 
 If a TCP connection drops, every call waiting on it fails with
 `CallError::Transport`, and so does every later call on that transport.
-Once its server starts shutting down, calls on it fail the same way. In
-either case, reconnect by calling `TcpTransport::connect` again.
+So does a connection that goes silent, as one does when the network
+partitions or the server's host loses power: the server sends a heartbeat
+whenever it has sent nothing else for 10 seconds, and the client gives the
+connection up once nothing at all has arrived for 30 seconds, failing the
+calls waiting with `TransportError::Unresponsive`. Change these with
+`Server::heartbeat_interval` and `TcpTransportBuilder::liveness_timeout`,
+keeping the timeout well above the interval. Once its server starts
+shutting down, calls on it fail the same way. Whatever the cause,
+reconnect by calling `TcpTransport::connect` again.
+
+None of this limits how long a handler may take. To bound a single call,
+wrap it in `tokio::time::timeout`: dropping a call stops it waiting.
 
 ## Making concurrent calls
 

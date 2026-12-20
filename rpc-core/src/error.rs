@@ -26,6 +26,10 @@ pub enum TransportError {
     },
     #[error("connection closed")]
     ConnectionClosed,
+    /// Nothing arrived on the connection for its liveness timeout, so it was
+    /// closed. As with `ConnectionClosed`, the call may have run.
+    #[error("connection unresponsive")]
+    Unresponsive,
     /// The server is shutting down, so the call was not run. Retrying it on a
     /// new connection is safe.
     #[error("server shutting down; the call was not run")]

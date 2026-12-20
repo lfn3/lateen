@@ -93,6 +93,7 @@ pub struct Server<F: Format> {
     shutdown: Option<Shutdown>,
     grace: Option<Duration>,
     admission_queue_bytes: usize,
+    heartbeat: Option<Duration>,
 }
 
 impl<F: Format> Default for Server<F> {
@@ -108,6 +109,7 @@ impl<F: Format> From<Dispatchers<F>> for Server<F> {
             shutdown: None,
             grace: None,
             admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
+            heartbeat: Some(DEFAULT_HEARTBEAT_INTERVAL),
         }
     }
 }
@@ -157,6 +159,20 @@ impl<F: Format> Server<F> {
         self.admission_queue_bytes = bytes;
         self
     }
+
+    /// How long a connection may go without the server sending anything
+    /// before it sends a [heartbeat](ControlItem::Heartbeat), or `None` to
+    /// send none. Defaults to [`DEFAULT_HEARTBEAT_INTERVAL`].
+    ///
+    /// Heartbeats let a client tell a quiet connection from a dead one: a
+    /// client of this crate gives the connection up once nothing has arrived
+    /// for its
+    /// [liveness timeout](crate::TcpTransportBuilder::liveness_timeout),
+    /// which must be longer than this.
+    pub fn heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
+        self.heartbeat = interval;
+        self
+    }
 }
 
 // Byte streams carry only formats whose bodies are bytes.
@@ -190,6 +206,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
             shutdown,
             grace,
             admission_queue_bytes,
+            heartbeat,
         } = self;
         // Without a `Shutdown` of the caller's, dropping this future is the
         // trigger.
@@ -212,6 +229,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                 shutdown.clone(),
                 grace,
                 admission_queue_bytes,
+                heartbeat,
             ));
         };
         loop {
@@ -280,7 +298,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                     admit_request,
                 ),
                 run_requests(req_rx, resp_tx),
-                write_responses(writer, &mut resp_rx),
+                write_responses(writer, &mut resp_rx, self.heartbeat),
             );
         };
         // Past the grace period, dropping `connection` drops the handlers it
@@ -507,6 +525,7 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     shutdown: Shutdown,
     grace: Option<Duration>,
     admission_queue_bytes: usize,
+    heartbeat: Option<Duration>,
 ) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -543,7 +562,7 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
                 resp_tx,
                 spawn_request,
             ),
-            write_responses(writer, &mut resp_rx),
+            write_responses(writer, &mut resp_rx, heartbeat),
         );
     };
     if !within_grace(connection, shutdown.triggered(), grace).await {
@@ -556,6 +575,9 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
 
 /// The default for [`Server::admission_queue_bytes`].
 pub const DEFAULT_ADMISSION_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// The default for [`Server::heartbeat_interval`].
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 type Waiting = HashMap<String, VecDeque<(RequestItem<Vec<u8>>, usize)>>;
 
@@ -711,13 +733,27 @@ fn send_response(responses: &UnboundedSender<Vec<u8>>, response: Option<Vec<u8>>
 }
 
 /// Writes encoded batches of outputs until every sender is gone, then shuts the
-/// writer down. If writing fails, the rest are discarded, but it still
-/// returns only once every sender is gone.
+/// writer down, writing a heartbeat whenever none has come for `heartbeat`.
+/// If writing fails, the rest are discarded, but it still returns only once
+/// every sender is gone.
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
     responses: &mut UnboundedReceiver<Vec<u8>>,
+    heartbeat: Option<Duration>,
 ) {
-    'responses: while let Some(mut bytes) = responses.recv().await {
+    // A heartbeat always encodes.
+    let beat = heartbeat.zip(
+        Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::Heartbeat))
+            .to_bytes()
+            .ok(),
+    );
+    let next = async |responses: &mut UnboundedReceiver<Vec<u8>>| match &beat {
+        Some((interval, beat)) => tokio::time::timeout(*interval, responses.recv())
+            .await
+            .unwrap_or_else(|_| Some(beat.clone())),
+        None => responses.recv().await,
+    };
+    'responses: while let Some(mut bytes) = next(responses).await {
         loop {
             if write_frame(&mut writer, &bytes).await.is_err() {
                 break 'responses;
@@ -839,7 +875,7 @@ mod tests {
         drop(tx);
 
         let mut writer = Recorder::default();
-        write_responses(&mut writer, &mut rx).await;
+        write_responses(&mut writer, &mut rx, None).await;
 
         let mut expected = Vec::new();
         for body in [&b"one"[..], b"two"] {
@@ -857,13 +893,54 @@ mod tests {
         tx.send(frame).unwrap();
         let still_waiting = tokio::time::timeout(
             Duration::from_millis(50),
-            write_responses(&mut *writer, &mut rx),
+            write_responses(&mut *writer, &mut rx, None),
         )
         .await
         .is_err();
         assert!(still_waiting, "returned while a sender was open");
         assert!(writer.shut_down);
         drop(tx);
+    }
+
+    /// What `write_responses` flushes in `window`, with `send` sending its
+    /// responses meanwhile.
+    async fn written_within(
+        window: Duration,
+        send: impl AsyncFnOnce(&UnboundedSender<Vec<u8>>),
+    ) -> Vec<u8> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut writer = Recorder::default();
+        let write = tokio::time::timeout(
+            window,
+            write_responses(&mut writer, &mut rx, Some(Duration::from_secs(10))),
+        );
+        // `tx` is held throughout, so only the window ends the writing.
+        let (timed_out, ()) = tokio::join!(write, send(&tx));
+        assert!(timed_out.is_err());
+        writer.flushed
+    }
+
+    /// A heartbeat goes out each time nothing else has for the interval.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_connections_get_heartbeats() {
+        let beat = Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::Heartbeat))
+            .to_bytes()
+            .unwrap();
+        let mut beats = Vec::new();
+        write_frame(&mut beats, &beat).await.unwrap();
+
+        let quiet = written_within(Duration::from_secs(25), async |_| {}).await;
+        assert_eq!(quiet, [&beats[..], &beats].concat());
+
+        let busy = written_within(Duration::from_secs(24), async |tx| {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            tx.send(b"reply".to_vec()).unwrap();
+        })
+        .await;
+        let mut expected = Vec::new();
+        write_frame(&mut expected, b"reply").await.unwrap();
+        expected.extend_from_slice(&beats);
+        assert_eq!(busy, expected);
     }
 
     /// A response that cannot be written still shuts the writer down, so the
