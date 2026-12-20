@@ -29,7 +29,7 @@ const END: &str = "<!-- generated from src/lib.rs: end -->";
 fn readme_matches_crate_docs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let readme_path = root.join("README.md");
-    let readme = fs::read_to_string(&readme_path).unwrap();
+    let readme = read_text(&readme_path);
 
     let start = readme.find(START).expect("README.md has no start marker") + START.len();
     let end = readme.find(END).expect("README.md has no end marker");
@@ -49,9 +49,16 @@ fn readme_matches_crate_docs() {
     );
 }
 
+/// Reads a text file with LF line endings, whatever the checkout used.
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
 /// The crate-level docs at the top of `src/lib.rs`, as markdown.
 fn crate_docs(src: &Path) -> String {
-    let lib = fs::read_to_string(src.join("lib.rs")).unwrap();
+    let lib = read_text(&src.join("lib.rs"));
     let mut docs = String::new();
     for line in lib.lines() {
         if let Some(text) = line.strip_prefix("//!") {
@@ -62,8 +69,7 @@ fn crate_docs(src: &Path) -> String {
             .and_then(|rest| rest.strip_suffix("\")]"))
         {
             // Like `include_str!`, the path is relative to src/lib.rs.
-            let included = fs::read_to_string(src.join(path))
-                .unwrap_or_else(|e| panic!("cannot read {path} from src/lib.rs: {e}"));
+            let included = read_text(&src.join(path));
             docs.push_str(&included);
             if !included.ends_with('\n') {
                 docs.push('\n');

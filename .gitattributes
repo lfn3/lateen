@@ -1,0 +1,3 @@
+# Keep working copies LF on every platform: tests/readme.rs compares README.md
+# with text built from src/lib.rs and the files it includes.
+* text=auto eol=lf
