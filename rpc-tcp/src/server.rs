@@ -948,14 +948,12 @@ fn encode_reply(call: CallId, payload: WireResponse<Vec<u8>>) -> Option<Vec<u8>>
 }
 
 #[cfg(test)]
-pub(crate) mod scripted_reader;
+pub(crate) mod scripted;
 
 #[cfg(test)]
 mod admission_model;
 #[cfg(test)]
 mod differential_tests;
-#[cfg(test)]
-mod scripted;
 
 #[cfg(test)]
 mod tests {
