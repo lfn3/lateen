@@ -327,6 +327,7 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    hello(&mut stream).await;
 
     // Too short to hold an id, so there is no one to reply to.
     write_frame(&mut stream, &[0xFF; 3]).await.unwrap();
@@ -343,6 +344,12 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
     let response = reply_from(raw);
     assert_eq!(response.call.number, 7);
     assert_eq!(ping_reply(response).echo, "pong: after");
+}
+
+/// Makes the peer check on a raw connection, as a client of this crate does.
+async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
+    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
 }
 
 /// The request a client sends to ping with `text`, as call `id`.
@@ -375,6 +382,7 @@ async fn tcp_server_answers_each_call_in_a_batch() {
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    hello(&mut stream).await;
     let batch = rpc::frame::Batch {
         origin: None,
         committed: None,
@@ -433,6 +441,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    hello(&mut stream).await;
 
     // A batch of one call, whose id is followed by too few bytes for a
     // method index.
@@ -492,6 +501,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
             .serve_listener(ChannelListener(conn_rx)),
     );
 
+    hello(&mut client).await;
     let raw = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut client))
         .await
         .expect("queued connection was not told the server is going away")
@@ -526,6 +536,7 @@ async fn serve_listener_serves_a_custom_listener_until_it_fails() {
 
     let (mut client, server_end) = tokio::io::duplex(1024);
     conn_tx.send(server_end).unwrap();
+    hello(&mut client).await;
     write_frame(&mut client, &ping_frame(1, "duplex"))
         .await
         .unwrap();
@@ -549,6 +560,7 @@ async fn tcp_pending_call_fails_when_server_disconnects() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
+        hello(&mut stream).await;
         let _ = rpc::framing::read_frame(&mut stream).await;
     });
 
@@ -607,6 +619,7 @@ async fn tcp_server_drops_connection_with_oversized_prefix() {
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    hello(&mut stream).await;
 
     // A length prefix of 4 GiB - 1, far over the frame limit, and no body.
     stream.write_all(&[0xFF; 4]).await.unwrap();

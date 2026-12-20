@@ -7,17 +7,18 @@
 
 use crate::{
     Server,
-    framing::{read_frame, write_frame},
+    framing::{read_frame, write_frame, write_hello},
     server::{AcceptOnce, DEFAULT_HEARTBEAT_INTERVAL, Listener, accept_retrying},
-    tcp::{DEFAULT_LIVENESS_TIMEOUT, TcpTransport, TcpTransportBuilder, decode_outputs},
+    tcp::{DEFAULT_LIVENESS_TIMEOUT, TcpTransport, TcpTransportBuilder},
     test_format::Bytes,
 };
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, RpcSource,
+    BoxFuture, CarryError, CarryRequest, EncodedTransport, Flat, Format, ReadRequest, Reply,
     ServiceDispatcher, ServiceRequest, Shutdown, TransportError, WireResponse,
-    frame::{Batch, CallId, OutputItem, RequestItem},
+    frame::{Batch, CallId, RequestItem},
+    hello::{ByteOrder, Hello, Incompatible},
 };
 use std::{
     collections::VecDeque,
@@ -35,7 +36,7 @@ use tokio::{
 };
 use turmoil::{
     Builder, Sim,
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+    net::{TcpListener, TcpStream},
 };
 
 const SERVER: &str = "server";
@@ -244,25 +245,31 @@ impl Harness {
 
 // ── The client side ──────────────────────────────────────────────────────────
 
-struct SimSource(OwnedReadHalf);
-
-impl RpcSource for SimSource {
-    type Format = Bytes;
-
-    async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
-        decode_outputs(read_frame(&mut self.0).await?)
-    }
-}
-
-struct Client {
-    transport: TcpTransport<Bytes>,
+struct Client<F: Format<Body = Vec<u8>> = Bytes> {
+    transport: TcpTransport<F>,
     /// Completes when the connection has closed.
     driver: JoinHandle<()>,
 }
 
-async fn connect() -> io::Result<Client> {
+/// Connects as `TcpTransport::connect` does, making the peer check first.
+async fn connect_as<F: Format<Body = Vec<u8>>>() -> Result<Client<F>, TransportError> {
     let (read, write) = TcpStream::connect((SERVER, PORT)).await?.into_split();
-    let (transport, driver) = TcpTransportBuilder::default().with_parts(SimSource(read), write);
+    let (transport, driver) = TcpTransportBuilder::default().greet(read, write).await?;
+    Ok(Client {
+        transport,
+        driver: tokio::spawn(driver),
+    })
+}
+
+async fn connect() -> Result<Client, TransportError> {
+    connect_as().await
+}
+
+/// Wraps a new connection as `TcpTransport::from_stream` does, leaving the
+/// peer check to the driver.
+async fn wrap_as<F: Format<Body = Vec<u8>>>() -> io::Result<Client<F>> {
+    let (read, write) = TcpStream::connect((SERVER, PORT)).await?.into_split();
+    let (transport, driver) = TcpTransportBuilder::default().with_parts(read, write, false);
     Ok(Client {
         transport,
         driver: tokio::spawn(driver),
@@ -270,8 +277,8 @@ async fn connect() -> io::Result<Client> {
 }
 
 /// Calls `Echo`, returning the id the reply carries.
-async fn echo(
-    transport: TcpTransport<Bytes>,
+async fn echo<F: Format<Body = Vec<u8>>>(
+    transport: TcpTransport<F>,
     id: u64,
     delay: Duration,
 ) -> Result<u64, TransportError> {
@@ -638,6 +645,7 @@ fn shutdown_answers_or_refuses_every_call(tc: TestCase) {
 /// of it, then hangs up without waiting for the reply.
 async fn hang_up_mid_call(whole: bool) -> turmoil::Result {
     let mut stream = TcpStream::connect((SERVER, PORT)).await?;
+    write_hello::<Bytes>(&mut stream).await?;
     let request = Batch::of(RequestItem {
         call: Some(CallId {
             session: 0,
@@ -658,8 +666,8 @@ async fn hang_up_mid_call(whole: bool) -> turmoil::Result {
 
 /// Connections reset before they are accepted, accept attempts out of
 /// resources, and clients hanging up mid-call don't stop the server: a client
-/// whose connection was reset sees it close and connects again, every call
-/// is answered, and shutdown still finishes.
+/// whose connection was reset sees it close, at connect or at a call, and
+/// connects again, every call is answered, and shutdown still finishes.
 #[hegel::test(test_cases = 30)]
 fn accept_loop_rides_out_resets_and_exhaustion(tc: TestCase) {
     let seed = tc.draw(gs::integers::<u64>());
@@ -679,13 +687,20 @@ fn accept_loop_rides_out_resets_and_exhaustion(tc: TestCase) {
     for c in 0..clients {
         let done = Arc::clone(&done);
         sim.client(format!("client{c}"), async move {
-            let mut client = connect().await?;
+            let reconnect = async || loop {
+                match connect().await {
+                    Ok(client) => return client,
+                    Err(TransportError::ConnectionClosed | TransportError::Io(_)) => {}
+                    Err(e) => panic!("connecting failed: {e:?}"),
+                }
+            };
+            let mut client = reconnect().await;
             for i in 0..calls {
                 let id = (c << 32) | i;
                 loop {
                     match echo(client.transport.clone(), id, ms(5)).await {
                         Ok(got) => break assert_eq!(got, id),
-                        Err(TransportError::ConnectionClosed) => client = connect().await?,
+                        Err(TransportError::ConnectionClosed) => client = reconnect().await,
                         Err(e) => panic!("call {id} failed: {e:?}"),
                     }
                 }
@@ -729,6 +744,165 @@ fn accept_backs_off_while_out_of_resources() {
         assert_eq!(echo(client.transport, 2, Duration::ZERO).await?, 2);
         let prompt = start.elapsed();
         assert!(prompt < ms(10), "served after {prompt:?}");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// ── The peer check ───────────────────────────────────────────────────────────
+
+fn other_order() -> ByteOrder {
+    match ByteOrder::NATIVE {
+        ByteOrder::Little => ByteOrder::Big,
+        ByteOrder::Big => ByteOrder::Little,
+    }
+}
+
+/// `Bytes`'s hello, as a peer of the other byte order would send it.
+fn swapped_hello() -> Vec<u8> {
+    Hello {
+        byte_order: Some(other_order()),
+        ..Hello::of::<Bytes>()
+    }
+    .to_bytes()
+}
+
+fn assert_incompatible<T: std::fmt::Debug>(
+    result: Result<T, TransportError>,
+    expected: &Incompatible,
+) {
+    assert!(
+        matches!(&result, Err(TransportError::Incompatible(why)) if why == expected),
+        "got {result:?}"
+    );
+}
+
+/// A client of another format is refused at connect, with neither format
+/// mistaken for the other, and the server goes on serving clients of its
+/// own.
+#[test]
+fn a_client_of_another_format_is_refused_at_connect() {
+    let mut sim = sim(6, ms(1), ms(10));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    sim.client("client", async move {
+        let refused = connect_as::<Flat>().await.map(|_| ());
+        let expected = Incompatible::Format {
+            ours: "flat".into(),
+            theirs: "test-bytes".into(),
+        };
+        assert_incompatible(refused, &expected);
+
+        let client = connect().await?;
+        assert_eq!(echo(client.transport, 1, Duration::ZERO).await?, 1);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// Without the check at connect, the driver makes it before sending any
+/// request: a matching client's calls are answered, and a refused one's fail
+/// with the reason, unrun.
+#[test]
+fn the_driver_checks_before_sending() {
+    let mut sim = sim(7, ms(1), ms(10));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    sim.client("client", async move {
+        let client = wrap_as::<Bytes>().await?;
+        assert_eq!(echo(client.transport, 1, Duration::ZERO).await?, 1);
+
+        let client = wrap_as::<Flat>().await?;
+        let refused = echo(client.transport.clone(), 2, Duration::ZERO).await;
+        let expected = Incompatible::Format {
+            ours: "flat".into(),
+            theirs: "test-bytes".into(),
+        };
+        assert_incompatible(refused, &expected);
+        timeout(Duration::from_secs(1), client.driver).await??;
+        assert_closed(echo(client.transport, 3, Duration::ZERO).await);
+        sleep(Duration::from_secs(1)).await;
+        assert!(!log.started(2) && !log.started(3));
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// A client whose values are in the other byte order hears the server's
+/// hello, then the connection closes with none of its requests run.
+#[test]
+fn a_client_of_another_byte_order_is_refused() {
+    let mut sim = sim(8, ms(1), ms(10));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    sim.client("client", async move {
+        let mut stream = TcpStream::connect((SERVER, PORT)).await?;
+        write_frame(&mut stream, &swapped_hello()).await?;
+        let request = Batch::of(RequestItem {
+            call: Some(CallId {
+                session: 0,
+                number: 1,
+            }),
+            service: "Echo".into(),
+            method: 0,
+            body: echo_body(1, Duration::ZERO),
+        });
+        write_frame(&mut stream, &request.to_bytes()?).await?;
+
+        let hello = Hello::from_bytes(&read_frame(&mut stream).await?)?;
+        assert_eq!(hello, Hello::of::<Bytes>());
+        assert!(
+            timeout(Duration::from_secs(1), read_frame(&mut stream))
+                .await?
+                .is_err()
+        );
+        assert!(!log.started(1));
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// A server whose values are in the other byte order is refused at connect,
+/// and so is one that says something other than hello, or nothing.
+#[test]
+fn a_server_that_is_not_compatible_is_refused_at_connect() {
+    let mut sim = sim(9, ms(1), ms(10));
+    sim.host(SERVER, || async {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?;
+        let mut held = Vec::new();
+        let mut swapped = Vec::new();
+        write_frame(&mut swapped, &swapped_hello()).await?;
+        for first in [swapped, b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()] {
+            let (mut stream, _) = listener.accept().await?;
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &first).await?;
+            held.push(stream);
+        }
+        // Says nothing at all.
+        let _silent = listener.accept().await?;
+        sleep(DEFAULT_LIVENESS_TIMEOUT * 2).await;
+        Ok(())
+    });
+    sim.client("client", async move {
+        let swapped = Incompatible::ByteOrder {
+            format: "test-bytes".into(),
+            ours: Some(ByteOrder::NATIVE),
+            theirs: Some(other_order()),
+        };
+        assert_incompatible(connect().await.map(|_| ()), &swapped);
+        assert_incompatible(connect().await.map(|_| ()), &Incompatible::NoHello);
+
+        let start = Instant::now();
+        let silent = connect().await.map(|_| ());
+        assert!(
+            matches!(silent, Err(TransportError::Unresponsive)),
+            "got {silent:?}"
+        );
+        assert_eq!(
+            start.elapsed().as_secs(),
+            DEFAULT_LIVENESS_TIMEOUT.as_secs()
+        );
         Ok(())
     });
     sim.run().unwrap();

@@ -65,7 +65,13 @@ async fn serve(server: Server<Postcard>, listener: TcpListener, shutdown: Shutdo
     let mut connections = JoinSet::new();
     let spawn = |connections: &mut JoinSet<()>, stream| {
         let server = Rc::clone(&server);
-        connections.spawn_local(async move { server.serve_connection(stream).await });
+        connections.spawn_local(async move {
+            // Fails only if the client was never served, such as one using
+            // another format.
+            if let Err(e) = server.serve_connection(stream).await {
+                eprintln!("server: refused a client: {e:?}");
+            }
+        });
     };
     let mut triggered = pin!(shutdown.triggered());
     loop {

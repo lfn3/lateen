@@ -217,7 +217,11 @@ async fn main() {
 On the server, register dispatchers with a `Server` and call `serve`. It
 serves until it is dropped or shut down, or hits an accept error it can't
 recover from. Implement `Listener` to handle accept errors differently.
-A server uses one format, and its clients use the same one.
+A server uses one format, and its clients use the same one. Each side
+checks this when a client connects: if the formats differ, or the byte
+orders of `Flat` peers, `connect` fails with
+`TransportError::Incompatible`, and the server closes the connection
+without reading a request.
 
 ```rust
 use rpc::{Postcard, Server};
@@ -599,7 +603,7 @@ async fn serve() -> std::io::Result<()> {
 
 type Tcp = TcpTransport<Postcard>;
 
-async fn connect() -> std::io::Result<(KvStoreClient<Tcp>, HealthClient<Tcp>)> {
+async fn connect() -> Result<(KvStoreClient<Tcp>, HealthClient<Tcp>), rpc::TransportError> {
     let transport = Tcp::connect("127.0.0.1:9000").await?;
     // Both clients share the one connection.
     Ok((KvStoreClient::new(transport.clone()), HealthClient::new(transport)))
@@ -811,7 +815,10 @@ transport names the format it needs, as in
 then its strings and lists. `Fixed` carries only messages with no
 variable-size data, whose bytes are just their fields; use it to require
 that every message is fixed-size. A fixed-size message is flat too, so a
-service whose messages are all fixed-size runs with either.
+service whose messages are all fixed-size runs with either, and a `Fixed`
+client can call a `Flat` server. Both are in the machine's byte order and
+alignment, and peers check only the byte order: use them between peers
+built for the same target architecture.
 
 An argument can borrow from the frame it arrives in, so the handler reads
 it where it lies rather than from a copy. Here `customer` points into the

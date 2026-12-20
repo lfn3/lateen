@@ -83,6 +83,12 @@ fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
     frame(id, R::SERVICE, method, req.write_request().unwrap())
 }
 
+/// Makes the peer check on a raw connection, as a client of this crate does.
+async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
+    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
+}
+
 /// The only item of the next batch the server sends.
 async fn read_output(stream: &mut TcpStream) -> OutputItem<Vec<u8>> {
     let raw = within(read_frame(stream)).await.unwrap();
@@ -166,6 +172,7 @@ async fn reaches_its_handler_over_tcp() {
 async fn gets_no_response_over_tcp() {
     let (server, mut rx) = notes_server();
     let mut stream = TcpStream::connect(serve(server).await).await.unwrap();
+    hello(&mut stream).await;
 
     let note = Postcard::encode(String::from("hi")).unwrap();
     for frame in [
@@ -211,7 +218,7 @@ async fn fails_after_the_connection_closes() {
     let addr = listener.local_addr().unwrap();
     let serving = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        server.serve_connection(stream).await;
+        server.serve_connection(stream).await.unwrap();
     });
 
     let client = NotesClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
@@ -250,6 +257,7 @@ async fn runs_when_read_after_shutdown_starts() {
     let (server, mut rx) = notes_server();
     let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
     let mut stream = TcpStream::connect(addr).await.unwrap();
+    hello(&mut stream).await;
 
     shutdown.trigger();
     read_going_away(&mut stream).await;
@@ -473,7 +481,7 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
             let addr = listener.local_addr().unwrap();
             let serving = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                server.serve_connection(stream).await;
+                server.serve_connection(stream).await.unwrap();
             };
             let (transport, driver) =
                 TcpTransport::<Postcard>::from_stream(TcpStream::connect(addr).await.unwrap());

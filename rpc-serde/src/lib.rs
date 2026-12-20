@@ -3,7 +3,7 @@
 //! `DeserializeOwned`. Depend on `rpc` rather than on this crate: it
 //! re-exports `Postcard` behind its default `serde` feature.
 
-use rpc_core::{CarryFrom, Encodes, Format};
+use rpc_core::{CarryFrom, Encodes, Format, FormatId};
 use serde::{Deserialize, Serialize};
 
 /// Messages encoded with [postcard](https://docs.rs/postcard): compact, and
@@ -28,6 +28,7 @@ pub enum PostcardError {
 }
 
 impl Format for Postcard {
+    const ID: FormatId = FormatId::portable("postcard");
     type Incoming<'a> = &'a [u8];
     type Outgoing<'a> = &'a mut Vec<u8>;
     type Error = PostcardError;

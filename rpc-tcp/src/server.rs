@@ -1,5 +1,5 @@
 use crate::{
-    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
+    framing::{DEFAULT_MAX_FRAME_SIZE, greet, read_frame, write_frame},
     tcp::DEFAULT_LIVENESS_TIMEOUT,
 };
 use futures_util::{
@@ -7,7 +7,7 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use rpc_core::{
-    Dispatchers, Format, Shutdown, WireResponse,
+    Dispatchers, Format, Shutdown, TransportError, WireResponse,
     frame::{
         Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
         is_heartbeat,
@@ -40,6 +40,10 @@ use tokio::{
 /// messages in format `F`: `Server::<Postcard>::new()`. Its clients use the
 /// same format.
 ///
+/// Each connection starts with the [peer check](rpc_core::hello): a client
+/// whose format or byte order is not the server's has its connection closed
+/// before any of its requests is read.
+///
 /// Multiple services can be registered; they are routed by the service name
 /// carried by each request. If a handler panics, its caller gets a
 /// protocol error and the connection keeps serving.
@@ -71,7 +75,7 @@ use tokio::{
 /// still runs fire-and-forget requests, whose callers were told they were
 /// sent.
 /// A client of this crate then fails later calls with
-/// [`TransportError::ShuttingDown`](rpc_core::TransportError::ShuttingDown)
+/// [`TransportError::ShuttingDown`]
 /// without sending them, and closes its sending side as soon as no call is
 /// part-way through being sent. The server closes the connection once it has
 /// answered every request it read. Every call
@@ -85,7 +89,7 @@ use tokio::{
 /// A client that does not close its side holds its connection open until the
 /// [grace period](Self::grace_period) runs out, if one is set. The connection
 /// is then dropped, which cancels its handlers, and their callers fail with
-/// [`ConnectionClosed`](rpc_core::TransportError::ConnectionClosed).
+/// [`ConnectionClosed`](TransportError::ConnectionClosed).
 ///
 /// # Example
 /// ```rust,ignore
@@ -300,18 +304,24 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), cancels the
     /// handlers it is running and closes the connection, so their callers fail
     /// with
-    /// [`TransportError::ConnectionClosed`](rpc_core::TransportError::ConnectionClosed).
+    /// [`TransportError::ConnectionClosed`].
+    ///
+    /// Fails, having read no request, if the client's
+    /// [hello](rpc_core::hello) doesn't match the server's, with
+    /// [`TransportError::Incompatible`], or can't be read.
     ///
     /// For a TCP connection, set `TCP_NODELAY` on it first, as
     /// [`serve`](Self::serve) does.
-    pub async fn serve_connection<IO>(&self, io: IO)
+    pub async fn serve_connection<IO>(&self, io: IO) -> Result<(), TransportError>
     where
         IO: AsyncRead + AsyncWrite,
     {
         // Without a `Shutdown`, one that is never triggered.
         let shutdown = self.shutdown.clone().unwrap_or_default();
-        let (reader, writer) = tokio::io::split(io);
-        let reader = Silence::new(reader, self.liveness);
+        let (reader, mut writer) = tokio::io::split(io);
+        // Wrapped before the peer check, so a client that never says hello
+        // is given up too.
+        let mut reader = Silence::new(reader, self.liveness);
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
         let dispatchers = &self.dispatchers;
@@ -323,6 +333,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         };
 
         let connection = async {
+            greet::<F>(&mut reader, &mut writer).await?;
             tokio::join!(
                 read_requests(
                     reader,
@@ -334,23 +345,26 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                 run_requests(req_rx, resp_tx),
                 write_responses(writer, &mut resp_rx, self.heartbeat),
             );
+            Ok(())
         };
         // Past the grace period, dropping `connection` drops the handlers it
         // was running, so none is left to wait for.
-        within_grace(connection, shutdown.triggered(), self.grace).await;
+        within_grace(connection, shutdown.triggered(), self.grace)
+            .await
+            .unwrap_or(Ok(()))
     }
 }
 
 /// Runs `connection` until it completes, or until `grace` has passed since
-/// `triggered` completed, when it is dropped. Returns whether it completed.
-async fn within_grace(
-    connection: impl Future<Output = ()>,
+/// `triggered` completed, when it is dropped. Returns its output if it
+/// completed.
+async fn within_grace<T>(
+    connection: impl Future<Output = T>,
     triggered: impl Future<Output = ()>,
     grace: Option<Duration>,
-) -> bool {
+) -> Option<T> {
     let Some(grace) = grace else {
-        connection.await;
-        return true;
+        return Some(connection.await);
     };
     let deadline = async move {
         triggered.await;
@@ -358,8 +372,8 @@ async fn within_grace(
     };
     tokio::select! {
         biased;
-        () = connection => true,
-        () = deadline => false,
+        done = connection => Some(done),
+        () = deadline => None,
     }
 }
 
@@ -564,8 +578,8 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
 ) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (reader, writer) = tokio::io::split(io);
-    let reader = Silence::new(reader, liveness);
+    let (reader, mut writer) = tokio::io::split(io);
+    let mut reader = Silence::new(reader, liveness);
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
     // Never sent on: request tasks stop when it is dropped.
     let (cancel, cancelled) = watch::channel(());
@@ -590,6 +604,11 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     };
 
     let connection = async {
+        // Nothing reports a refused client here: the client hears why from
+        // the server's hello.
+        if greet::<F>(&mut reader, &mut writer).await.is_err() {
+            return;
+        }
         tokio::join!(
             read_requests(
                 reader,
@@ -601,7 +620,10 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
             write_responses(writer, &mut resp_rx, heartbeat),
         );
     };
-    if !within_grace(connection, shutdown.triggered(), grace).await {
+    if within_grace(connection, shutdown.triggered(), grace)
+        .await
+        .is_none()
+    {
         // Each request task holds a response sender until it stops, so the
         // channel closes once no handler is still running.
         drop(cancel);
@@ -771,11 +793,12 @@ async fn read_requests<Admit: Future<Output = ()>>(
     };
 
     // A read cannot be cancelled without losing data, so it carries on after
-    // `announce` is done.
+    // `announce` is done. `announce` goes first, so a request read after the
+    // trigger is refused even when it was waiting before the first poll.
     tokio::select! {
         biased;
-        () = &mut read => {}
         () = announce => read.await,
+        () = &mut read => {}
     }
 }
 
