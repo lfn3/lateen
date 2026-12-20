@@ -15,6 +15,8 @@ pub mod hello;
 mod local;
 pub mod memory;
 pub mod mux;
+#[cfg(test)]
+mod peak;
 pub mod shutdown;
 pub mod transport;
 
