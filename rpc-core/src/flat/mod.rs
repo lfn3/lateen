@@ -22,8 +22,9 @@
 //!   as a struct.
 //! - Lengths and variant indexes are `u32`s.
 //!
-//! Padding is counted from the start of the message, and values are in the
-//! machine's byte order. Reading a borrowed field in place needs the message
+//! Padding is counted from the start of the message and is always zero, so a
+//! value has exactly one encoding; reading refuses padding that isn't. Values
+//! are in the machine's byte order. Reading a borrowed field in place needs the message
 //! to start at an address aligned for it.
 //!
 //! Byte order, alignment and the size of `repr(C)` enum tags all depend on
@@ -120,6 +121,8 @@ pub enum FlatError {
     Invalid(&'static str),
     /// A string's bytes are not UTF-8.
     NotUtf8,
+    /// Padding bytes are not zero.
+    NonZeroPadding,
     /// A string or list is longer than a `u32` can count.
     TooLong(usize),
     /// A list of items that take no bytes claims more items than the reader
@@ -148,6 +151,7 @@ impl fmt::Display for FlatError {
             ),
             Self::Invalid(ty) => write!(f, "the bytes are not a valid `{ty}`"),
             Self::NotUtf8 => f.write_str("a string is not UTF-8"),
+            Self::NonZeroPadding => f.write_str("padding bytes are not zero"),
             Self::TooLong(n) => write!(f, "{n} items are too many for a u32 length"),
             Self::TooMany(n) => write!(f, "a list of {n} items that take no bytes is too long"),
             Self::TooDeep(depth) => write!(f, "values are nested more than {depth} deep"),
@@ -333,10 +337,17 @@ impl<'a> Reader<'a> {
         self.buf.len() - self.pos
     }
 
-    /// Skips the padding up to the next multiple of `align` from the start.
+    /// Skips the padding up to the next multiple of `align` from the start,
+    /// refusing it unless it is zero.
     pub fn align(&mut self, align: usize) -> Result<(), FlatError> {
         let pos = self.pos.next_multiple_of(align);
-        self.take(pos - self.pos).map(drop)
+        // Zero padding keeps encodings canonical, so peers that compare or
+        // hash messages by their bytes agree on which are equal.
+        if self.take(pos - self.pos)?.iter().all(|&b| b == 0) {
+            Ok(())
+        } else {
+            Err(FlatError::NonZeroPadding)
+        }
     }
 
     /// Reads the next `n` bytes.
@@ -515,6 +526,26 @@ mod tests {
         round_trip(tc.draw(gs::optional(gs::integers::<i16>())));
     }
 
+    /// Any bytes that read as a value are the bytes that value writes, so
+    /// one value has one encoding. Driven by valid encodings with one byte
+    /// overwritten, which get past the length and tag checks.
+    #[hegel::test(test_cases = 1000)]
+    fn reads_are_canonical(tc: TestCase) {
+        type Mixed = (u8, Vec<(bool, u64)>, Option<String>, char);
+        let value: Mixed = (
+            tc.draw(gs::integers()),
+            tc.draw(gs::vecs(gs::tuples2(gs::booleans(), gs::integers())).max_size(4)),
+            tc.draw(gs::optional(gs::text().max_size(8))),
+            tc.draw(gs::characters()),
+        );
+        let mut bytes = to_vec(&value).unwrap();
+        let at = tc.draw(gs::integers::<usize>().max_value(bytes.len() - 1));
+        bytes[at] = tc.draw(gs::integers());
+        if let Ok(read) = read::<Mixed>(&bytes, &Scratch::new()) {
+            assert_eq!(to_vec(&read).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn fixed_fields_come_first() {
         let bytes = to_vec(&("ab", 1u8, 2u32)).unwrap();
@@ -590,6 +621,13 @@ mod tests {
         let huge = u32::MAX.to_ne_bytes();
         assert_eq!(read::<Vec<u64>>(&huge, &scratch), Err(FlatError::Truncated));
         assert_eq!(read::<&[u64]>(&huge, &scratch), Err(FlatError::Truncated));
+
+        let mut padded = to_vec(&(1u8, 2u32)).unwrap();
+        padded[1] = 1;
+        assert_eq!(
+            read::<(u8, u32)>(&padded, &scratch),
+            Err(FlatError::NonZeroPadding)
+        );
 
         let mut two = to_vec(&Some(1u8)).unwrap();
         two[0] = 2;
