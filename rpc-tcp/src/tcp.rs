@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
     net::{TcpStream, ToSocketAddrs, tcp::OwnedReadHalf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 
 /// A [`Transport`](rpc_core::Transport) over one TCP connection, carrying
@@ -51,15 +51,26 @@ const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 /// `send` returns once its frame is queued, waiting while the queue is full,
 /// and the driver writes the frames queued together in as few writes as it
 /// can. [`flush`](RpcSink::flush) waits until the frames queued before it are
-/// written.
+/// written. Once [closed](RpcSink::close), it refuses further sends with
+/// [`TransportError::ConnectionClosed`].
 pub struct TcpSink<F> {
     write_tx: mpsc::UnboundedSender<Write>,
     /// The queue's free space, one permit per byte.
     room: Arc<Semaphore>,
     capacity: u32,
-    /// Set once the sink has closed with every frame written.
-    wrote_all: Arc<AtomicBool>,
+    /// Set by `close`.
+    closed: AtomicBool,
+    /// See [`SinkQueue::wrote_all`].
+    wrote_all: watch::Receiver<bool>,
     format: PhantomData<fn() -> F>,
+}
+
+/// The driver's side of a [`TcpSink`].
+struct SinkQueue {
+    writes: mpsc::UnboundedReceiver<Write>,
+    /// Set once the sink has closed, every frame is written and the stream
+    /// is shut down; dropped unset if the driver stops short of that.
+    wrote_all: watch::Sender<bool>,
 }
 
 enum Write {
@@ -72,16 +83,28 @@ enum Write {
 }
 
 impl<F> TcpSink<F> {
-    fn new(write_tx: mpsc::UnboundedSender<Write>, queue_bytes: usize) -> Self {
+    fn new(queue_bytes: usize) -> (Self, SinkQueue) {
+        let (write_tx, writes) = mpsc::unbounded_channel();
+        let (wrote_all, wrote_all_rx) = watch::channel(false);
         // Permits are taken a u32 at a time, and an empty queue must still
         // have room for a frame.
         let capacity = u32::try_from(queue_bytes).unwrap_or(u32::MAX).max(1);
-        Self {
+        let sink = Self {
             write_tx,
             room: Arc::new(Semaphore::new(capacity as usize)),
             capacity,
-            wrote_all: Arc::default(),
+            closed: AtomicBool::new(false),
+            wrote_all: wrote_all_rx,
             format: PhantomData,
+        };
+        (sink, SinkQueue { writes, wrote_all })
+    }
+
+    fn refuse_if_closed(&self) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            Err(TransportError::ConnectionClosed)
+        } else {
+            Ok(())
         }
     }
 }
@@ -100,6 +123,7 @@ impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
     type Format = F;
 
     async fn send(&self, batch: Batch<RequestItem<Vec<u8>>>) -> Result<(), TransportError> {
+        self.refuse_if_closed()?;
         let encoded = batch
             .to_bytes()
             .map_err(|e| TransportError::Serialization(Box::new(e)))?;
@@ -115,6 +139,10 @@ impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
             .acquire_many_owned(size)
             .await
             .map_err(|_| TransportError::SendError)?;
+        // Again, as the close may have come while this waited. A send that
+        // races the close past this check is still written: see
+        // `write_queued`.
+        self.refuse_if_closed()?;
         self.write_tx
             .send(Write::Frame(framed, room))
             .map_err(|_| TransportError::SendError)
@@ -125,16 +153,17 @@ impl<F: Format<Body = Vec<u8>>> RpcSink for TcpSink<F> {
         if self.write_tx.send(Write::Flush(flushed_tx)).is_ok() && flushed.await.is_ok() {
             return Ok(());
         }
-        // Unanswered because the driver stopped, which lost nothing if the
-        // sink had closed: nothing is sent after that.
-        if self.wrote_all.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(TransportError::ConnectionClosed)
+        // Unanswered because the sink has closed, or the driver stopped. The
+        // driver may still be writing what came before the close: whether it
+        // got everything out says whether this flush lost anything.
+        match self.wrote_all.clone().wait_for(|&all| all).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(TransportError::ConnectionClosed),
         }
     }
 
     fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let _ = self.write_tx.send(Write::Close);
     }
 }
@@ -430,9 +459,7 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
             greeted: (!greeted).then(|| (hello.clone(), greeted_tx)),
             format: PhantomData,
         };
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
-        let wrote_all = Arc::clone(&sink.wrote_all);
+        let (sink, queue) = TcpSink::new(self.send_queue_bytes);
         let source = Liveness {
             source,
             timeout: self.liveness_timeout,
@@ -452,7 +479,7 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
                 {
                     return;
                 }
-                write_requests(write_half, write_rx, &wrote_all, heartbeat).await;
+                write_requests(write_half, queue, heartbeat).await;
                 // The write half is closed now. Keep reading until the server
                 // closes its side, so calls already sent still get answers.
                 std::future::pending::<()>().await;
@@ -470,31 +497,48 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
 }
 
 /// Writes queued frames until every sender is gone, the sink is closed or
-/// writing fails, then drops the write half, which shuts down the sending side
-/// of the stream. Sets `wrote_all` if the sink closed with every frame
-/// written. Writes a heartbeat whenever nothing has been queued for
-/// `heartbeat`.
+/// writing fails, then shuts down the sending side of the stream. Writes a
+/// heartbeat whenever nothing has been queued for `heartbeat`.
 async fn write_requests(
     write_half: impl AsyncWrite + Unpin,
-    mut queue: mpsc::UnboundedReceiver<Write>,
-    wrote_all: &AtomicBool,
+    mut queue: SinkQueue,
     heartbeat: Option<Duration>,
-) -> Option<()> {
+) {
     let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, write_half);
     let mut flushes = Vec::new();
+    let closed = write_queued(&mut writer, &mut queue.writes, &mut flushes, heartbeat).await;
+    // After a failure too, as the server does. Dropping a tokio write half
+    // would shut it down anyway, but a writer such as TLS must be told to.
+    if writer.shutdown().await.is_ok() && closed.is_some() {
+        queue.wrote_all.send_replace(true);
+        answer(&mut flushes);
+    }
+}
+
+/// Writes queued frames until every sender is gone, the sink is closed or
+/// writing fails. Returns `Some` if the sink closed, leaving the flushes
+/// queued since the last write for the caller to answer.
+async fn write_queued(
+    writer: &mut (impl AsyncWrite + Unpin),
+    queue: &mut mpsc::UnboundedReceiver<Write>,
+    flushes: &mut Vec<oneshot::Sender<()>>,
+    heartbeat: Option<Duration>,
+) -> Option<()> {
     loop {
         let first = match heartbeat {
             Some(interval) => match tokio::time::timeout(interval, queue.recv()).await {
                 Ok(first) => first,
                 Err(_) => {
-                    write_frame(&mut writer, &heartbeat_bytes()).await.ok()?;
+                    write_frame(writer, &heartbeat_bytes()).await.ok()?;
                     writer.flush().await.ok()?;
                     continue;
                 }
             },
             None => queue.recv().await,
         };
-        let Some(first) = first else { break };
+        // `None` once every sender is gone.
+        let first = first?;
+        let mut closing = false;
         // Take everything already queued before flushing, so frames sent
         // together share writes, with no timer holding any back.
         let mut next = Some(first);
@@ -502,19 +546,28 @@ async fn write_requests(
             match write {
                 Write::Frame(bytes, _room) => writer.write_all(&bytes).await.ok()?,
                 Write::Flush(flushed) => flushes.push(flushed),
+                // A send that raced the close past the sink's check has
+                // returned `Ok`, so frames queued behind this are written
+                // too. Closing the queue fails any later send.
                 Write::Close => {
-                    writer.flush().await.ok()?;
-                    wrote_all.store(true, Ordering::Release);
-                    answer(&mut flushes);
-                    return Some(());
+                    queue.close();
+                    closing = true;
                 }
             }
-            next = queue.try_recv().ok();
+            // Once closed, `recv` also waits for sends still in flight, and
+            // returns `None` once the queue is empty.
+            next = if closing {
+                queue.recv().await
+            } else {
+                queue.try_recv().ok()
+            };
+        }
+        if closing {
+            return Some(());
         }
         writer.flush().await.ok()?;
-        answer(&mut flushes);
+        answer(flushes);
     }
-    None
 }
 
 fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
@@ -576,9 +629,12 @@ mod tests {
         assert_eq!(heard.elapsed(), timeout);
     }
 
-    /// Records each write it is given.
+    /// Records each write it is given, and whether it was shut down.
     #[derive(Clone, Default)]
-    struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
+    struct Writes {
+        bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+        shut_down: Arc<AtomicBool>,
+    }
 
     impl AsyncWrite for Writes {
         fn poll_write(
@@ -586,7 +642,7 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            self.0.lock().unwrap().push(buf.to_vec());
+            self.bytes.lock().unwrap().push(buf.to_vec());
             Poll::Ready(Ok(buf.len()))
         }
 
@@ -595,6 +651,7 @@ mod tests {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shut_down.store(true, Ordering::Release);
             Poll::Ready(Ok(()))
         }
     }
@@ -603,18 +660,11 @@ mod tests {
     /// interval, and a request restarts the wait.
     #[tokio::test(start_paused = true)]
     async fn quiet_clients_send_heartbeats() {
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
+        let (sink, queue) = TcpSink::<Bytes>::new(DEFAULT_SEND_QUEUE_BYTES);
         let writes = Writes::default();
-        let wrote_all = AtomicBool::default();
         let write = tokio::time::timeout(
             Duration::from_secs(39),
-            write_requests(
-                writes.clone(),
-                write_rx,
-                &wrote_all,
-                Some(Duration::from_secs(10)),
-            ),
+            write_requests(writes.clone(), queue, Some(Duration::from_secs(10))),
         );
         let request = Batch::of(RequestItem {
             call: None,
@@ -637,15 +687,14 @@ mod tests {
         write_frame(&mut beat, &heartbeat_bytes()).await.unwrap();
         // Beats at 10 s and 20 s, the request at 25 s, a beat at 35 s.
         let expected = [&beat[..], &beat, &expected_request, &beat].concat();
-        assert_eq!(writes.0.lock().unwrap().concat(), expected);
+        assert_eq!(writes.bytes.lock().unwrap().concat(), expected);
     }
 
     /// Requests queued while the driver is busy go out together, in order,
     /// and a flush queued after them is answered once they have.
     #[tokio::test]
     async fn requests_queued_together_are_written_together() {
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
+        let (sink, queue) = TcpSink::<Bytes>::new(DEFAULT_SEND_QUEUE_BYTES);
         let call = |number| CallId { session: 7, number };
         let batch = |number| {
             Batch::of(RequestItem {
@@ -664,15 +713,13 @@ mod tests {
         sink.close();
 
         let writes = Writes::default();
-        let wrote_all = AtomicBool::default();
-        let (_, flushed) = tokio::join!(
-            write_requests(writes.clone(), write_rx, &wrote_all, None),
-            flushed
-        );
+        let (_, flushed) = tokio::join!(write_requests(writes.clone(), queue, None), flushed);
         flushed.unwrap();
-        assert!(wrote_all.load(Ordering::Acquire));
+        // With the driver gone, only a sink that wrote everything is Ok.
+        sink.flush().await.unwrap();
+        assert!(writes.shut_down.load(Ordering::Acquire));
 
-        let writes = writes.0.lock().unwrap();
+        let writes = writes.bytes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         let mut written = writes[0].as_slice();
         for number in 1..100 {
@@ -685,12 +732,50 @@ mod tests {
         assert!(written.is_empty());
     }
 
+    /// A frame queued behind the close, as a send racing it past the sink's
+    /// check leaves one, is still written, and so is a flush behind it
+    /// answered. Sends after the close are refused.
+    #[tokio::test]
+    async fn frames_racing_the_close_are_written() {
+        let (sink, queue) = TcpSink::<Bytes>::new(DEFAULT_SEND_QUEUE_BYTES);
+        let request = Batch::of(RequestItem {
+            call: None,
+            service: "S".into(),
+            method: 0,
+            body: vec![1; 8],
+        });
+        let mut framed = Vec::new();
+        write_frame(&mut framed, &request.to_bytes().unwrap())
+            .await
+            .unwrap();
+
+        sink.close();
+        let room = Arc::clone(&sink.room).acquire_many_owned(1).await.unwrap();
+        sink.write_tx
+            .send(Write::Frame(framed.clone(), room))
+            .unwrap_or_else(|_| panic!("the queue closed before the driver ran"));
+        let mut flushed = std::pin::pin!(sink.flush());
+        assert!(flushed.as_mut().now_or_never().is_none());
+        let refused = sink.send(request).await.unwrap_err();
+        assert!(
+            matches!(refused, TransportError::ConnectionClosed),
+            "got {refused:?}"
+        );
+
+        let writes = Writes::default();
+        let (_, flushed) = tokio::join!(write_requests(writes.clone(), queue, None), flushed);
+        flushed.unwrap();
+        // With the driver gone, only a sink that wrote everything is Ok.
+        sink.flush().await.unwrap();
+        assert!(writes.shut_down.load(Ordering::Acquire));
+        assert_eq!(writes.bytes.lock().unwrap().concat(), framed);
+    }
+
     /// A request whose encoding is over the frame limit is refused with an
     /// IO error and never handed to the driver to write.
     #[tokio::test]
     async fn send_refuses_oversized_frame() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
+        let (sink, mut queue) = TcpSink::<Bytes>::new(DEFAULT_SEND_QUEUE_BYTES);
         let batch = Batch::of(RequestItem {
             call: None,
             service: "S".into(),
@@ -703,7 +788,7 @@ mod tests {
             panic!("expected TransportError::Io, got {err:?}");
         };
         assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(write_rx.try_recv().is_err());
+        assert!(queue.writes.try_recv().is_err());
     }
 
     /// A batch holding a reply to `call`, with an unknown status.
