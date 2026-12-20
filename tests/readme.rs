@@ -4,9 +4,9 @@
 //! crate docs, the way rustdoc reads them: `//!` lines, plus
 //! `#![doc = include_str!("...")]` lines, which pull in a whole file (this is
 //! how the README shows the kv-store example's code without a second copy of
-//! it), and `#![cfg_attr(feature = "serde", doc = "...")]` lines, read as
-//! with default features. Hidden lines in Rust code blocks are dropped, as
-//! rustdoc does.
+//! it), and `#![cfg_attr(feature = "serde", doc = "...")]` lines, or with
+//! `all(feature = "serde", feature = "tcp")`, read as with default features.
+//! Hidden lines in Rust code blocks are dropped, as rustdoc does.
 //!
 //! This test fails when README.md is out of date. To regenerate it, run:
 //!
@@ -15,6 +15,12 @@
 //! ```
 
 use std::{fs, path::Path};
+
+/// The conditions on `cfg_attr` doc lines that hold with default features.
+const DEFAULT_ON: [&str; 2] = [
+    "feature = \"serde\"",
+    "all(feature = \"serde\", feature = \"tcp\")",
+];
 
 const START: &str = "<!-- generated from src/lib.rs: start -->";
 const END: &str = "<!-- generated from src/lib.rs: end -->";
@@ -64,13 +70,18 @@ fn crate_docs(src: &Path) -> String {
             }
         } else if let Some(rest) = line.strip_prefix("#![cfg_attr(") {
             // The README shows the docs as built with default features.
-            if let Some(text) = rest
-                .strip_prefix("feature = \"serde\", doc = \"")
-                .and_then(|rest| rest.strip_suffix("\")]"))
-            {
+            let shown = DEFAULT_ON.iter().find_map(|on| {
+                rest.strip_prefix(*on)?
+                    .strip_prefix(", doc = \"")?
+                    .strip_suffix("\")]")
+            });
+            let hidden = DEFAULT_ON
+                .iter()
+                .any(|on| rest.starts_with(&format!("not({on}), doc = ")));
+            if let Some(text) = shown {
                 docs.push_str(text);
                 docs.push('\n');
-            } else if !rest.starts_with("not(feature = \"serde\"), doc = ") {
+            } else if !hidden {
                 panic!("unexpected line in the crate docs of src/lib.rs: {line}");
             }
         } else {

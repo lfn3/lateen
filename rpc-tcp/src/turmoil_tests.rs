@@ -6,16 +6,19 @@
 //! `partition` only stands for a link that never recovers.
 
 use crate::{
-    BoxFuture, CarryError, CarryRequest, EncodedTransport, Reply, RpcSource, Server,
-    ServiceDispatcher, ServiceRequest, Shutdown, TransportError, WireResponse,
-    format::Bytes,
-    frame::{Batch, CallId, OutputItem, RequestItem},
+    Server,
     framing::{read_frame, write_frame},
     server::{AcceptOnce, Listener, accept_retrying},
     tcp::{TcpTransport, TcpTransportBuilder, decode_outputs},
+    test_format::Bytes,
 };
 use hegel::TestCase;
 use hegel::generators as gs;
+use rpc_core::{
+    BoxFuture, CarryError, CarryRequest, EncodedTransport, Reply, RpcSource, ServiceDispatcher,
+    ServiceRequest, Shutdown, TransportError, WireResponse,
+    frame::{Batch, CallId, OutputItem, RequestItem},
+};
 use std::{
     collections::VecDeque,
     io,

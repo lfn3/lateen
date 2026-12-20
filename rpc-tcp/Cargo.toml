@@ -1,0 +1,26 @@
+[package]
+name = "rpc-tcp"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "The TCP transport and server of the rpc crate."
+repository = "https://github.com/lfn3/rust-messaging"
+
+[lints]
+workspace = true
+
+[dependencies]
+rpc-core = { path = "../rpc-core", version = "0.1.0" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Accept-error codes with no stable io::ErrorKind. Already a dependency of tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# test-util pauses time, so backoff tests don't sleep.
+tokio = { version = "1", features = ["full", "test-util"] }
+hegeltest = "0.54"
+# Simulated network for the TCP transport and server (src/turmoil_tests.rs).
+turmoil = "0.7"

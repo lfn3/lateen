@@ -15,6 +15,16 @@ type Request = RequestItem<Vec<u8>>;
 type Outputs = Batch<OutputItem<Vec<u8>>>;
 type WireResponse = rpc::WireResponse<Vec<u8>>;
 
+/// A transport over `sink` and `source`, with its driver spawned.
+fn spawned<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
+    sink: Si,
+    source: So,
+) -> MultiplexedTransport<Si> {
+    let (transport, driver) = MultiplexedTransport::with_driver(sink, source);
+    tokio::spawn(driver);
+    transport
+}
+
 // ── Mock sinks and sources ────────────────────────────────────────────────────
 
 /// Forwards every request it sends to the test over a channel.
@@ -71,8 +81,7 @@ struct Harness {
 fn harness() -> Harness {
     let (req_tx, req_rx) = mpsc::unbounded_channel();
     let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-    let transport =
-        MultiplexedTransport::new(ChannelSink { tx: req_tx }, ChannelSource { rx: resp_rx });
+    let transport = spawned(ChannelSink { tx: req_tx }, ChannelSource { rx: resp_rx });
     Harness {
         transport,
         requests: req_rx,
@@ -266,7 +275,7 @@ async fn fire_and_forget_after_going_away_fails_unsent() {
 #[tokio::test]
 async fn fire_and_forget_sink_failure_is_returned() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
-    let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
+    let transport = spawned(FailingSink, ChannelSource { rx: resp_rx });
 
     let err = within(transport.fire_and_forget_encoded("Svc", 0, vec![]))
         .await
@@ -277,7 +286,7 @@ async fn fire_and_forget_sink_failure_is_returned() {
 #[tokio::test]
 async fn sink_failure_is_returned_to_the_caller() {
     let (_resp_tx, resp_rx) = mpsc::unbounded_channel();
-    let transport = MultiplexedTransport::new(FailingSink, ChannelSource { rx: resp_rx });
+    let transport = spawned(FailingSink, ChannelSource { rx: resp_rx });
 
     let err = within(transport.call_encoded("Svc", 0, vec![]))
         .await
