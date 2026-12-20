@@ -1005,14 +1005,19 @@ fn accept_loop_rides_out_resets_and_exhaustion(tc: TestCase) {
             Ok(())
         });
     }
+    let finishers = usize::try_from(clients).unwrap() + hang_ups.len();
     for (r, whole) in hang_ups.into_iter().enumerate() {
-        sim.client(format!("hang-up{r}"), hang_up_mid_call(whole));
+        let done = Arc::clone(&done);
+        sim.client(format!("hang-up{r}"), async move {
+            hang_up_mid_call(whole).await?;
+            done.fetch_add(1, SeqCst);
+            Ok(())
+        });
     }
+    // Shutting down before a hang-up client connects would refuse it, and
+    // leave the server untested against it.
     sim.client("admin", async move {
-        eventually("every client to finish", || {
-            done.load(SeqCst) == usize::try_from(clients).unwrap()
-        })
-        .await;
+        eventually("every client to finish", || done.load(SeqCst) == finishers).await;
         harness.shutdown.trigger();
         eventually("the server to finish", || harness.served.load(SeqCst)).await;
         Ok(())
