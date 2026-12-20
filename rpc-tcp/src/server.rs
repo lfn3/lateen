@@ -151,7 +151,9 @@ impl<F: Format> Server<F> {
 
     /// How long each connection may stay open once shutdown is triggered
     /// before it is dropped. Without one, connections wait for their clients
-    /// however long that takes.
+    /// however long that takes. Even with zero, the client is told the server
+    /// is going away before its connection is dropped, if the connection can
+    /// take that at once.
     ///
     /// A client of this crate stops sending as soon as it hears the server is
     /// going away, so its connection closes once the calls it already sent are
@@ -367,8 +369,8 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
 }
 
 /// Runs `connection` until it completes, or until `grace` has passed since
-/// `triggered` completed, when it is dropped. Returns its output if it
-/// completed.
+/// `triggered` completed. Then it is polled once more and dropped. Returns
+/// its output if it completed.
 async fn within_grace<T>(
     connection: impl Future<Output = T>,
     triggered: impl Future<Output = ()>,
@@ -381,11 +383,20 @@ async fn within_grace<T>(
         triggered.await;
         tokio::time::sleep(grace).await;
     };
+    let mut connection = pin!(connection);
     tokio::select! {
         biased;
-        done = connection => Some(done),
-        () = deadline => None,
+        done = &mut connection => return Some(done),
+        () = deadline => {}
     }
+    // Responses queued in the poll that reached the deadline, such as
+    // `GoingAway` with a grace of zero, may have been queued after the writer
+    // was polled. This poll writes those the writer takes without waiting.
+    std::future::poll_fn(|cx| match connection.as_mut().poll(cx) {
+        Poll::Ready(done) => Poll::Ready(Some(done)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
 }
 
 /// Triggers the shutdown when dropped.
@@ -1289,5 +1300,75 @@ mod tests {
         assert_eq!(returned, endings);
         assert!(source.results.is_empty());
         assert_eq!(source.gaps(), waits);
+    }
+
+    /// Serves one connection with a grace period of zero, by
+    /// `serve_spawning` or by `serve_connection`. The client sends `batches`
+    /// empty batches and does not close. Returns whether it heard
+    /// `GoingAway` before the connection closed.
+    async fn hears_going_away_with_no_grace(spawning: bool, batches: usize) -> bool {
+        use crate::{
+            framing::{read_hello, write_hello},
+            test_format::Bytes,
+        };
+
+        let (mut peer, io) = tokio::io::duplex(1 << 16);
+        let shutdown = Shutdown::new();
+        let serving = async {
+            if spawning {
+                let dispatchers = Arc::new(Dispatchers::<Bytes>::new());
+                let queue = DEFAULT_ADMISSION_QUEUE_BYTES;
+                let grace = Some(Duration::ZERO);
+                serve_spawning(io, dispatchers, shutdown.clone(), grace, queue, None, None).await;
+            } else {
+                Server::<Bytes>::new()
+                    .with_graceful_shutdown(&shutdown)
+                    .grace_period(Duration::ZERO)
+                    .serve_connection(io)
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            write_hello::<Bytes>(&mut peer).await.unwrap();
+            read_hello::<Bytes>(&mut peer).await.unwrap();
+            let empty = Batch::<RequestItem<Vec<u8>>> {
+                origin: None,
+                committed: None,
+                items: Vec::new(),
+            };
+            for _ in 0..batches {
+                write_frame(&mut peer, &empty.to_bytes().unwrap())
+                    .await
+                    .unwrap();
+            }
+            // Time stands still until the server has read them.
+            tokio::time::sleep(ms(1)).await;
+            shutdown.trigger();
+            let going_away = Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::GoingAway));
+            let going_away = going_away.to_bytes().unwrap();
+            let mut heard = false;
+            while let Ok(frame) = read_frame(&mut peer).await {
+                heard |= frame == going_away;
+            }
+            heard
+        };
+        tokio::join!(serving, client).1
+    }
+
+    /// Even with no grace period, a client is told the server is going away
+    /// before its connection is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn zero_grace_still_sends_going_away() {
+        // Each batch read shifts which future `join!` polls first, and with
+        // it, whether the writer runs before the deadline.
+        for batches in 0..6 {
+            for spawning in [false, true] {
+                assert!(
+                    hears_going_away_with_no_grace(spawning, batches).await,
+                    "no GoingAway with spawning: {spawning}, batches: {batches}"
+                );
+            }
+        }
     }
 }
