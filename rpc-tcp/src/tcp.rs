@@ -1,10 +1,10 @@
-use crate::{
-    Format,
+use crate::framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame};
+use rpc_core::{
+    Format, WireResponse,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
-    framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame},
     mux::MultiplexedTransport,
-    transport::{RpcSink, RpcSource},
+    transport::{EncodedTransport, RpcSink, RpcSource},
 };
 use std::{
     fmt,
@@ -20,9 +20,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 
-/// A [`Transport`](crate::Transport) over one TCP connection, carrying
+/// A [`Transport`](rpc_core::Transport) over one TCP connection, carrying
 /// messages in format `F`: `TcpTransport::<Postcard>::connect(addr)`.
-pub type TcpTransport<F> = MultiplexedTransport<TcpSink<F>>;
+///
+/// Clones share the connection.
+pub struct TcpTransport<F: Format<Body = Vec<u8>>>(MultiplexedTransport<TcpSink<F>>);
 
 /// The default for [`TcpTransportBuilder::send_queue_bytes`].
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 1024 * 1024;
@@ -128,7 +130,7 @@ impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
     }
 }
 
-fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
     Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
         if e.calls().is_empty() {
             TransportError::Serialization(Box::new(e))
@@ -141,7 +143,7 @@ fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, Transpor
     })
 }
 
-impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
+impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     /// Settings for a connection other than the defaults.
     pub fn builder() -> TcpTransportBuilder<F> {
         TcpTransportBuilder::default()
@@ -161,14 +163,51 @@ impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
     /// progress while it is being polled. It completes when the connection
     /// closes or fails; dropping every clone of the transport, or the server
     /// shutting down, closes the sending side, after which the server closes
-    /// the connection. As with
-    /// [`with_driver`](Self::with_driver), calls fail once the driver has
-    /// completed or been dropped.
+    /// the connection. As with [`MultiplexedTransport::with_driver`], calls
+    /// fail once the driver has completed or been dropped.
     ///
     /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
     /// does.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
         Self::builder().from_stream(stream)
+    }
+
+    /// The session in the [`CallId`](rpc_core::CallId) of every call this
+    /// transport makes.
+    pub fn session(&self) -> u64 {
+        self.0.session()
+    }
+}
+
+impl<F: Format<Body = Vec<u8>>> Clone for TcpTransport<F> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<F: Format<Body = Vec<u8>>> EncodedTransport for TcpTransport<F> {
+    type Format = F;
+
+    fn call_encoded(
+        &self,
+        service: &str,
+        method: u32,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<WireResponse<Vec<u8>>, TransportError>> + Send {
+        self.0.call_encoded(service, method, body)
+    }
+
+    fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        method: u32,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.0.fire_and_forget_encoded(service, method, body)
+    }
+
+    fn flush_encoded(&self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.0.flush_encoded()
     }
 }
 
@@ -228,14 +267,27 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// As [`TcpTransport::from_stream`], with these settings.
     pub fn from_stream(self, stream: TcpStream) -> (TcpTransport<F>, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
-        let wrote_all = Arc::clone(&sink.wrote_all);
         let source = TcpSource {
             read_half,
             format: PhantomData,
         };
-        let (transport, read) = TcpTransport::with_driver(sink, source);
+        self.with_parts(source, write_half)
+    }
+
+    /// As [`from_stream`](Self::from_stream), reading responses from `source`
+    /// and writing requests to `write_half`.
+    // The seam for streams other than tokio's, such as turmoil's simulated
+    // ones in tests.
+    pub(crate) fn with_parts(
+        self,
+        source: impl RpcSource<Format = F>,
+        write_half: impl AsyncWrite + Unpin,
+    ) -> (TcpTransport<F>, impl Future<Output = ()>) {
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
+        let wrote_all = Arc::clone(&sink.wrote_all);
+        let (transport, read) = MultiplexedTransport::with_driver(sink, source);
+        let transport = TcpTransport(transport);
 
         let driver = async move {
             let write = async {
@@ -299,13 +351,9 @@ fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        WireResponse,
-        format::Bytes,
-        frame::{CallId, ReplyItem},
-        transport::EncodedTransport,
-    };
+    use crate::test_format::Bytes;
     use futures_util::FutureExt;
+    use rpc_core::frame::{CallId, ReplyItem};
     use std::{
         io,
         pin::Pin,

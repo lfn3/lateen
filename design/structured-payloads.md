@@ -191,9 +191,12 @@ pub trait Transport: Clone + Send + Sync + 'static {
 - `rpc-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
   transports. Depends on zerocopy; not on serde or postcard.
 - `rpc-serde`: the `Postcard` format and its blanket `Carry` impl.
-- `rpc`: re-exports `rpc-core`, plus `rpc-serde` behind a default-on `serde`
-  feature. Users depend only on this; the macro generates `::rpc::…` paths.
-- `rpc-iceoryx2`, `rpc-aeron`: depend only on `rpc-core`.
+- `rpc-tcp`: the TCP transport and the server, which reads frames from any
+  byte stream. Depends only on `rpc-core`.
+- `rpc`: re-exports `rpc-core`, plus `rpc-serde` and `rpc-tcp` behind the
+  default-on `serde` and `tcp` features. Users depend only on this; the
+  macro generates `::rpc::…` paths.
+- `rpc-iceoryx2`, `rpc-aeron`: depend only on `rpc-core`, as `rpc-tcp` does.
 
 ### What every transport supports
 

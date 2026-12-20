@@ -43,9 +43,10 @@
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!
-//! `Postcard` comes from the `serde` feature, which is on by default. The crate
-//! itself is split into `rpc-core`, which has no serde in it, and `rpc-serde`;
-//! `rpc` re-exports both, so depend only on `rpc`.
+//! `Postcard` comes from the `serde` feature, and `TcpTransport` and `Server`
+//! from the `tcp` feature; both are on by default. The crate itself is split
+//! into `rpc-core`, which has neither serde nor networking in it, `rpc-serde`
+//! and `rpc-tcp`; `rpc` re-exports all three, so depend only on `rpc`.
 //!
 //! A service's calls are a request enum with one variant per method, and its
 //! replies a matching response enum. `#[rpc]` generates both, with a client
@@ -115,7 +116,8 @@
 //! is given, here postcard, so tests that use it exercise the same encoding as
 //! production. The same code works inside a `#[tokio::test]`.
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{InMemoryTransport, Postcard};
 //!
@@ -144,7 +146,8 @@
 //! recover from. Implement `Listener` to handle accept errors differently.
 //! A server uses one format, and its clients use the same one.
 //!
-//! ```rust,no_run
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, Server};
 //!
@@ -161,7 +164,8 @@
 //! The client code is the same as with `InMemoryTransport`; only the transport
 //! changes.
 //!
-//! ```rust,no_run
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, TcpTransport};
 //!
@@ -183,7 +187,8 @@
 //! To pick the transport at the call site, write your code against the
 //! `Transport` trait, naming the format your messages use:
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, Transport};
 //!
@@ -216,7 +221,8 @@
 //! run, which makes it safe to retry elsewhere. `serve` returns once every
 //! connection has closed.
 //!
-//! ```rust,no_run
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, Server, Shutdown};
 //! use std::time::Duration;
@@ -261,7 +267,8 @@
 //!
 //! This server runs on a single thread, with one local task per connection:
 //!
-//! ```rust,no_run
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, Server, Shutdown};
 //! use std::{io, rc::Rc, time::Duration};
@@ -307,7 +314,8 @@
 //! On the client, poll the driver alongside the calls, or spawn it wherever
 //! suits you:
 //!
-//! ```rust,no_run
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Postcard, TcpTransport};
 //! use tokio::net::TcpStream;
@@ -368,7 +376,8 @@
 //! method still returns a `Result`, because the call itself can fail, but with
 //! `CallError<!>`: there is no `Service` error to handle.
 //!
-//! ```rust
+#![cfg_attr(feature = "serde", doc = "```rust")]
+#![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
 //! #[rpc::rpc]
 //! pub trait Clock {
 //!     async fn now_millis(&self) -> u64;
@@ -396,7 +405,8 @@
 //! # }
 //! ```
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::CallError;
 //!
@@ -437,7 +447,8 @@
 //! connection's requests concurrently, so a slow call does not hold up the
 //! others; `Server::serve` also gives each request its own task.
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use tokio::task::JoinSet;
 //!
@@ -475,7 +486,8 @@
 //! logging, where the caller has nothing to wait for. The caller decides,
 //! so any method can be sent either way.
 //!
-//! ```rust
+#![cfg_attr(feature = "serde", doc = "```rust")]
+#![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
 //! #[rpc::rpc]
 //! pub trait Audit {
 //!     async fn record(&self, line: String);
@@ -545,7 +557,8 @@
 //! }
 //! ```
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/health.rs"));
 //! use rpc::{Postcard, Server, TcpTransport};
@@ -574,7 +587,8 @@
 //! One handler can implement several services. Share it between their
 //! dispatchers with `from_arc`:
 //!
-//! ```rust
+#![cfg_attr(feature = "serde", doc = "```rust")]
+#![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
 //! use rpc::{InMemoryTransport, Postcard};
 //! use std::sync::{
 //!     Arc,
@@ -627,7 +641,8 @@
 //! cross-cutting behaviour such as logging or timing is a matter of wrapping
 //! another transport:
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{CallError, CarryRequest, Transport, TransportError};
 //! use std::time::Instant;
@@ -681,7 +696,8 @@
 //! shutting down. A call that failed any other way may have run, so it is not
 //! retried.
 //!
-//! ```rust
+#![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
+#![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use rpc::{Body, EncodedTransport, TransportError, WireResponse};
 //!
@@ -741,10 +757,11 @@
 //!
 //! To carry calls over something other than TCP, implement `RpcSink` (send
 //! batches of requests) and `RpcSource` (receive batches of replies) for your channel and
-//! pass them to `MultiplexedTransport::new`, which handles call IDs and matching
-//! replies to callers. `MultiplexedTransport::with_driver` does the same without
-//! spawning, returning the driver for you to run. `TcpTransport<F>` is
-//! `MultiplexedTransport<TcpSink<F>>`. What a sink sends and a source receives
+//! pass them to `MultiplexedTransport::with_driver`, which handles call IDs and
+//! matching replies to callers. It returns the transport and its driver, a
+//! future that reads replies: spawn it, or poll it alongside the calls.
+//! `TcpTransport` is built this way, over `TcpSink` and `TcpSource`. What a
+//! sink sends and a source receives
 //! is a `Batch` of items (see the `frame` module): requests one way; replies,
 //! events and control items such as going-away the other. A channel that
 //! carries bytes can lay batches out with `Batch::to_bytes` and
@@ -867,9 +884,10 @@
 //!
 //! #[tokio::main]
 //! async fn main() {
-//!     let transport = DirectTransport::builder()
+//!     let (transport, driver) = DirectTransport::builder()
 //!         .register(JobsDispatcher::new(RunAtOnce))
 //!         .build();
+//!     tokio::spawn(driver);
 //!     let client = JobsClient::new(transport);
 //!
 //!     let (done, finished) = oneshot::channel();
@@ -883,10 +901,10 @@
 //!
 //! `DirectTransport` admits a service's requests one at a time, in the order
 //! they were sent, as a server does for one connection. A fire-and-forget
-//! request returns once admitted, and its handler runs in a task spawned onto
-//! the current tokio runtime, so a handler can send to its own service, or to
-//! one that sends back to it, without waiting for itself. A call runs its
-//! handler on the caller's task. `InMemoryTransport::<Direct>` also carries
+//! request returns once admitted, and its handler runs on the transport's
+//! driver, which `build` returns for you to spawn or poll, so a handler can
+//! send to its own service, or to one that sends back to it, without waiting
+//! for itself. A call runs its handler on the caller's task. `InMemoryTransport::<Direct>` also carries
 //! local services, but runs a fire-and-forget request's handler before
 //! returning.
 //!
@@ -920,6 +938,11 @@
 // The crate docs above are also the body of README.md. After changing them,
 // regenerate the README with `UPDATE_README=1 cargo test --test readme`.
 // Without UPDATE_README, that test fails if the two differ (see tests/readme.rs).
+//
+// Examples that use `Postcard` open with a pair of `cfg_attr` lines so that
+// without the `serde` feature, or the `tcp` feature for those that also use
+// TCP, they are ignored rather than failing to compile. The README shows the
+// default-feature form.
 
 #[cfg(doctest)]
 mod compile_fail;
@@ -928,3 +951,5 @@ pub use rpc_core::*;
 pub use rpc_macros::{Fixed, Flat, rpc};
 #[cfg(feature = "serde")]
 pub use rpc_serde::{Postcard, PostcardError};
+#[cfg(feature = "tcp")]
+pub use rpc_tcp::*;

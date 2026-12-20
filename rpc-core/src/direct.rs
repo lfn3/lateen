@@ -1,15 +1,18 @@
 use crate::{
-    CallError, Direct, TransportError,
+    BoxFuture, CallError, Direct, TransportError,
     dispatch::CatchUnwind,
     transport::{CarryRequest, Reply, ServiceDispatcher, ServiceRequest, Transport},
 };
+use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use futures_util::{StreamExt, lock::Mutex, stream::FuturesUnordered};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
+    future::{Future, poll_fn},
     panic::{self, AssertUnwindSafe},
     sync::Arc,
+    task::Poll,
 };
-use tokio::sync::Mutex;
 
 /// An in-process [`Transport`] that moves requests and replies to their
 /// handlers without encoding them, and queues fire-and-forget requests
@@ -21,11 +24,12 @@ use tokio::sync::Mutex;
 /// [`InMemoryTransport`](crate::InMemoryTransport) instead.
 ///
 /// A fire-and-forget request returns once its service has admitted it, and
-/// its handler runs in a task spawned onto the current tokio runtime. So a
-/// handler can send to itself, or to a service that sends back to it,
-/// without waiting for itself. The requests to one service are admitted one
-/// at a time, in the order they were sent (see
-/// [`ServiceDispatcher::dispatch`]); clones share one queue per service.
+/// its handler runs on the transport's driver (see
+/// [`DirectBuilder::build`]). So a handler can send to itself, or to a
+/// service that sends back to it, without waiting for itself. The requests
+/// to one service are admitted one at a time (see
+/// [`ServiceDispatcher::dispatch`]), so those from one task are admitted in
+/// the order it sent them; clones share one queue per service.
 ///
 /// A call runs its handler on the caller's task, and dropping the call
 /// cancels it. If the handler panics, the call fails with
@@ -38,7 +42,9 @@ use tokio::sync::Mutex;
 ///
 /// # #[tokio::main]
 /// # async fn main() {
-/// let transport = DirectTransport::builder().register(Greeter).build();
+/// let (transport, driver) = DirectTransport::builder().register(Greeter).build();
+/// tokio::spawn(driver);
+///
 /// let Ok(GreeterResponse::Greet(reply)) =
 ///     transport.call(GreeterRequest::Greet("ferris".into())).await
 /// else {
@@ -49,8 +55,14 @@ use tokio::sync::Mutex;
 /// ```
 #[derive(Clone)]
 pub struct DirectTransport {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     // Keyed by request type, each a `Service` of that type.
-    services: Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+    services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    // Fire-and-forget requests admitted and waiting to run on the driver.
+    runs: UnboundedSender<BoxFuture<'static, ()>>,
 }
 
 /// Builder for [`DirectTransport`].
@@ -75,10 +87,24 @@ impl DirectBuilder {
         self
     }
 
-    pub fn build(self) -> DirectTransport {
-        DirectTransport {
-            services: Arc::new(self.services),
-        }
+    /// Creates the transport and the future that drives it, without
+    /// spawning anything.
+    ///
+    /// The driver runs the handlers of fire-and-forget requests, all on
+    /// whichever task polls it: spawn it, or poll it alongside the senders.
+    /// It completes once every clone of the transport has been dropped and
+    /// the handlers it was running have finished. Once it completes or is
+    /// dropped, fire-and-forget requests fail with
+    /// [`TransportError::ConnectionClosed`]; calls don't need it.
+    pub fn build(self) -> (DirectTransport, impl Future<Output = ()> + Send + 'static) {
+        let (runs, queued) = mpsc::unbounded();
+        let transport = DirectTransport {
+            inner: Arc::new(Inner {
+                services: self.services,
+                runs,
+            }),
+        };
+        (transport, drive(queued))
     }
 }
 
@@ -88,14 +114,37 @@ impl DirectTransport {
     }
 
     fn service<R: ServiceRequest>(&self) -> Option<&Service<R>> {
-        self.services.get(&TypeId::of::<R>())?.downcast_ref()
+        self.inner.services.get(&TypeId::of::<R>())?.downcast_ref()
     }
+}
+
+/// Runs each queued handler to completion, concurrently, until the queue
+/// closes and none is left.
+async fn drive(mut queued: UnboundedReceiver<BoxFuture<'static, ()>>) {
+    let mut running = FuturesUnordered::new();
+    let mut open = true;
+    poll_fn(|cx| {
+        // Take everything queued before running any, so a burst runs together.
+        while open {
+            match queued.poll_next_unpin(cx) {
+                Poll::Ready(Some(run)) => running.push(run),
+                Poll::Ready(None) => open = false,
+                Poll::Pending => break,
+            }
+        }
+        while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
+        if open || !running.is_empty() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 /// One registered dispatcher, with the lock that admits its requests in turn.
 struct Service<R: ServiceRequest> {
     dispatcher: Box<dyn ServiceDispatcher<Request = R>>,
-    // Fair, so requests are admitted in the order they reach it.
     admitting: Mutex<()>,
 }
 
@@ -137,16 +186,20 @@ impl Transport for DirectTransport {
     /// Returns once the request is admitted. One to a service that is not
     /// registered is dropped, as a server drops one it cannot route.
     async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
+        if self.inner.runs.is_closed() {
+            return Err(TransportError::ConnectionClosed);
+        }
         let Some(service) = self.service::<R>() else {
             return Ok(());
         };
         if let Some(reply) = service.admit(req).await {
-            // Spawned rather than awaited, so the sender never waits on the
-            // handler, which may be waiting on the sender. Tokio reports a
-            // panic in it; the reply is dropped, so it need not be `Send`.
-            tokio::spawn(async move {
-                drop(reply.await);
+            // Caught, so one handler's panic can't stop the driver running
+            // the others. The reply is dropped, so it need not be `Send`.
+            let run = Box::pin(async move {
+                let _ = CatchUnwind(Some(reply)).await;
             });
+            // Fails only if the driver has just gone, as checked above.
+            let _ = self.inner.runs.unbounded_send(run);
         }
         Ok(())
     }

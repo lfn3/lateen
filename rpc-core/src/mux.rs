@@ -4,6 +4,7 @@ use crate::{
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
+use futures_channel::oneshot;
 use std::{
     collections::HashMap,
     error::Error,
@@ -15,7 +16,6 @@ use std::{
     },
     time::SystemTime,
 };
-use tokio::sync::oneshot;
 
 type Reply<B> = Result<WireResponse<B>, TransportError>;
 type Waiter<B> = oneshot::Sender<Reply<B>>;
@@ -87,19 +87,6 @@ struct Inner<Si: RpcSink> {
 }
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
-    /// Creates a transport and spawns its driver onto the current tokio
-    /// runtime. See [`with_driver`](Self::with_driver) to run the driver
-    /// yourself.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime.
-    pub fn new<So: RpcSource<Format = Si::Format>>(sink: Si, source: So) -> Self {
-        let (transport, driver) = Self::with_driver(sink, source);
-        tokio::spawn(driver);
-        transport
-    }
-
     /// Creates a transport and the future that drives it, without spawning
     /// anything.
     ///
@@ -392,6 +379,9 @@ impl<B> Drop for CloseOnDrop<B> {
 }
 
 #[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::format::Bytes;
@@ -424,6 +414,16 @@ mod tests {
         }
     }
 
+    /// A transport over `sink` and `source`, with its driver spawned.
+    fn spawned<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
+        sink: Si,
+        source: So,
+    ) -> MultiplexedTransport<Si> {
+        let (transport, driver) = MultiplexedTransport::with_driver(sink, source);
+        tokio::spawn(driver);
+        transport
+    }
+
     /// The call id of the only request in `batch`.
     fn call_of(batch: Requests) -> CallId {
         batch.items[0].call.unwrap()
@@ -444,7 +444,7 @@ mod tests {
     ) {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-        let t = MultiplexedTransport::new(ChannelSink(req_tx), ChannelSource(resp_rx));
+        let t = spawned(ChannelSink(req_tx), ChannelSource(resp_rx));
         (t, req_rx, resp_tx)
     }
 
@@ -610,7 +610,7 @@ mod tests {
             gate: gate_rx,
             events: Arc::clone(&events),
         };
-        let t = MultiplexedTransport::new(sink, ChannelSource(resp_rx));
+        let t = spawned(sink, ChannelSource(resp_rx));
         let pending = Arc::clone(&t.inner.pending);
 
         let sending = tokio::spawn({
@@ -674,7 +674,7 @@ mod tests {
             gate: gate_rx,
             events: Arc::default(),
         };
-        let t = MultiplexedTransport::new(sink, ChannelSource(resp_rx));
+        let t = spawned(sink, ChannelSource(resp_rx));
         let call = spawn_call(&t);
         until(|| t.inner.pending.lock().unwrap().sending == 1).await;
 
@@ -752,7 +752,7 @@ mod tests {
     async fn undecodable_response_fails_only_its_call() {
         let (req_tx, mut requests) = mpsc::unbounded_channel();
         let (responses, resp_rx) = mpsc::unbounded_channel();
-        let t = MultiplexedTransport::new(ChannelSink(req_tx), ResultSource(resp_rx));
+        let t = spawned(ChannelSink(req_tx), ResultSource(resp_rx));
         let bad = spawn_call(&t);
         let bad_id = call_of(requests.recv().await.unwrap());
         let good = spawn_call(&t);

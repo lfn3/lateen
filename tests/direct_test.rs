@@ -2,7 +2,10 @@
 //! fire-and-forget request returns once admitted, so services that send to
 //! themselves or to each other don't wait on themselves.
 
-use rpc::{BoxFuture, CallError, DirectTransport, Reply, ServiceDispatcher, rpc};
+use rpc::{
+    BoxFuture, CallError, DirectBuilder, DirectTransport, Reply, ServiceDispatcher, TransportError,
+    rpc,
+};
 use std::{
     future::IntoFuture,
     sync::{
@@ -18,6 +21,13 @@ async fn within<F: IntoFuture>(f: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(5), f)
         .await
         .expect("timed out")
+}
+
+/// Builds the transport and spawns its driver.
+fn spawned(builder: DirectBuilder) -> DirectTransport {
+    let (transport, driver) = builder.build();
+    tokio::spawn(driver);
+    transport
 }
 
 // ── A generated service ───────────────────────────────────────────────────────
@@ -61,12 +71,12 @@ fn worker() -> (
 ) {
     let (gate, gate_rx) = watch::channel(false);
     let (done, done_rx) = mpsc::unbounded_channel();
-    let transport = DirectTransport::builder()
-        .register(WorkDispatcher::new(Worker {
+    let transport = spawned(
+        DirectTransport::builder().register(WorkDispatcher::new(Worker {
             gate: gate_rx,
             done,
-        }))
-        .build();
+        })),
+    );
     (WorkClient::new(transport), gate, done_rx)
 }
 
@@ -97,20 +107,68 @@ async fn fire_and_forget_returns_before_the_handler_runs() {
 
 #[tokio::test]
 async fn a_panicking_handler_fails_only_its_call() {
-    let (client, _gate, _done) = worker();
+    let (client, gate, mut done) = worker();
+    gate.send_replace(true);
     let Err(CallError::Protocol(msg)) = client.boom().await else {
         panic!("a panicking handler's call should fail");
     };
     assert_eq!(msg, "handler panicked: Work.boom");
     assert_eq!(client.echo("still".into()).await.unwrap(), "still");
 
+    // The driver keeps running fire-and-forget requests after one panics.
     client.boom().fire_and_forget().await.unwrap();
+    client.run(3).fire_and_forget().await.unwrap();
+    assert_eq!(within(done.recv()).await, Some(3));
     assert_eq!(client.echo("and still".into()).await.unwrap(), "and still");
 }
 
 #[tokio::test]
+async fn fire_and_forget_fails_once_the_driver_is_gone() {
+    let (gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .build();
+    drop(driver);
+    let client = WorkClient::new(transport);
+
+    let sent = client.run(1).fire_and_forget().await;
+    assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
+    assert!(done_rx.try_recv().is_err());
+    // Calls run on the caller's task, so they still work.
+    assert_eq!(client.echo("hi".into()).await.unwrap(), "hi");
+    drop(gate);
+}
+
+#[tokio::test]
+async fn the_driver_completes_once_its_transports_and_handlers_are_done() {
+    let (gate, gate_rx) = watch::channel(false);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .build();
+    let driver = tokio::spawn(driver);
+    let client = WorkClient::new(transport);
+    client.run(1).fire_and_forget().await.unwrap();
+    drop(client);
+
+    // Still running the handler, which waits on the gate.
+    tokio::task::yield_now().await;
+    assert!(!driver.is_finished());
+    gate.send_replace(true);
+    within(driver).await.unwrap();
+    assert_eq!(done_rx.recv().await, Some(1));
+}
+
+#[tokio::test]
 async fn an_unknown_service_is_a_protocol_error() {
-    let client = WorkClient::new(DirectTransport::builder().build());
+    let client = WorkClient::new(spawned(DirectTransport::builder()));
     let Err(CallError::Protocol(msg)) = client.echo("hi".into()).await else {
         panic!("a call to an unregistered service should fail");
     };
@@ -189,7 +247,7 @@ async fn handled_until(handled: &mut mpsc::UnboundedReceiver<u32>, last: u32) ->
 #[tokio::test]
 async fn an_actor_can_send_to_itself() {
     let (mailbox, peer, mut handled) = player();
-    let transport = DirectTransport::builder().register(mailbox).build();
+    let transport = spawned(DirectTransport::builder().register(mailbox));
     let _ = peer.send(RallyClient::new(transport.clone()));
 
     within(RallyClient::new(transport).hit(100).fire_and_forget())
@@ -203,8 +261,8 @@ async fn an_actor_can_send_to_itself() {
 async fn two_actors_can_send_to_each_other() {
     let (a_mailbox, a_peer, mut a_handled) = player();
     let (b_mailbox, b_peer, mut b_handled) = player();
-    let a = DirectTransport::builder().register(a_mailbox).build();
-    let b = DirectTransport::builder().register(b_mailbox).build();
+    let a = spawned(DirectTransport::builder().register(a_mailbox));
+    let b = spawned(DirectTransport::builder().register(b_mailbox));
     let _ = a_peer.send(RallyClient::new(b.clone()));
     let _ = b_peer.send(RallyClient::new(a.clone()));
 
@@ -257,7 +315,7 @@ async fn requests_are_admitted_one_at_a_time_in_order() {
     const TASKS: u32 = 8;
     const EACH: u32 = 50;
     let overlap = Overlap::default();
-    let transport = DirectTransport::builder().register(overlap.clone()).build();
+    let transport = spawned(DirectTransport::builder().register(overlap.clone()));
 
     let senders: Vec<_> = (0..TASKS)
         .map(|task| {

@@ -88,11 +88,13 @@ As built, `DirectTransport`:
   never boxes it;
 - admits a service's requests one at a time, in arrival order, across all
   clones, as a server does for one connection;
-- spawns a tell's handler onto the current tokio runtime, and runs a call's
-  on the caller's task, so dropping a call cancels it;
+- runs a tell's handler on a driver that `build` returns, as
+  `MultiplexedTransport::with_driver` does, so core spawns nothing; a call's
+  runs on the caller's task, so dropping a call cancels it;
 - turns a panic in a call's dispatcher or handler into
   `CallError::Protocol`, as TCP does;
-- has no going-away signal yet: nothing shuts it down.
+- has no going-away signal yet: the driver completes only once every clone
+  is dropped.
 
 ### 2b. Flat and Fixed
 

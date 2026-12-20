@@ -1,0 +1,683 @@
+//! The TCP transport and server over turmoil's simulated network, where
+//! latency, partitions, crashes and resets are scripted and time is virtual.
+//!
+//! Turmoil's TCP drops what a partition catches rather than retransmitting
+//! it, so a partition that heals is modelled with `hold` and `release`, and
+//! `partition` only stands for a link that never recovers.
+
+use crate::{
+    Server,
+    framing::{read_frame, write_frame},
+    server::{AcceptOnce, Listener, accept_retrying},
+    tcp::{TcpTransport, TcpTransportBuilder, decode_outputs},
+    test_format::Bytes,
+};
+use hegel::TestCase;
+use hegel::generators as gs;
+use rpc_core::{
+    BoxFuture, CarryError, CarryRequest, EncodedTransport, Reply, RpcSource, ServiceDispatcher,
+    ServiceRequest, Shutdown, TransportError, WireResponse,
+    frame::{Batch, CallId, OutputItem, RequestItem},
+};
+use std::{
+    collections::VecDeque,
+    io,
+    net::Ipv4Addr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+use turmoil::{
+    Builder, Sim,
+    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+};
+
+const SERVER: &str = "server";
+const PORT: u16 = 9000;
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// A simulation whose messages each take between `min` and `max` to cross a
+/// link.
+fn sim<'a>(seed: u64, min: Duration, max: Duration) -> Sim<'a> {
+    Builder::new()
+        .rng_seed(seed)
+        .min_message_latency(min)
+        .max_message_latency(max)
+        .simulation_duration(Duration::from_secs(120))
+        .build()
+}
+
+// ── An echo service that records what its handler does ──────────────────────
+
+/// Returns `id` after sleeping for `delay`.
+struct EchoRequest {
+    id: u64,
+    delay: Duration,
+}
+
+fn echo_body(id: u64, delay: Duration) -> Vec<u8> {
+    let delay = u64::try_from(delay.as_millis()).unwrap();
+    [id.to_be_bytes(), delay.to_be_bytes()].concat()
+}
+
+impl ServiceRequest for EchoRequest {
+    const SERVICE: &'static str = "Echo";
+    const METHODS: &'static [&'static str] = &["echo"];
+    type Response = u64;
+
+    fn method_index(&self) -> u32 {
+        0
+    }
+}
+
+impl CarryRequest<Bytes> for EchoRequest {
+    fn write_request(self) -> Result<Vec<u8>, io::Error> {
+        Ok(echo_body(self.id, self.delay))
+    }
+
+    fn read_request(method: u32, body: Vec<u8>) -> Result<Self, CarryError<io::Error>> {
+        if method != 0 {
+            return Err(CarryError::UnknownMethod);
+        }
+        let field = |at: usize| {
+            body.get(at..at + 8)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(CarryError::Format(io::ErrorKind::InvalidData.into()))
+        };
+        Ok(Self {
+            id: field(0)?,
+            delay: ms(field(8)?),
+        })
+    }
+
+    fn write_reply(
+        _method: u32,
+        reply: u64,
+    ) -> Result<Result<Vec<u8>, Vec<u8>>, CarryError<io::Error>> {
+        Ok(Ok(reply.to_be_bytes().to_vec()))
+    }
+
+    fn read_reply(
+        _method: u32,
+        reply: Result<Vec<u8>, Vec<u8>>,
+    ) -> Result<u64, CarryError<io::Error>> {
+        let body = reply.map_err(|_| CarryError::WrongReply)?;
+        let bytes = body.try_into().map_err(|_| CarryError::WrongReply)?;
+        Ok(u64::from_be_bytes(bytes))
+    }
+}
+
+/// The ids of the calls whose handlers started, and of those that finished.
+#[derive(Default)]
+struct Log {
+    started: Mutex<Vec<u64>>,
+    finished: Mutex<Vec<u64>>,
+}
+
+impl Log {
+    fn started(&self, id: u64) -> bool {
+        self.started.lock().unwrap().contains(&id)
+    }
+
+    fn finished(&self, id: u64) -> bool {
+        self.finished.lock().unwrap().contains(&id)
+    }
+}
+
+struct Echo(Arc<Log>);
+
+impl ServiceDispatcher for Echo {
+    type Request = EchoRequest;
+
+    fn dispatch(&self, req: EchoRequest) -> BoxFuture<'_, Reply<EchoRequest>> {
+        let log = Arc::clone(&self.0);
+        let reply: Reply<EchoRequest> = Box::pin(async move {
+            log.started.lock().unwrap().push(req.id);
+            sleep(req.delay).await;
+            log.finished.lock().unwrap().push(req.id);
+            req.id
+        });
+        Box::pin(std::future::ready(reply))
+    }
+}
+
+// ── The server host ──────────────────────────────────────────────────────────
+
+/// What goes wrong with one accept attempt.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The connection was reset before it was accepted.
+    Reset,
+    /// Out of resources: the connection stays queued for the next attempt.
+    Exhausted,
+}
+
+/// A simulated listener that fails accept attempts as scripted, behind the
+/// accept policy of the real `TcpListener`.
+struct SimListener {
+    listener: TcpListener,
+    faults: Arc<Mutex<VecDeque<Fault>>>,
+    queued: Option<TcpStream>,
+}
+
+impl AcceptOnce for SimListener {
+    type Io = TcpStream;
+
+    async fn accept_once(&mut self) -> io::Result<TcpStream> {
+        let stream = match self.queued.take() {
+            Some(stream) => stream,
+            None => self.listener.accept().await?.0,
+        };
+        let fault = self.faults.lock().unwrap().pop_front();
+        match fault {
+            None => Ok(stream),
+            Some(Fault::Reset) => {
+                drop(stream);
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+            Some(Fault::Exhausted) => {
+                self.queued = Some(stream);
+                Err(io::ErrorKind::OutOfMemory.into())
+            }
+        }
+    }
+}
+
+impl Listener for SimListener {
+    type Io = TcpStream;
+
+    fn accept(&mut self) -> impl Future<Output = io::Result<TcpStream>> + Send {
+        accept_retrying(self)
+    }
+}
+
+/// State shared between the server host, across restarts, and the test.
+#[derive(Clone, Default)]
+struct Harness {
+    log: Arc<Log>,
+    shutdown: Shutdown,
+    faults: Arc<Mutex<VecDeque<Fault>>>,
+    /// Set once `serve_listener` has returned `Ok`.
+    served: Arc<AtomicBool>,
+}
+
+impl Harness {
+    fn with_faults(faults: impl IntoIterator<Item = Fault>) -> Self {
+        let harness = Self::default();
+        harness.faults.lock().unwrap().extend(faults);
+        harness
+    }
+
+    fn add_server(&self, sim: &mut Sim<'_>) {
+        let harness = self.clone();
+        sim.host(SERVER, move || {
+            let harness = harness.clone();
+            async move {
+                let listener = SimListener {
+                    listener: TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?,
+                    faults: Arc::clone(&harness.faults),
+                    queued: None,
+                };
+                Server::<Bytes>::new()
+                    .register(Echo(Arc::clone(&harness.log)))
+                    .with_graceful_shutdown(&harness.shutdown)
+                    .serve_listener(listener)
+                    .await?;
+                harness.served.store(true, SeqCst);
+                Ok(())
+            }
+        });
+    }
+}
+
+// ── The client side ──────────────────────────────────────────────────────────
+
+struct SimSource(OwnedReadHalf);
+
+impl RpcSource for SimSource {
+    type Format = Bytes;
+
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+        decode_outputs(read_frame(&mut self.0).await?)
+    }
+}
+
+struct Client {
+    transport: TcpTransport<Bytes>,
+    /// Completes when the connection has closed.
+    driver: JoinHandle<()>,
+}
+
+async fn connect() -> io::Result<Client> {
+    let (read, write) = TcpStream::connect((SERVER, PORT)).await?.into_split();
+    let (transport, driver) = TcpTransportBuilder::default().with_parts(SimSource(read), write);
+    Ok(Client {
+        transport,
+        driver: tokio::spawn(driver),
+    })
+}
+
+/// Calls `Echo`, returning the id the reply carries.
+async fn echo(
+    transport: TcpTransport<Bytes>,
+    id: u64,
+    delay: Duration,
+) -> Result<u64, TransportError> {
+    match transport
+        .call_encoded("Echo", 0, echo_body(id, delay))
+        .await?
+    {
+        WireResponse::Ok(body) => Ok(u64::from_be_bytes(body.try_into().unwrap())),
+        other => panic!("call {id} got {other:?}"),
+    }
+}
+
+fn spawn_echo(
+    transport: &TcpTransport<Bytes>,
+    id: u64,
+    delay: Duration,
+) -> JoinHandle<Result<u64, TransportError>> {
+    tokio::spawn(echo(transport.clone(), id, delay))
+}
+
+/// Waits, in simulated time, until `done` holds.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "gave up waiting for {what}");
+        sleep(ms(1)).await;
+    }
+}
+
+fn assert_closed(result: Result<u64, TransportError>) {
+    assert!(
+        matches!(result, Err(TransportError::ConnectionClosed)),
+        "got {result:?}"
+    );
+}
+
+fn assert_refused(result: Result<u64, TransportError>) {
+    assert!(
+        matches!(result, Err(TransportError::ShuttingDown)),
+        "got {result:?}"
+    );
+}
+
+/// Steps `sim` to the end, running `act` between steps.
+fn run_with(sim: &mut Sim<'_>, mut act: impl FnMut(&mut Sim<'_>)) {
+    while !sim.step().unwrap() {
+        act(sim);
+    }
+}
+
+/// A one-shot request from a client host to the test driving the sim.
+#[derive(Clone, Default)]
+struct Signal {
+    requested: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl Signal {
+    /// Asks the test to act, and waits until it has.
+    async fn request(&self) {
+        self.requested.store(true, SeqCst);
+        eventually("the test to act", || self.done.load(SeqCst)).await;
+    }
+
+    /// Runs `act` once, if it was requested.
+    fn serve(&self, act: impl FnOnce()) {
+        if self.requested.load(SeqCst) && !self.done.load(SeqCst) {
+            act();
+            self.done.store(true, SeqCst);
+        }
+    }
+}
+
+// ── Latency ──────────────────────────────────────────────────────────────────
+
+/// Concurrent calls from several clients, over links with random latency and
+/// handlers finishing in any order, each get their own reply.
+#[hegel::test(test_cases = 30)]
+fn replies_reach_their_callers_under_latency(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let max_latency = ms(tc.draw(gs::integers::<u64>().max_value(100)));
+    let delays = gs::vecs(gs::integers::<u64>().max_value(50))
+        .min_size(1)
+        .max_size(16);
+    let clients = tc.draw(gs::vecs(delays).min_size(1).max_size(3));
+
+    let mut sim = sim(seed, Duration::ZERO, max_latency);
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    for (c, delays) in (0u64..).zip(clients) {
+        sim.client(format!("client{c}"), async move {
+            let client = connect().await?;
+            let calls: Vec<_> = (0u64..)
+                .zip(delays)
+                .map(|(i, delay)| {
+                    let id = (c << 32) | i;
+                    (id, spawn_echo(&client.transport, id, ms(delay)))
+                })
+                .collect();
+            for (id, call) in calls {
+                assert_eq!(call.await??, id);
+            }
+            Ok(())
+        });
+    }
+    sim.run().unwrap();
+}
+
+// ── Partitions ───────────────────────────────────────────────────────────────
+
+/// A partition that heals, as TCP's retransmission would make it, only delays
+/// the calls caught in it, whichever way they were going.
+#[test]
+fn calls_survive_a_partition_that_heals() {
+    let mut sim = sim(1, ms(5), ms(5));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    sim.client("client", async move {
+        let client = connect().await?;
+        let answered = spawn_echo(&client.transport, 1, ms(50));
+        eventually("call 1 to start", || log.started(1)).await;
+        turmoil::hold("client", SERVER);
+        let unsent = spawn_echo(&client.transport, 2, Duration::ZERO);
+
+        sleep(Duration::from_secs(5)).await;
+        assert!(log.finished(1) && !log.started(2));
+        assert!(!answered.is_finished() && !unsent.is_finished());
+
+        turmoil::release("client", SERVER);
+        assert_eq!(answered.await??, 1);
+        assert_eq!(unsent.await??, 2);
+        assert_eq!(echo(client.transport, 3, Duration::ZERO).await?, 3);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// Nothing tells the client that a partitioned connection is gone: the
+/// transport has no keepalive or timeout, so a call waits however long the
+/// partition lasts unless its caller gives up. Once the client sends again
+/// and the server, which restarted meanwhile, resets the connection, the
+/// waiting calls fail with `ConnectionClosed`, as do later ones.
+// Restarted rather than crashed: turmoil delivers nothing to a crashed host,
+// which, like one switched off, never resets anything.
+#[test]
+fn calls_wait_out_a_partition_then_fail_when_the_connection_resets() {
+    let mut sim = sim(2, ms(5), ms(5));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    let bounce = Signal::default();
+    let bounced = bounce.clone();
+    sim.client("client", async move {
+        let client = connect().await?;
+        let mut stranded = spawn_echo(&client.transport, 1, ms(50));
+        eventually("call 1 to start", || log.started(1)).await;
+        turmoil::partition("client", SERVER);
+
+        let waited = timeout(Duration::from_secs(10), &mut stranded).await;
+        assert!(waited.is_err(), "a partition alone ended the call");
+        assert!(log.finished(1), "the reply was lost, not the call");
+
+        bounced.request().await;
+        turmoil::repair("client", SERVER);
+        assert_closed(echo(client.transport.clone(), 2, Duration::ZERO).await);
+        assert_closed(stranded.await?);
+        timeout(Duration::from_secs(1), client.driver).await??;
+        assert_closed(echo(client.transport, 3, Duration::ZERO).await);
+        Ok(())
+    });
+    run_with(&mut sim, |sim| bounce.serve(|| sim.bounce(SERVER)));
+}
+
+// ── Server restarts ──────────────────────────────────────────────────────────
+
+/// When the server restarts, the client sees its connection close: the calls
+/// in flight fail with `ConnectionClosed`, their handlers having been
+/// dropped, and so does every later call on that transport. The transport
+/// does not reconnect, but a new one reaches the restarted server.
+#[test]
+fn server_restart_closes_the_connection_and_a_new_one_works() {
+    let mut sim = sim(3, ms(1), ms(20));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let log = Arc::clone(&harness.log);
+    let bounce = Signal::default();
+    let bounced = bounce.clone();
+    sim.client("client", async move {
+        let client = connect().await?;
+        let calls: Vec<_> = (1..=3)
+            .map(|id| spawn_echo(&client.transport, id, Duration::from_secs(1)))
+            .collect();
+        eventually("every call to start", || (1..=3).all(|id| log.started(id))).await;
+
+        bounced.request().await;
+        for call in calls {
+            assert_closed(call.await?);
+        }
+        timeout(Duration::from_secs(1), client.driver).await??;
+        assert_closed(echo(client.transport, 4, Duration::ZERO).await);
+        assert!((1..=3).all(|id| !log.finished(id)));
+
+        let client = connect().await?;
+        assert_eq!(echo(client.transport, 5, Duration::ZERO).await?, 5);
+        Ok(())
+    });
+    run_with(&mut sim, |sim| bounce.serve(|| sim.bounce(SERVER)));
+}
+
+// ── Graceful shutdown ────────────────────────────────────────────────────────
+
+/// Shutting down during calls over a slow link: the calls the server has read
+/// are answered, one in flight towards it is refused with `ShuttingDown`
+/// unrun, and so is one made after the client hears the server is going
+/// away. The client then closes, and so the server finishes.
+#[test]
+fn shutdown_over_a_slow_link_finishes_calls_and_refuses_new_ones() {
+    let mut sim = sim(4, ms(100), ms(100));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    sim.client("client", async move {
+        let Harness {
+            log,
+            shutdown,
+            served,
+            ..
+        } = harness;
+        let client = connect().await?;
+        let calls: Vec<_> = (1..=4)
+            .map(|id| spawn_echo(&client.transport, id, ms(300)))
+            .collect();
+        eventually("every call to start", || (1..=4).all(|id| log.started(id))).await;
+
+        shutdown.trigger();
+        // Reaches the server after it starts shutting down, and the client
+        // hears it is going away only after sending it.
+        let crossing = spawn_echo(&client.transport, 5, Duration::ZERO);
+        sleep(ms(150)).await;
+        assert_refused(echo(client.transport.clone(), 6, Duration::ZERO).await);
+        assert_refused(crossing.await?);
+
+        for (id, call) in (1..=4).zip(calls) {
+            assert_eq!(call.await??, id);
+        }
+        timeout(Duration::from_secs(1), client.driver).await??;
+        eventually("the server to finish", || served.load(SeqCst)).await;
+        assert!(!log.started(5) && !log.started(6));
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// Whenever shutdown comes, each call either gets its answer, having run, or
+/// fails with `ShuttingDown`, having not, and the server finishes. A call the
+/// server read before the trigger is answered, and one sent after it is
+/// refused.
+#[hegel::test(test_cases = 30)]
+fn shutdown_answers_or_refuses_every_call(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let max_latency = tc.draw(gs::integers::<u64>().min_value(1).max_value(200));
+    let call = gs::tuples!(
+        gs::integers::<u64>().max_value(300),
+        gs::integers::<u64>().max_value(300)
+    );
+    let calls = tc.draw(gs::vecs(call).min_size(1).max_size(12));
+    let trigger_after = tc.draw(gs::integers::<u64>().max_value(300));
+    // Margins for the tick each host's clock may be behind the other's.
+    let read_before = move |start: u64| start + max_latency + 2 <= trigger_after;
+    let sent_after = move |start: u64| start >= trigger_after + 2;
+
+    let mut sim = sim(seed, Duration::ZERO, ms(max_latency));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    sim.client("client", async move {
+        let client = connect().await?;
+        let calls: Vec<_> = (0u64..)
+            .zip(calls)
+            .map(|(id, (start_after, delay))| {
+                let transport = client.transport.clone();
+                let call = tokio::spawn(async move {
+                    sleep(ms(start_after)).await;
+                    echo(transport, id, ms(delay)).await
+                });
+                (id, start_after, call)
+            })
+            .collect();
+        sleep(ms(trigger_after)).await;
+        harness.shutdown.trigger();
+
+        for (id, start_after, call) in calls {
+            match call.await? {
+                Ok(got) => {
+                    assert!(got == id && harness.log.finished(id));
+                    assert!(!sent_after(start_after), "call {id} ran after the trigger");
+                }
+                Err(TransportError::ShuttingDown) => {
+                    assert!(!harness.log.started(id));
+                    assert!(!read_before(start_after), "call {id} was refused");
+                }
+                Err(e) => panic!("call {id} failed: {e:?}"),
+            }
+        }
+        timeout(Duration::from_secs(5), client.driver).await??;
+        eventually("the server to finish", || harness.served.load(SeqCst)).await;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// ── Accepting ────────────────────────────────────────────────────────────────
+
+/// Sends a request for a slow call on a raw connection, sometimes only part
+/// of it, then hangs up without waiting for the reply.
+async fn hang_up_mid_call(whole: bool) -> turmoil::Result {
+    let mut stream = TcpStream::connect((SERVER, PORT)).await?;
+    let request = Batch::of(RequestItem {
+        call: Some(CallId {
+            session: 0,
+            number: 1,
+        }),
+        service: "Echo".into(),
+        method: 0,
+        body: echo_body(u64::MAX, ms(20)),
+    });
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &request.to_bytes()?).await?;
+    if !whole {
+        frame.truncate(frame.len() / 2);
+    }
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &frame).await?;
+    Ok(())
+}
+
+/// Connections reset before they are accepted, accept attempts out of
+/// resources, and clients hanging up mid-call don't stop the server: a client
+/// whose connection was reset sees it close and connects again, every call
+/// is answered, and shutdown still finishes.
+#[hegel::test(test_cases = 30)]
+fn accept_loop_rides_out_resets_and_exhaustion(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let faults = tc.draw(gs::vecs(gs::booleans()).max_size(12));
+    let faults = faults.into_iter().map(|reset| match reset {
+        true => Fault::Reset,
+        false => Fault::Exhausted,
+    });
+    let clients = tc.draw(gs::integers::<u64>().min_value(1).max_value(3));
+    let calls = tc.draw(gs::integers::<u64>().min_value(1).max_value(4));
+    let hang_ups = tc.draw(gs::vecs(gs::booleans()).max_size(3));
+
+    let mut sim = sim(seed, Duration::ZERO, ms(10));
+    let harness = Harness::with_faults(faults);
+    harness.add_server(&mut sim);
+    let done = Arc::new(AtomicUsize::new(0));
+    for c in 0..clients {
+        let done = Arc::clone(&done);
+        sim.client(format!("client{c}"), async move {
+            let mut client = connect().await?;
+            for i in 0..calls {
+                let id = (c << 32) | i;
+                loop {
+                    match echo(client.transport.clone(), id, ms(5)).await {
+                        Ok(got) => break assert_eq!(got, id),
+                        Err(TransportError::ConnectionClosed) => client = connect().await?,
+                        Err(e) => panic!("call {id} failed: {e:?}"),
+                    }
+                }
+            }
+            done.fetch_add(1, SeqCst);
+            Ok(())
+        });
+    }
+    for (r, whole) in hang_ups.into_iter().enumerate() {
+        sim.client(format!("hang-up{r}"), hang_up_mid_call(whole));
+    }
+    sim.client("admin", async move {
+        eventually("every client to finish", || {
+            done.load(SeqCst) == usize::try_from(clients).unwrap()
+        })
+        .await;
+        harness.shutdown.trigger();
+        eventually("the server to finish", || harness.served.load(SeqCst)).await;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// While out of resources the server backs off between accept attempts, 5 ms
+/// doubling, so a connection queued behind three such errors is served 35 ms
+/// late, and the next one is not held up.
+#[test]
+fn accept_backs_off_while_out_of_resources() {
+    let mut sim = sim(5, ms(1), ms(1));
+    let harness = Harness::with_faults([Fault::Exhausted; 3]);
+    harness.add_server(&mut sim);
+    sim.client("client", async move {
+        let start = Instant::now();
+        let client = connect().await?;
+        assert_eq!(echo(client.transport, 1, Duration::ZERO).await?, 1);
+        let late = start.elapsed();
+        assert!(late >= ms(35), "served after {late:?}");
+
+        let start = Instant::now();
+        let client = connect().await?;
+        assert_eq!(echo(client.transport, 2, Duration::ZERO).await?, 2);
+        let prompt = start.elapsed();
+        assert!(prompt < ms(10), "served after {prompt:?}");
+        Ok(())
+    });
+    sim.run().unwrap();
+}

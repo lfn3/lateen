@@ -13,8 +13,8 @@ use std::{
 /// Registered [`ServiceDispatcher`]s, answering requests encoded in format
 /// `F` by service name.
 ///
-/// [`Server`](crate::Server) and [`InMemoryTransport`](crate::InMemoryTransport)
-/// hold one each. Use one directly to serve requests over a channel of your
+/// The TCP `Server` and [`InMemoryTransport`](crate::InMemoryTransport) hold
+/// one each. Use one directly to serve requests over a channel of your
 /// own: pass each request's service name, method index and body to
 /// [`admit`](Self::admit) or [`answer`](Self::answer), and send a call's
 /// [`WireResponse`] back to its caller.

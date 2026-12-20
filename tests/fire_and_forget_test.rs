@@ -458,7 +458,8 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
             run_in_order(InboxClient::new(transport), &ops).await
         }
         Via::Direct => {
-            let transport = DirectTransport::builder().register(mailbox).build();
+            let (transport, driver) = DirectTransport::builder().register(mailbox).build();
+            tokio::spawn(driver);
             within(run_in_order(InboxClient::new(transport), &ops)).await
         }
         Via::Serve => {
