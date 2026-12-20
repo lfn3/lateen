@@ -1339,8 +1339,8 @@ mod tests {
             }
         };
         let client = async {
-            write_hello::<Bytes>(&mut peer).await.unwrap();
-            read_hello::<Bytes>(&mut peer).await.unwrap();
+            write_hello(&mut peer, &Hello::of::<Bytes>()).await.unwrap();
+            read_hello(&mut peer, &Hello::of::<Bytes>()).await.unwrap();
             let empty = Batch::<RequestItem<Vec<u8>>> {
                 origin: None,
                 committed: None,
