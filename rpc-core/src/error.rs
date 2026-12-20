@@ -13,7 +13,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub enum TransportError {
     #[error("IO error")]
     Io(#[from] std::io::Error),
-    /// A request could not be encoded, or a frame would not decode.
+    /// A request could not be encoded, so it was not sent.
     #[error("serialization error")]
     Serialization(#[source] BoxError),
     /// A batch holding the replies to `calls` arrived but would not decode.
@@ -93,8 +93,8 @@ impl From<std::io::Error> for SourceError {
 pub enum CallError<E> {
     /// The underlying transport failed.
     Transport(TransportError),
-    /// The transport's format could not write the argument or read the
-    /// reply.
+    /// The transport's format could not read the reply. One that could not
+    /// write the argument is [`TransportError::Serialization`].
     Serialization(BoxError),
     /// The handler returned `Err(E)`.
     Service(E),

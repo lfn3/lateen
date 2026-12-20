@@ -335,9 +335,7 @@ impl Transport for DirectTransport {
             return Err(self.inner.refusal());
         }
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         // Room is taken before admitting, so an admitted request is queued
         // unless the driver has gone.
         let room = self.inner.room.acquire_arc().await;

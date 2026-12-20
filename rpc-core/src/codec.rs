@@ -18,9 +18,12 @@ use crate::{
 /// Encodes a request's argument as the body of a
 /// [`RequestItem`](crate::frame::RequestItem). Its method's index, for the
 /// item's header, is [`req.method_index()`](crate::ServiceRequest::method_index).
-pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, CallError<!>> {
+///
+/// Fails with [`TransportError::Serialization`] if the format cannot write
+/// the argument.
+pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, TransportError> {
     req.write_request()
-        .map_err(|e| CallError::Serialization(Box::new(e)))
+        .map_err(|e| TransportError::Serialization(Box::new(e)))
 }
 
 /// Decodes the reply to a call of method `method` of `R`'s service.

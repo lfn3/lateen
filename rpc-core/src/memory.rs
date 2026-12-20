@@ -141,9 +141,7 @@ impl<F: Format> Transport for InMemoryTransport<F> {
     /// method, is dropped here too.
     async fn fire_and_forget<R: CarryRequest<F>>(&self, req: R) -> Result<(), TransportError> {
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         self.close_if_triggered().await;
         match self.local.admit_unguarded(R::SERVICE, method, body).await {
             Ok(reply) => {

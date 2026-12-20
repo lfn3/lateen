@@ -242,9 +242,7 @@ impl<T: EncodedTransport> Transport for T {
         req: R,
     ) -> Result<(), TransportError> {
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         self.fire_and_forget_encoded(R::SERVICE, method, body).await
     }
 
