@@ -11,8 +11,8 @@ use crate::{
     format::Bytes,
     frame::{Batch, CallId, OutputItem, RequestItem},
     framing::{read_frame, write_frame},
-    server::{AcceptOnce, Listener, accept_retrying},
-    tcp::{TcpTransport, TcpTransportBuilder, decode_outputs},
+    server::{AcceptOnce, DEFAULT_HEARTBEAT_INTERVAL, Listener, accept_retrying},
+    tcp::{DEFAULT_LIVENESS_TIMEOUT, TcpTransport, TcpTransportBuilder, decode_outputs},
 };
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -303,6 +303,24 @@ fn assert_closed(result: Result<u64, TransportError>) {
     );
 }
 
+fn assert_unresponsive(result: Result<u64, TransportError>) {
+    assert!(
+        matches!(result, Err(TransportError::Unresponsive)),
+        "got {result:?}"
+    );
+}
+
+/// Asserts that a call cut off `waited` ago was given up no later than the
+/// liveness timeout allows, and no sooner than the server's heartbeats could
+/// have stopped.
+fn assert_within_liveness_timeout(waited: Duration) {
+    let earliest = DEFAULT_LIVENESS_TIMEOUT - DEFAULT_HEARTBEAT_INTERVAL;
+    assert!(
+        (earliest..=DEFAULT_LIVENESS_TIMEOUT).contains(&waited),
+        "given up {waited:?} after the cut"
+    );
+}
+
 fn assert_refused(result: Result<u64, TransportError>) {
     assert!(
         matches!(result, Err(TransportError::ShuttingDown)),
@@ -405,40 +423,47 @@ fn calls_survive_a_partition_that_heals() {
     sim.run().unwrap();
 }
 
-/// Nothing tells the client that a partitioned connection is gone: the
-/// transport has no keepalive or timeout, so a call waits however long the
-/// partition lasts unless its caller gives up. Once the client sends again
-/// and the server, which restarted meanwhile, resets the connection, the
-/// waiting calls fail with `ConnectionClosed`, as do later ones.
-// Restarted rather than crashed: turmoil delivers nothing to a crashed host,
-// which, like one switched off, never resets anything.
+/// A call stranded by a partition fails with `Unresponsive` once nothing,
+/// not even a heartbeat, has arrived for the liveness timeout, and later
+/// calls fail with `ConnectionClosed`.
 #[test]
-fn calls_wait_out_a_partition_then_fail_when_the_connection_resets() {
+fn a_partition_fails_calls_within_the_liveness_timeout() {
     let mut sim = sim(2, ms(5), ms(5));
     let harness = Harness::default();
     harness.add_server(&mut sim);
     let log = Arc::clone(&harness.log);
-    let bounce = Signal::default();
-    let bounced = bounce.clone();
     sim.client("client", async move {
         let client = connect().await?;
-        let mut stranded = spawn_echo(&client.transport, 1, ms(50));
+        let stranded = spawn_echo(&client.transport, 1, ms(50));
         eventually("call 1 to start", || log.started(1)).await;
         turmoil::partition("client", SERVER);
+        let cut = Instant::now();
 
-        let waited = timeout(Duration::from_secs(10), &mut stranded).await;
-        assert!(waited.is_err(), "a partition alone ended the call");
+        assert_unresponsive(stranded.await?);
+        assert_within_liveness_timeout(cut.elapsed());
         assert!(log.finished(1), "the reply was lost, not the call");
-
-        bounced.request().await;
-        turmoil::repair("client", SERVER);
-        assert_closed(echo(client.transport.clone(), 2, Duration::ZERO).await);
-        assert_closed(stranded.await?);
         timeout(Duration::from_secs(1), client.driver).await??;
-        assert_closed(echo(client.transport, 3, Duration::ZERO).await);
+        assert_closed(echo(client.transport, 2, Duration::ZERO).await);
         Ok(())
     });
-    run_with(&mut sim, |sim| bounce.serve(|| sim.bounce(SERVER)));
+    sim.run().unwrap();
+}
+
+/// Heartbeats keep a quiet connection open past the liveness timeout,
+/// whether or not a call is waiting.
+#[test]
+fn quiet_connections_outlast_the_liveness_timeout() {
+    let mut sim = sim(4, ms(5), ms(5));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    sim.client("client", async move {
+        let client = connect().await?;
+        let quiet = DEFAULT_LIVENESS_TIMEOUT * 3 / 2;
+        sleep(quiet).await;
+        assert_eq!(echo(client.transport, 1, quiet).await?, 1);
+        Ok(())
+    });
+    sim.run().unwrap();
 }
 
 // ── Server restarts ──────────────────────────────────────────────────────────

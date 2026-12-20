@@ -13,6 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufWriter},
@@ -26,6 +27,10 @@ pub type TcpTransport<F> = MultiplexedTransport<TcpSink<F>>;
 
 /// The default for [`TcpTransportBuilder::send_queue_bytes`].
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// The default for [`TcpTransportBuilder::liveness_timeout`]: three of the
+/// server's default [heartbeat intervals](crate::Server::heartbeat_interval).
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many bytes of queued frames the driver gathers into one write.
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
@@ -159,9 +164,10 @@ impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
     ///
     /// The driver writes requests and reads responses, so calls only make
     /// progress while it is being polled. It completes when the connection
-    /// closes or fails; dropping every clone of the transport, or the server
-    /// shutting down, closes the sending side, after which the server closes
-    /// the connection. As with
+    /// closes or fails, or once nothing has arrived for the
+    /// [liveness timeout](TcpTransportBuilder::liveness_timeout); dropping
+    /// every clone of the transport, or the server shutting down, closes the
+    /// sending side, after which the server closes the connection. As with
     /// [`with_driver`](Self::with_driver), calls fail once the driver has
     /// completed or been dropped.
     ///
@@ -175,6 +181,7 @@ impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
 /// Builds a [`TcpTransport`], from [`TcpTransport::builder`].
 pub struct TcpTransportBuilder<F> {
     send_queue_bytes: usize,
+    liveness_timeout: Option<Duration>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -182,6 +189,7 @@ impl<F> Clone for TcpTransportBuilder<F> {
     fn clone(&self) -> Self {
         Self {
             send_queue_bytes: self.send_queue_bytes,
+            liveness_timeout: self.liveness_timeout,
             format: PhantomData,
         }
     }
@@ -191,6 +199,7 @@ impl<F> fmt::Debug for TcpTransportBuilder<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpTransportBuilder")
             .field("send_queue_bytes", &self.send_queue_bytes)
+            .field("liveness_timeout", &self.liveness_timeout)
             .finish()
     }
 }
@@ -199,6 +208,7 @@ impl<F> Default for TcpTransportBuilder<F> {
     fn default() -> Self {
         Self {
             send_queue_bytes: DEFAULT_SEND_QUEUE_BYTES,
+            liveness_timeout: Some(DEFAULT_LIVENESS_TIMEOUT),
             format: PhantomData,
         }
     }
@@ -211,6 +221,26 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// each request waits for the one before it to be taken for writing.
     pub fn send_queue_bytes(mut self, bytes: usize) -> Self {
         self.send_queue_bytes = bytes;
+        self
+    }
+
+    /// How long the connection may go without anything arriving before it is
+    /// given up as dead, or `None` to wait forever. Defaults to
+    /// [`DEFAULT_LIVENESS_TIMEOUT`].
+    ///
+    /// Without it, nothing notices a server that vanishes without closing the
+    /// connection, as a network partition or a host losing power makes it.
+    /// Once it runs out, the calls waiting fail with
+    /// [`TransportError::Unresponsive`], and later calls with
+    /// [`TransportError::ConnectionClosed`].
+    ///
+    /// The server sends a heartbeat whenever it has sent nothing for its
+    /// [heartbeat interval](crate::Server::heartbeat_interval), so make this
+    /// longer than that interval plus a round trip, and than the time the
+    /// largest reply takes to arrive. With a timeout, the driver needs a
+    /// tokio runtime with its timer enabled.
+    pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.liveness_timeout = timeout;
         self
     }
 
@@ -247,7 +277,7 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::new(write_tx, self.send_queue_bytes);
         let wrote_all = Arc::clone(&sink.wrote_all);
-        let (transport, read) = TcpTransport::with_driver(sink, source);
+        let (transport, read) = TcpTransport::driven(sink, source, self.liveness_timeout);
 
         let driver = async move {
             let write = async {
