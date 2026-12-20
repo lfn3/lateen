@@ -106,4 +106,73 @@ mod tests {
     fn a_value_that_refuses_to_serialize_is_an_error() {
         assert!(Postcard::encode(Unencodable).is_err());
     }
+
+    mod properties {
+        use super::*;
+        use hegel::DefaultGenerator as DeriveGenerator;
+        use hegel::TestCase;
+        use hegel::generators::{self as gs, DefaultGenerator, PrintableGenerator};
+        use serde::de::DeserializeOwned;
+        use std::fmt::Debug;
+
+        #[derive(DeriveGenerator, Serialize, Deserialize, Debug, Clone, PartialEq)]
+        struct Order {
+            id: u64,
+            customer: String,
+            lines: Vec<Line>,
+            note: Option<String>,
+            urgent: bool,
+            status: Status,
+        }
+
+        #[derive(DeriveGenerator, Serialize, Deserialize, Debug, Clone, PartialEq)]
+        struct Line {
+            sku: u32,
+            quantity: i16,
+            code: char,
+        }
+
+        #[derive(DeriveGenerator, Serialize, Deserialize, Debug, Clone, PartialEq)]
+        enum Status {
+            Open,
+            Held(String),
+            Shipped { at: i64, tracking: Vec<u8> },
+        }
+
+        /// Checks that a generated `T` survives a round trip, and that its
+        /// body with bytes appended is refused as [`PostcardError::LeftOver`].
+        fn check<T>(tc: &TestCase)
+        where
+            T: DefaultGenerator + Serialize + DeserializeOwned + Clone + PartialEq + Debug,
+            T::Generator: PrintableGenerator<T>,
+        {
+            let value: T = tc.draw(gs::default::<T>());
+            let body = Postcard::encode(value.clone()).unwrap();
+            assert_eq!(Postcard::decode::<T>(body.clone()).unwrap(), value);
+
+            let extra = tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(16));
+            let n = extra.len();
+            let mut longer = body;
+            longer.extend(extra);
+            match Postcard::decode::<T>(longer) {
+                Err(PostcardError::LeftOver(left)) => assert_eq!(left, n),
+                other => panic!("expected LeftOver({n}), got {other:?}"),
+            }
+        }
+
+        #[hegel::test]
+        fn values_round_trip_and_extra_bytes_are_left_over(tc: TestCase) {
+            // One type per case, so shrinking reports the simplest that fails.
+            match tc.draw(gs::integers::<u8>().max_value(7)) {
+                0 => check::<u8>(&tc),
+                1 => check::<i64>(&tc),
+                2 => check::<u128>(&tc),
+                3 => check::<String>(&tc),
+                4 => check::<Vec<u16>>(&tc),
+                5 => check::<Option<(bool, char)>>(&tc),
+                6 => check::<Status>(&tc),
+                _ => check::<Order>(&tc),
+            }
+        }
+    }
 }
