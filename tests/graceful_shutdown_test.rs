@@ -477,6 +477,39 @@ async fn connections_waiting_to_be_accepted_are_told_the_server_is_going_away() 
     within(s.serve).await.unwrap().unwrap();
 }
 
+/// Even with `Cancel`, clients waiting to be accepted hear the server is
+/// going away, and the calls they sent are refused unrun, rather than being
+/// reset.
+#[tokio::test]
+async fn cancel_tells_queued_connections_the_server_is_going_away() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut streams = Vec::new();
+    for id in 0..2 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        rpc::framing::write_hello(&mut stream, &rpc::hello::Hello::of::<Postcard>())
+            .await
+            .unwrap();
+        write_frame(&mut stream, &run_request(id)).await.unwrap();
+        streams.push(stream);
+    }
+    let stop = Shutdown::new();
+    stop.trigger();
+    let s = serve_on(listener, stop, InFlight::Cancel);
+
+    for (id, stream) in (0..).zip(&mut streams) {
+        rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+            .await
+            .unwrap();
+        read_going_away(stream).await;
+        let refused = read_reply(stream).await;
+        assert_eq!(refused.call.number, id);
+        assert!(matches!(refused.payload, rpc::WireResponse::ShuttingDown));
+    }
+    within(s.serve).await.unwrap().unwrap();
+    assert_eq!(s.state.started.load(SeqCst), 0);
+}
+
 /// Past the grace period, `serve` cancels the handlers still running, and
 /// returns only once they have stopped: here, once a handler that cannot be
 /// interrupted has finished.

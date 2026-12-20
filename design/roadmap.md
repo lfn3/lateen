@@ -246,7 +246,10 @@ As built, the third:
   and `grace_period`, so a server is set up as its clients are, and one
   `InFlight` serves them all. Each connection makes its own deadline once
   the trigger fires, as `grace_period` timed it. `Cancel` still sends
-  `GoingAway` first, as a grace of zero did. A server without a `Shutdown`
+  `GoingAway` first, as a grace of zero did: a connection gets one turn of
+  the runtime's I/O driver before it is dropped, as a zero-length sleep
+  gave it, so one still in its hello, such as one taken from the accept
+  queue, can finish it. A server without a `Shutdown`
   is stopped by dropping `serve`, with `Continue`: it can no longer have a
   grace period without one.
 - `InFlight::until_cancelled` is public, for transports outside core.

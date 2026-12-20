@@ -382,6 +382,11 @@ async fn until_cancelled<T>(
     let deadline = async move {
         triggered.await;
         in_flight.until_cancelled().await;
+        // Tokio wakes a yielded task only once its I/O driver has run, so a
+        // connection whose socket isn't ready yet, as one taken from the
+        // accept queue isn't, can still finish its hello and say it is going
+        // away. `Cancel` would otherwise end in the poll that saw the trigger.
+        tokio::task::yield_now().await;
     };
     let mut connection = pin!(connection);
     tokio::select! {
