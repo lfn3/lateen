@@ -125,6 +125,7 @@ enum Outcome {
     /// `WireResponse::ShuttingDown` answer, which the contract treats alike.
     ShuttingDown,
     ConnectionClosed,
+    Unresponsive,
     SendError,
     Undecodable(Vec<CallId>),
     Other(String),
@@ -144,6 +145,7 @@ fn failure(e: TransportError) -> Outcome {
     match e {
         TransportError::ShuttingDown => Outcome::ShuttingDown,
         TransportError::ConnectionClosed => Outcome::ConnectionClosed,
+        TransportError::Unresponsive => Outcome::Unresponsive,
         TransportError::SendError => Outcome::SendError,
         TransportError::UndecodableResponse { calls, .. } => Outcome::Undecodable(calls),
         other => Outcome::Other(format!("{other:?}")),
@@ -193,8 +195,9 @@ enum Inbound {
     Ignored,
     GoingAway,
     Undecodable(Vec<CallId>),
-    /// A source error other than an undecodable batch: ends the connection.
-    Fail,
+    /// A source error other than an undecodable batch: ends the connection,
+    /// failing the calls waiting with this.
+    Fail(Outcome),
 }
 
 struct Mux {
@@ -295,14 +298,14 @@ impl Mux {
         }
     }
 
-    /// The driver has stopped: every waiting call fails, and nothing queued
-    /// will be read.
-    fn stop(&mut self) {
+    /// The driver has stopped: every waiting call fails with `why`, and
+    /// nothing queued will be read.
+    fn stop(&mut self, why: Outcome) {
         self.driver_running = false;
         self.inbound.clear();
         for op in self.ops.iter_mut().filter(|op| op.waiter) {
             op.waiter = false;
-            op.answer = Some(Outcome::ConnectionClosed);
+            op.answer = Some(why.clone());
         }
     }
 
@@ -416,9 +419,9 @@ impl Mux {
     }
 }
 
-// Weighted so the steps that end the connection (closing the source,
-// dropping the driver, breaking the sink) come late enough for calls and
-// replies to interleave with them first.
+// Weighted so the steps that end the connection (closing the source, the
+// source giving up as unresponsive, dropping the driver, breaking the sink)
+// come late enough for calls and replies to interleave with them first.
 #[hegel::state_machine]
 impl Mux {
     #[rule(weight = 3)]
@@ -520,11 +523,21 @@ impl Mux {
         if tc.draw(gs::booleans()) {
             let err = TransportError::Io(std::io::Error::other("reset"));
             self.source.lock().unwrap().queue.push_back(Err(err));
-            self.inbound.push_back(Inbound::Fail);
+            self.inbound
+                .push_back(Inbound::Fail(Outcome::ConnectionClosed));
         } else {
             self.source.lock().unwrap().closed = true;
             self.source_closed = true;
         }
+        self.step();
+    }
+
+    /// The source gives up on a silent connection.
+    #[rule(weight = 0.3)]
+    fn unresponsive(&mut self, _: TestCase) {
+        let err = TransportError::Unresponsive;
+        self.source.lock().unwrap().queue.push_back(Err(err));
+        self.inbound.push_back(Inbound::Fail(Outcome::Unresponsive));
         self.step();
     }
 
@@ -550,11 +563,11 @@ impl Mux {
                         self.deliver(call, Outcome::Undecodable(calls.clone()));
                     }
                 }
-                Inbound::Fail => self.stop(),
+                Inbound::Fail(why) => self.stop(why),
             }
         }
         if self.driver_running && self.source_closed {
-            self.stop();
+            self.stop(Outcome::ConnectionClosed);
         }
         assert_eq!(self.driver.is_some(), self.driver_running, "driver running");
         self.step();
@@ -564,7 +577,7 @@ impl Mux {
     fn drop_driver(&mut self, _: TestCase) {
         self.driver = None;
         if self.driver_running {
-            self.stop();
+            self.stop(Outcome::ConnectionClosed);
         }
         self.step();
     }
