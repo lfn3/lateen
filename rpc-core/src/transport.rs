@@ -378,26 +378,37 @@ pub(crate) struct Dispatch<B> {
 
 /// How far a [`Dispatch`] has run: reading its request, admitting it, or
 /// running it once admitted.
-#[derive(Default)]
 pub(crate) struct Progress(AtomicU8);
 
-impl Progress {
-    const ADMITTING: u8 = 1;
-    const ADMITTED: u8 = 2;
+/// The stages of a [`Progress`], in the order `run` reaches them.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Stage {
+    Reading = 0,
+    Admitting = 1,
+    Admitted = 2,
+}
 
-    fn set(&self, stage: u8) {
+impl Default for Progress {
+    fn default() -> Self {
+        Self(AtomicU8::new(Stage::Reading as u8))
+    }
+}
+
+impl Progress {
+    fn set(&self, stage: Stage) {
         // Read by whoever polls the dispatch, after a poll returns.
-        self.0.store(stage, Ordering::Relaxed);
+        self.0.store(stage as u8, Ordering::Relaxed);
     }
 
     /// Whether the request has been read.
     pub fn read(&self) -> bool {
-        self.0.load(Ordering::Relaxed) >= Self::ADMITTING
+        self.0.load(Ordering::Relaxed) >= Stage::Admitting as u8
     }
 
     /// Whether the request has been admitted.
     pub fn admitted(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::ADMITTED
+        self.0.load(Ordering::Relaxed) == Stage::Admitted as u8
     }
 }
 
@@ -454,9 +465,9 @@ where
         Ok(req) => req,
         Err(refusal) => return refusal,
     };
-    progress.set(Progress::ADMITTING);
+    progress.set(Stage::Admitting);
     let reply = caught(ServiceDispatcher::dispatch(&*dispatcher, req)).await;
-    progress.set(Progress::ADMITTED);
+    progress.set(Stage::Admitted);
     // Whoever admitted the request takes the rest from here, so the reply
     // first runs where they run it, not as part of admitting.
     handover().await;
