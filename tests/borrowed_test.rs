@@ -157,7 +157,20 @@ async fn exercise_desk<T: Transport<Format = Flat>>(client: DeskClient<T>) {
     let text = String::from("first");
     client.note(&text).fire_and_forget().await.unwrap();
     client.note("second").await.unwrap();
-    assert_eq!(client.notes().await.unwrap(), ["first", "second"]);
+    // A server runs the two concurrently, so the first may still be running.
+    let mut notes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notes = client.notes().await.unwrap();
+            if notes.len() == 2 {
+                break notes;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the fire-and-forget note never ran");
+    notes.sort();
+    assert_eq!(notes, ["first", "second"]);
 }
 
 #[tokio::test]

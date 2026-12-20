@@ -190,8 +190,7 @@ impl<B: Send + 'static> Future for Admit<B> {
         };
         match run.as_mut().poll(cx) {
             Poll::Ready(reply) => Poll::Ready(Box::pin(std::future::ready(reply))),
-            // What is left holds this task's waker until whoever runs it polls
-            // it, which they do as soon as they take it.
+            // `run` pauses once on being admitted, before the reply first runs.
             Poll::Pending if this.progress.admitted() => match this.run.take() {
                 Some(rest) => Poll::Ready(rest),
                 None => Poll::Pending,

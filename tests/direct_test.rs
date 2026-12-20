@@ -39,6 +39,8 @@ pub trait Work {
     async fn run(&self, n: u32);
     async fn echo(&self, text: String) -> Result<String, String>;
     async fn boom(&self) -> u32;
+    /// Reports `n` at once, with no `.await`.
+    fn log(&self, n: u32);
 }
 
 struct Worker {
@@ -62,6 +64,10 @@ impl Work for Worker {
 
     async fn boom(&self) -> u32 {
         panic!("boom")
+    }
+
+    fn log(&self, n: u32) {
+        let _ = self.done.send(n);
     }
 }
 
@@ -104,6 +110,19 @@ async fn fire_and_forget_returns_before_the_handler_runs() {
     let mut ran = [within(done.recv()).await, within(done.recv()).await];
     ran.sort();
     assert_eq!(ran, [Some(1), Some(2)]);
+}
+
+/// Admitting a request doesn't start its handler, even one with no `.await`:
+/// that runs on the driver.
+#[tokio::test]
+async fn fire_and_forget_runs_no_handler_on_the_senders_task() {
+    let (client, _gate, mut done) = worker();
+    within(client.log(7).fire_and_forget()).await.unwrap();
+    assert!(
+        done.try_recv().is_err(),
+        "the handler ran while being admitted"
+    );
+    assert_eq!(within(done.recv()).await, Some(7));
 }
 
 #[tokio::test]

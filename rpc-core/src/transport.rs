@@ -11,6 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
+    task::Poll,
 };
 
 /// A call to one of a service's methods: usually an enum with one variant per
@@ -421,8 +422,27 @@ where
     progress.set(Progress::ADMITTING);
     let reply = caught(ServiceDispatcher::dispatch(&*dispatcher, req)).await;
     progress.set(Progress::ADMITTED);
+    // Whoever admitted the request takes the rest from here, so the reply
+    // first runs where they run it, not as part of admitting.
+    handover().await;
     let resp = caught(reply).await;
     codec::encode_reply::<F, RequestOf<'_, D>>(method, resp)
+}
+
+/// Returns `Pending` once, then `Ready`.
+// It wakes the admitting task, which may never poll again: the wake only
+// keeps `run` from stalling if it is polled without being handed over.
+fn handover() -> impl Future<Output = ()> {
+    let mut handed = false;
+    std::future::poll_fn(move |cx| {
+        if handed {
+            Poll::Ready(())
+        } else {
+            handed = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
 }
 
 /// Runs `future`, dropping it as soon as it finishes or panics.
