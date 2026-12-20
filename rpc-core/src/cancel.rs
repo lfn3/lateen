@@ -1,6 +1,9 @@
 //! Stopping requests in flight when a [`Shutdown`] is triggered.
 
-use crate::{BoxFuture, CallError, Shutdown, Transport, TransportError, transport::CarryRequest};
+use crate::{
+    BoxFuture, CallError, EncodedReply, Shutdown, Transport, TransportError,
+    transport::CarryRequest,
+};
 use std::{
     future::{Future, poll_fn},
     pin::pin,
@@ -65,11 +68,12 @@ impl<T> CancelOn<T> {
 
 impl<T: Transport> Transport for CancelOn<T> {
     type Format = T::Format;
+    type Held = T::Held;
 
     async fn call<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
-    ) -> Result<R::Response, CallError<!>> {
+    ) -> Result<EncodedReply<T::Format, T::Held>, CallError<!>> {
         if self.shutdown.is_triggered() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         }

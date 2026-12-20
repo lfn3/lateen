@@ -49,7 +49,7 @@ fn gated_body(id: u64, admit: Option<u8>, run: Option<u8>) -> Vec<u8> {
 impl<const S: usize> ServiceRequest for GatedRequest<S> {
     const SERVICE: &'static str = SERVICES[S];
     const METHODS: &'static [&'static str] = &["run"];
-    type Response = u64;
+    type Response<'r> = u64;
 
     fn method_index(&self) -> u32 {
         0
@@ -68,10 +68,13 @@ impl<const S: usize> CarryRequest<Bytes> for GatedRequest<S> {
         Ok(Ok(reply.to_be_bytes().to_vec()))
     }
 
-    fn read_reply(
+    fn read_reply<'r>(
         _method: u32,
-        _reply: Result<Vec<u8>, Vec<u8>>,
-    ) -> Result<u64, CarryError<io::Error>> {
+        _reply: Result<&'r [u8], &'r [u8]>,
+    ) -> Result<u64, CarryError<io::Error>>
+    where
+        Self: 'r,
+    {
         unreachable!("the server never reads a reply")
     }
 }

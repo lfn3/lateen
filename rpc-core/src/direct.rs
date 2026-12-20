@@ -1,5 +1,5 @@
 use crate::{
-    BoxFuture, CallError, Direct, Dispatchers, Shutdown, TransportError, codec,
+    Body, BoxFuture, CallError, Direct, Dispatchers, EncodedReply, Shutdown, TransportError, codec,
     local::Local,
     shutdown::InFlight,
     transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
@@ -54,11 +54,11 @@ pub const DEFAULT_QUEUE_LEN: usize = 1024;
 /// let (transport, driver) = DirectTransport::builder().register(Greeter).build();
 /// tokio::spawn(driver);
 ///
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let mut reply = transport
+///     .call(GreeterRequest::Greet("ferris".into()))
+///     .await
+///     .unwrap();
+/// let GreeterResponse::Greet(reply) = reply.read::<GreeterRequest>().unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -313,8 +313,12 @@ async fn drive(
 
 impl Transport for DirectTransport {
     type Format = Direct;
+    type Held = Body<Direct>;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<R: CarryRequest<Direct>>(
+        &self,
+        req: R,
+    ) -> Result<EncodedReply<Direct>, CallError<!>> {
         // `Direct` moves the value into its body, so this costs no encoding.
         if self.inner.is_shutting_down() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
@@ -324,7 +328,7 @@ impl Transport for DirectTransport {
         let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         };
-        codec::decode_reply::<Direct, R>(method, reply.await)
+        EncodedReply::from_wire(method, reply.await)
     }
 
     /// Returns once there is room in the queue and the request is admitted.
@@ -368,8 +372,12 @@ impl Transport for DirectTransport {
 
 impl Transport for WeakDirectTransport {
     type Format = Direct;
+    type Held = Body<Direct>;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<R: CarryRequest<Direct>>(
+        &self,
+        req: R,
+    ) -> Result<EncodedReply<Direct>, CallError<!>> {
         let transport = self
             .upgrade()
             .ok_or(CallError::Transport(TransportError::ConnectionClosed))?;

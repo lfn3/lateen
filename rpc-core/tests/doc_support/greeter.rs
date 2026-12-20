@@ -14,7 +14,7 @@ enum GreeterResponse {
 impl ServiceRequest for GreeterRequest {
     const SERVICE: &'static str = "Greeter";
     const METHODS: &'static [&'static str] = &["greet"];
-    type Response = GreeterResponse;
+    type Response<'r> = GreeterResponse;
 
     fn method_index(&self) -> u32 {
         match self {
@@ -44,12 +44,15 @@ where
         }
     }
 
-    fn read_reply(
+    fn read_reply<'r>(
         method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<GreeterResponse, CarryError<F::Error>> {
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<GreeterResponse, CarryError<F::Error>>
+    where
+        Self: 'r,
+    {
         match (method, reply) {
-            (0, Ok(body)) => F::decode(body)
+            (0, Ok(msg)) => CarryFrom::read(msg)
                 .map(GreeterResponse::Greet)
                 .map_err(CarryError::Format),
             // `greet` cannot fail.
