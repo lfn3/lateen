@@ -1,16 +1,18 @@
 use crate::{
-    WireResponse,
+    InFlight, Shutdown, WireResponse,
     error::TransportError,
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
     hello::Incompatible,
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
 use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 use std::{
     collections::HashMap,
     error::Error,
     fmt,
     hash::{BuildHasher, RandomState},
+    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
@@ -51,6 +53,12 @@ impl<B> Default for Pending<B> {
 }
 
 impl<B> Pending<B> {
+    /// Refuses later requests, and returns whether to close the sink now.
+    fn go_away(&mut self) -> bool {
+        self.going_away = true;
+        self.take_sink_close()
+    }
+
     /// Whether to close the sink now; true at most once.
     fn take_sink_close(&mut self) -> bool {
         let close = self.going_away && self.sending == 0 && !self.sink_closed;
@@ -85,6 +93,9 @@ struct Inner<Si: RpcSink> {
     pending: PendingMap<Body<Si::Format>>,
     session: u64,
     next_call: AtomicU64,
+    // Checked by senders, so a request made after the trigger is refused
+    // even before the driver has seen it.
+    shutdown: Option<Shutdown>,
 }
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
@@ -112,6 +123,40 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
         sink: Si,
         source: So,
     ) -> (Self, impl Future<Output = ()>) {
+        Self::build(sink, source, None)
+    }
+
+    /// As [`with_driver`](Self::with_driver), and shuts the transport down
+    /// when `shutdown` is triggered, whoever still holds it, settling the
+    /// calls waiting for replies as `in_flight` says.
+    ///
+    /// Once it is triggered, later calls and fire-and-forget requests fail
+    /// with [`TransportError::ShuttingDown`] without being sent, and the sink
+    /// is [closed](RpcSink::close) once the calls already sending have sent,
+    /// as when the server goes away. Then:
+    ///
+    /// - [`InFlight::Continue`]: the calls waiting get their replies. The
+    ///   driver completes once the source closes, which a server of this
+    ///   crate does once it has answered every request it read.
+    /// - [`InFlight::Cancel`]: the driver completes at once, failing the
+    ///   calls waiting with [`TransportError::ConnectionClosed`], and drops
+    ///   the source.
+    /// - [`InFlight::Grace`]: as `Continue` until the deadline, then as
+    ///   `Cancel`.
+    pub fn with_shutdown<So: RpcSource<Format = Si::Format>>(
+        sink: Si,
+        source: So,
+        shutdown: Shutdown,
+        in_flight: InFlight,
+    ) -> (Self, impl Future<Output = ()>) {
+        Self::build(sink, source, Some((shutdown, in_flight)))
+    }
+
+    fn build<So: RpcSource<Format = Si::Format>>(
+        sink: Si,
+        source: So,
+        shutdown: Option<(Shutdown, InFlight)>,
+    ) -> (Self, impl Future<Output = ()>) {
         let pending: PendingMap<Body<Si::Format>> = Arc::default();
         let session = new_session();
         let inner = Arc::new(Inner {
@@ -119,6 +164,7 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             pending: Arc::clone(&pending),
             session,
             next_call: AtomicU64::new(1),
+            shutdown: shutdown.as_ref().map(|(shutdown, _)| shutdown.clone()),
         });
         // Weak, so that dropping every transport still drops the sink.
         let sink = Arc::downgrade(&inner);
@@ -127,7 +173,22 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             ended: Ended::Closed,
         };
         let driver = async move {
-            close.ended = read_responses(source, session, &close.pending, &sink).await;
+            let read = read_responses(source, session, &close.pending, &sink);
+            let ended = match shutdown {
+                None => read.await,
+                Some((shutdown, in_flight)) => {
+                    let closing = async {
+                        shutdown.triggered().await;
+                        go_away(&close.pending, &sink);
+                        in_flight.until_cancelled().await;
+                    };
+                    match select(pin!(read), pin!(closing)).await {
+                        Either::Left((ended, _)) => ended,
+                        Either::Right(((), _)) => Ended::Closed,
+                    }
+                }
+            };
+            close.ended = ended;
             drop(close);
         };
         (Self { inner }, driver)
@@ -222,7 +283,7 @@ impl<Si: RpcSink> Inner<Si> {
     /// [`send`](Self::send).
     fn start_sending(&self) -> Result<MutexGuard<'_, Pending<Body<Si::Format>>>, TransportError> {
         let mut pending = lock(&self.pending)?;
-        if pending.going_away {
+        if pending.going_away || self.shutdown.as_ref().is_some_and(Shutdown::is_triggered) {
             return Err(TransportError::ShuttingDown);
         }
         if pending.closed {
@@ -339,8 +400,7 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                     }
                 }
                 OutputItem::Control(ControlItem::GoingAway) => {
-                    guard.going_away = true;
-                    close |= guard.take_sink_close();
+                    close |= guard.go_away();
                 }
                 OutputItem::Reply(_)
                 | OutputItem::Event(_)
@@ -351,6 +411,20 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
         if let Some(inner) = transport.upgrade().filter(|_| close) {
             inner.sink.close();
         }
+    }
+}
+
+/// Refuses later requests, as when the server goes away, closing the sink
+/// if nothing is sending.
+fn go_away<Si: RpcSink>(pending: &Mutex<Pending<Body<Si::Format>>>, transport: &Weak<Inner<Si>>) {
+    // A poisoned lock has stopped the driver, which fails every call anyway.
+    let Ok(mut guard) = lock(pending) else {
+        return;
+    };
+    let close = guard.go_away();
+    drop(guard);
+    if let Some(inner) = transport.upgrade().filter(|_| close) {
+        inner.sink.close();
     }
 }
 
@@ -827,6 +901,155 @@ mod tests {
         );
         assert_eq!(err.source().unwrap().to_string(), "garbled");
         let got = good.await.unwrap();
+        assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
+    }
+
+    struct Shut {
+        t: MultiplexedTransport<GatedSink>,
+        shutdown: Shutdown,
+        driver: tokio::task::JoinHandle<()>,
+        events: Arc<Mutex<Vec<SinkEvent>>>,
+        responses: mpsc::UnboundedSender<Outputs>,
+    }
+
+    /// A transport that shuts down on its own `Shutdown`, over a sink that
+    /// sends at once, with its driver spawned.
+    fn shut(in_flight: InFlight) -> Shut {
+        let (_gate, gate) = tokio::sync::watch::channel(true);
+        let events = Arc::<Mutex<Vec<SinkEvent>>>::default();
+        let (responses, resp_rx) = mpsc::unbounded_channel();
+        let sink = GatedSink {
+            gate,
+            events: Arc::clone(&events),
+        };
+        let shutdown = Shutdown::new();
+        let (t, driver) = MultiplexedTransport::with_shutdown(
+            sink,
+            ChannelSource(resp_rx),
+            shutdown.clone(),
+            in_flight,
+        );
+        let driver = tokio::spawn(driver);
+        Shut {
+            t,
+            shutdown,
+            driver,
+            events,
+            responses,
+        }
+    }
+
+    /// Whether `driver` is still running after a moment.
+    async fn still_running(driver: &mut tokio::task::JoinHandle<()>) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), driver)
+            .await
+            .is_err()
+    }
+
+    fn first_call<Si: RpcSink>(t: &MultiplexedTransport<Si>) -> CallId {
+        CallId {
+            session: t.session(),
+            number: 1,
+        }
+    }
+
+    /// A local shutdown goes away as the server's `GoingAway` does: later
+    /// requests fail unsent, and the sink closes. The calls waiting still get
+    /// their replies, and the driver completes once the source closes.
+    #[tokio::test]
+    async fn continue_lets_waiting_calls_get_their_replies() {
+        let mut s = shut(InFlight::Continue);
+        let waiting = spawn_call(&s.t);
+        until(|| waiter_count(&s.t) == 1).await;
+        s.shutdown.trigger();
+        until(|| s.events.lock().unwrap().contains(&SinkEvent::Closed)).await;
+
+        let err = s.t.call_encoded("Svc", 0, vec![]).await.unwrap_err();
+        assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
+        let err = s.t.fire_and_forget_encoded("Svc", 0, vec![]).await;
+        assert!(
+            matches!(err, Err(TransportError::ShuttingDown)),
+            "got {err:?}"
+        );
+        assert!(still_running(&mut s.driver).await, "a call was dropped");
+
+        let call = first_call(&s.t);
+        s.responses
+            .send(reply(call, WireResponse::Ok(vec![7])))
+            .unwrap();
+        let got = waiting.await.unwrap();
+        assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
+        drop(s.responses);
+        s.driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_fails_waiting_calls_and_completes_the_driver() {
+        let s = shut(InFlight::Cancel);
+        let waiting = spawn_call(&s.t);
+        until(|| waiter_count(&s.t) == 1).await;
+        s.shutdown.trigger();
+
+        let got = waiting.await.unwrap();
+        assert!(
+            matches!(got, Err(TransportError::ConnectionClosed)),
+            "got {got:?}"
+        );
+        // Though the source is still open and the transport still held.
+        tokio::time::timeout(Duration::from_secs(1), s.driver)
+            .await
+            .expect("the driver kept running")
+            .unwrap();
+        let err = s.t.call_encoded("Svc", 0, vec![]).await.unwrap_err();
+        assert!(matches!(err, TransportError::ShuttingDown), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn grace_fails_waiting_calls_at_the_deadline() {
+        let (end, ended) = tokio::sync::watch::channel(false);
+        let in_flight = InFlight::grace(move || {
+            let mut ended = ended.clone();
+            async move {
+                let _ = ended.wait_for(|&ended| ended).await;
+            }
+        });
+        let mut s = shut(in_flight);
+        let waiting = spawn_call(&s.t);
+        until(|| waiter_count(&s.t) == 1).await;
+        s.shutdown.trigger();
+        assert!(
+            still_running(&mut s.driver).await,
+            "cancelled before the deadline"
+        );
+        assert_eq!(waiter_count(&s.t), 1);
+
+        end.send_replace(true);
+        let got = waiting.await.unwrap();
+        assert!(
+            matches!(got, Err(TransportError::ConnectionClosed)),
+            "got {got:?}"
+        );
+        s.driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grace_lets_calls_answered_in_time_finish() {
+        let (_end, ended) = tokio::sync::watch::channel(false);
+        let in_flight = InFlight::grace(move || {
+            let mut ended = ended.clone();
+            async move {
+                let _ = ended.wait_for(|&ended| ended).await;
+            }
+        });
+        let s = shut(in_flight);
+        let waiting = spawn_call(&s.t);
+        until(|| waiter_count(&s.t) == 1).await;
+        s.shutdown.trigger();
+        let call = first_call(&s.t);
+        s.responses
+            .send(reply(call, WireResponse::Ok(vec![7])))
+            .unwrap();
+        let got = waiting.await.unwrap();
         assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
     }
 }

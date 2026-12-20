@@ -32,6 +32,8 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
 | Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
 | `DirectTransport` fixes: a bounded queue whose place is taken before admitting, a bounded drain per poll, `WeakDirectTransport` | #51 |
+| Stage 2c, first part: shutdown for `DirectTransport` and `InMemoryTransport`, `InFlight`, `cancel_on` | #57 |
+| Stage 2c, second part: shutdown for `MultiplexedTransport` and the TCP client | pending |
 | Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | pending |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
@@ -45,7 +47,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
 | Tells that queue rather than run the receiver inline | `DirectTransport` | now |
-| Stopping actors, including ones that hold each other's references | Shutdown for every transport | stage 2c |
+| Stopping actors, including ones that hold each other's references | `DirectBuilder::shutdown`, `InFlight`, `cancel_on` | now |
 | Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
 | Shared-memory and network transports | iceoryx2, Aeron, `Publication`, `Subscription` | stage 3 |
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
@@ -216,6 +218,24 @@ As built, the first:
   the slots and is refused.
 - `Shutdown::is_triggered` reads an atomic, not the trigger's lock, as
   `InMemoryTransport` and `CancelOn` check it on every request.
+
+As built, the second:
+
+- `MultiplexedTransport::with_shutdown` and `TcpTransportBuilder::shutdown`
+  take a `Shutdown` and an `InFlight`. The trigger enters the going-away
+  state, so Continue needs nothing new: the sink closes once nothing is
+  sending, and a server of this crate answers what it read, then closes.
+  Cancel ends the driver, failing the calls waiting with
+  `ConnectionClosed`; for TCP that drops the connection and the requests
+  not yet written.
+- Senders check the trigger themselves, on `DirectTransport` too, so a
+  request made just after it is refused even before the driver has seen
+  it.
+- `InFlight` is `Clone`, with `grace` taking an `Fn`, so a builder that is
+  `Clone`, as the TCP client's is, can hold one, and one mode can serve
+  many connections.
+- `Server` keeps its `grace_period`. Whether it takes an `InFlight` instead
+  is left for the README PR, which documents the two together.
 
 **Open:**
 

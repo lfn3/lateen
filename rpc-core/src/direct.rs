@@ -86,7 +86,8 @@ struct Inner {
     room: Arc<Semaphore>,
     // Fire-and-forget requests admitted and waiting to run on the driver.
     runs: UnboundedSender<Queued>,
-    // Read only once the queue has closed, to say why.
+    // Checked by senders, so a request made after the trigger is refused
+    // even before the driver has seen it.
     shutdown: Option<Shutdown>,
 }
 
@@ -134,13 +135,12 @@ impl DirectBuilder {
     /// holds it, settling the fire-and-forget requests it is running as
     /// `in_flight` says.
     ///
-    /// Once it is triggered, the driver refuses new fire-and-forget requests,
-    /// including those waiting for room, with
-    /// [`TransportError::ShuttingDown`], and takes each service's dispatcher
-    /// away once the admission in progress for it has finished, so new calls
-    /// are refused too. A dispatcher, and the handler it holds, is dropped
-    /// once the requests it is running have finished. Queued requests are run
-    /// or dropped with the running ones.
+    /// Once it is triggered, new requests, and fire-and-forget requests
+    /// waiting for room, are refused with [`TransportError::ShuttingDown`].
+    /// The driver takes each service's dispatcher away once the admission in
+    /// progress for it has finished. A dispatcher, and the handler it holds,
+    /// is dropped once the requests it is running have finished. Queued
+    /// requests are run or dropped with the running ones.
     ///
     /// Calls already admitted run on their callers' tasks, so they are left
     /// to finish or be dropped there. To stop them on shutdown too, use
@@ -202,11 +202,16 @@ impl WeakDirectTransport {
 }
 
 impl Inner {
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.as_ref().is_some_and(Shutdown::is_triggered)
+    }
+
     /// Why a fire-and-forget request found the queue closed.
     fn refusal(&self) -> TransportError {
-        match &self.shutdown {
-            Some(shutdown) if shutdown.is_triggered() => TransportError::ShuttingDown,
-            _ => TransportError::ConnectionClosed,
+        if self.is_shutting_down() {
+            TransportError::ShuttingDown
+        } else {
+            TransportError::ConnectionClosed
         }
     }
 }
@@ -259,11 +264,7 @@ async fn drive(
             }) = closing.take()
         {
             closing_local = Some(close(&inner));
-            match in_flight {
-                InFlight::Continue => {}
-                InFlight::Cancel => cancelled = true,
-                InFlight::Grace(deadline_in) => deadline = Some(deadline_in()),
-            }
+            deadline = Some(in_flight.until_cancelled());
         }
         if let Some(until) = &mut deadline
             && until.poll_unpin(cx).is_ready()
@@ -319,6 +320,9 @@ impl Transport for DirectTransport {
         req: R,
     ) -> Result<EncodedReply<Direct>, CallError<!>> {
         // `Direct` moves the value into its body, so this costs no encoding.
+        if self.inner.is_shutting_down() {
+            return Err(CallError::Transport(TransportError::ShuttingDown));
+        }
         let method = req.method_index();
         let body = codec::encode_request(req)?;
         let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
@@ -331,7 +335,7 @@ impl Transport for DirectTransport {
     /// One the server would drop, to an unknown service or method, is dropped
     /// here too.
     async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
-        if self.inner.runs.is_closed() {
+        if self.inner.runs.is_closed() || self.inner.is_shutting_down() {
             return Err(self.inner.refusal());
         }
         let method = req.method_index();

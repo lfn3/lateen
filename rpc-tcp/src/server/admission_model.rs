@@ -10,7 +10,7 @@
 //!
 //! A child of `server` because `read_requests` is private.
 
-use super::scripted_reader::{End, Script, scripted};
+use super::scripted::{End, Script, scripted};
 use super::*;
 use hegel::TestCase;
 use hegel::generators as gs;
