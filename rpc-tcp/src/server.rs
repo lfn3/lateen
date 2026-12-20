@@ -12,7 +12,7 @@ use rpc_core::{
         Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
         is_heartbeat,
     },
-    transport::{CarryRequest, ServiceDispatcher},
+    transport::{ReadRequest, ServiceDispatcher},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -131,7 +131,7 @@ impl<F: Format> Server<F> {
 
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
-        D::Request: CarryRequest<F>,
+        for<'a> D::Request<'a>: ReadRequest<'a, F>,
     {
         self.dispatchers = self.dispatchers.register(dispatcher);
         self

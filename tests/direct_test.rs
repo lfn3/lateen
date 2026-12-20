@@ -39,6 +39,8 @@ pub trait Work {
     async fn run(&self, n: u32);
     async fn echo(&self, text: String) -> Result<String, String>;
     async fn boom(&self) -> u32;
+    /// Reports `n` at once, with no `.await`.
+    fn log(&self, n: u32);
 }
 
 struct Worker {
@@ -62,6 +64,10 @@ impl Work for Worker {
 
     async fn boom(&self) -> u32 {
         panic!("boom")
+    }
+
+    fn log(&self, n: u32) {
+        let _ = self.done.send(n);
     }
 }
 
@@ -104,6 +110,19 @@ async fn fire_and_forget_returns_before_the_handler_runs() {
     let mut ran = [within(done.recv()).await, within(done.recv()).await];
     ran.sort();
     assert_eq!(ran, [Some(1), Some(2)]);
+}
+
+/// Admitting a request doesn't start its handler, even one with no `.await`:
+/// that runs on the driver.
+#[tokio::test]
+async fn fire_and_forget_runs_no_handler_on_the_senders_task() {
+    let (client, _gate, mut done) = worker();
+    within(client.log(7).fire_and_forget()).await.unwrap();
+    assert!(
+        done.try_recv().is_err(),
+        "the handler ran while being admitted"
+    );
+    assert_eq!(within(done.recv()).await, Some(7));
 }
 
 #[tokio::test]
@@ -192,15 +211,15 @@ pub trait Rally {
 struct Mailbox(mpsc::Sender<(u32, oneshot::Sender<()>)>);
 
 impl ServiceDispatcher for Mailbox {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let RallyRequest::Hit(n) = req;
             let (handled, handled_rx) = oneshot::channel();
             let _ = self.0.send((n, handled)).await;
-            let reply: Reply<RallyRequest> = Box::pin(async move {
+            let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = handled_rx.await;
                 RallyResponse::Hit(())
             });
@@ -288,10 +307,10 @@ struct Overlap {
 }
 
 impl ServiceDispatcher for Overlap {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let now = self.admitting.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
@@ -302,7 +321,8 @@ impl ServiceDispatcher for Overlap {
             let RallyRequest::Hit(n) = req;
             self.order.lock().unwrap().push(n);
             self.admitting.fetch_sub(1, Ordering::SeqCst);
-            let reply: Reply<RallyRequest> = Box::pin(std::future::ready(RallyResponse::Hit(())));
+            let reply: Reply<'_, RallyRequest> =
+                Box::pin(std::future::ready(RallyResponse::Hit(())));
             reply
         })
     }
@@ -374,16 +394,16 @@ struct GatedRally {
 }
 
 impl ServiceDispatcher for GatedRally {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let RallyRequest::Hit(n) = req;
             let _ = self.admitting.send(n);
             let _ = self.gate.clone().wait_for(|&open| open).await;
             let ran = self.ran.clone();
-            let reply: Reply<RallyRequest> = Box::pin(async move {
+            let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = ran.send(n);
                 RallyResponse::Hit(())
             });

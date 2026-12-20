@@ -1,7 +1,7 @@
 use crate::{
     CallError, Dispatchers, Format, TransportError, codec,
     local::Local,
-    transport::{CarryRequest, ServiceDispatcher, Transport},
+    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
 };
 use std::sync::Arc;
 
@@ -60,7 +60,7 @@ impl<F: Format> Default for InMemoryBuilder<F> {
 impl<F: Format> InMemoryBuilder<F> {
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
-        D::Request: CarryRequest<F>,
+        for<'a> D::Request<'a>: ReadRequest<'a, F>,
     {
         self.dispatchers = self.dispatchers.register(dispatcher);
         self

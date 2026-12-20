@@ -15,8 +15,8 @@ use crate::{
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, EncodedTransport, Reply, RpcSource, ServiceDispatcher,
-    ServiceRequest, Shutdown, TransportError, WireResponse,
+    BoxFuture, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, RpcSource,
+    ServiceDispatcher, ServiceRequest, Shutdown, TransportError, WireResponse,
     frame::{Batch, CallId, OutputItem, RequestItem},
 };
 use std::{
@@ -84,22 +84,6 @@ impl CarryRequest<Bytes> for EchoRequest {
         Ok(echo_body(self.id, self.delay))
     }
 
-    fn read_request(method: u32, body: Vec<u8>) -> Result<Self, CarryError<io::Error>> {
-        if method != 0 {
-            return Err(CarryError::UnknownMethod);
-        }
-        let field = |at: usize| {
-            body.get(at..at + 8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(u64::from_be_bytes)
-                .ok_or(CarryError::Format(io::ErrorKind::InvalidData.into()))
-        };
-        Ok(Self {
-            id: field(0)?,
-            delay: ms(field(8)?),
-        })
-    }
-
     fn write_reply(
         _method: u32,
         reply: u64,
@@ -114,6 +98,24 @@ impl CarryRequest<Bytes> for EchoRequest {
         let body = reply.map_err(|_| CarryError::WrongReply)?;
         let bytes = body.try_into().map_err(|_| CarryError::WrongReply)?;
         Ok(u64::from_be_bytes(bytes))
+    }
+}
+
+impl ReadRequest<'_, Bytes> for EchoRequest {
+    fn read_request(method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
+        if method != 0 {
+            return Err(CarryError::UnknownMethod);
+        }
+        let field = |at: usize| {
+            body.get(at..at + 8)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(CarryError::Format(io::ErrorKind::InvalidData.into()))
+        };
+        Ok(Self {
+            id: field(0)?,
+            delay: ms(field(8)?),
+        })
     }
 }
 
@@ -137,11 +139,11 @@ impl Log {
 struct Echo(Arc<Log>);
 
 impl ServiceDispatcher for Echo {
-    type Request = EchoRequest;
+    type Request<'a> = EchoRequest;
 
-    fn dispatch(&self, req: EchoRequest) -> BoxFuture<'_, Reply<EchoRequest>> {
+    fn dispatch<'a>(&'a self, req: EchoRequest) -> BoxFuture<'a, Reply<'a, EchoRequest>> {
         let log = Arc::clone(&self.0);
-        let reply: Reply<EchoRequest> = Box::pin(async move {
+        let reply: Reply<'a, EchoRequest> = Box::pin(async move {
             log.started.lock().unwrap().push(req.id);
             sleep(req.delay).await;
             log.finished.lock().unwrap().push(req.id);

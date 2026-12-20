@@ -382,6 +382,48 @@ impl fmt::Debug for Scratch {
     }
 }
 
+/// The alignment a received message starts at: [`Input`] copies one that
+/// doesn't to memory that does. Borrowed fields aligned to more than this
+/// can only be read from a buffer that happens to be.
+pub const ALIGN: usize = 16;
+
+/// A received message in the flat layout, with the scratch memory reading it
+/// uses: what the `Flat` and `Fixed` formats read values from.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    bytes: &'a [u8],
+    scratch: &'a Scratch,
+}
+
+impl<'a> Input<'a> {
+    /// The message in `bytes`. If they don't start at a multiple of
+    /// [`ALIGN`], they are copied into `scratch` to one that does.
+    pub fn new(bytes: &'a [u8], scratch: &'a Scratch) -> Self {
+        let bytes = if bytes.as_ptr().addr().is_multiple_of(ALIGN) {
+            bytes
+        } else {
+            let room = scratch
+                .0
+                .alloc_slice_fill_copy(bytes.len() + ALIGN - 1, 0u8);
+            let start = room.as_ptr().align_offset(ALIGN);
+            let copy = &mut room[start..start + bytes.len()];
+            copy.copy_from_slice(bytes);
+            &*copy
+        };
+        Self { bytes, scratch }
+    }
+
+    /// The message's bytes.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Reads a `T` that takes the whole message, as [`read_with`] does.
+    pub fn read_with<T: Flat<'a>>(self, limits: ReadLimits) -> Result<T, FlatError> {
+        read_with(self.bytes, self.scratch, limits)
+    }
+}
+
 /// How many bytes `value` takes in the flat layout.
 pub fn measure<'a, T: Flat<'a>>(value: &T) -> Result<usize, FlatError> {
     let mut w = Writer::measuring();
