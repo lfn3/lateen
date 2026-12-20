@@ -170,7 +170,7 @@ impl Shared {
     /// if it is the first answer the call gets.
     fn enqueue(
         &self,
-        batch: Result<Outputs, TransportError>,
+        batch: Result<Outputs, SourceError>,
         answers: impl IntoIterator<Item = (CallId, Outcome)>,
     ) {
         let session = self.transport.session();
@@ -400,7 +400,7 @@ impl ConcurrentMux {
         let answers = calls
             .iter()
             .map(|&call| (call, Outcome::Undecodable(calls.clone())));
-        let err = TransportError::UndecodableResponse {
+        let err = SourceError::UndecodableResponse {
             calls: calls.clone(),
             source: "garbled".into(),
         };

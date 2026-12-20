@@ -10,8 +10,8 @@ use super::{
 use crate::test_format::Bytes;
 use hegel::{TestCase, generators as gs};
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, Dispatchers, InFlight, ReadRequest, Reply,
-    ServiceDispatcher, ServiceRequest, Shutdown,
+    BoxFuture, CarryError, CarryRequest, Dispatchers, InFlight, ReadRequest, ReadRequestError,
+    Reply, ServiceDispatcher, ServiceRequest, Shutdown,
     frame::{Batch, CallId, OutputItem, RequestItem},
     hello::Hello,
 };
@@ -49,7 +49,7 @@ fn gated_body(id: u64, admit: Option<u8>, run: Option<u8>) -> Vec<u8> {
 impl<const S: usize> ServiceRequest for GatedRequest<S> {
     const SERVICE: &'static str = SERVICES[S];
     const METHODS: &'static [&'static str] = &["run"];
-    type Response = u64;
+    type Response<'r> = u64;
 
     fn method_index(&self) -> u32 {
         0
@@ -68,17 +68,20 @@ impl<const S: usize> CarryRequest<Bytes> for GatedRequest<S> {
         Ok(Ok(reply.to_be_bytes().to_vec()))
     }
 
-    fn read_reply(
+    fn read_reply<'r>(
         _method: u32,
-        _reply: Result<Vec<u8>, Vec<u8>>,
-    ) -> Result<u64, CarryError<io::Error>> {
+        _reply: Result<&'r [u8], &'r [u8]>,
+    ) -> Result<u64, CarryError<io::Error>>
+    where
+        Self: 'r,
+    {
         unreachable!("the server never reads a reply")
     }
 }
 
 impl<const S: usize> ReadRequest<'_, Bytes> for GatedRequest<S> {
-    fn read_request(_method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
-        let invalid = || CarryError::Format(io::ErrorKind::InvalidData.into());
+    fn read_request(_method: u32, body: &[u8]) -> Result<Self, ReadRequestError<io::Error>> {
+        let invalid = || ReadRequestError::Format(io::ErrorKind::InvalidData.into());
         let (id, gates) = body.split_first_chunk::<8>().ok_or_else(invalid)?;
         let &[admit, run] = gates else {
             return Err(invalid());

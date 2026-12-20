@@ -3,7 +3,7 @@
 //! `DeserializeOwned`. Depend on `rpc` rather than on this crate: it
 //! re-exports `Postcard` behind its default `serde` feature.
 
-use rpc_core::{CarryFrom, Encodes, Format, FormatId};
+use rpc_core::{CarryFrom, Encodes, Format, FormatId, Holds};
 use serde::{Deserialize, Serialize};
 
 /// Messages encoded with [postcard](https://docs.rs/postcard): compact, and
@@ -43,6 +43,12 @@ impl Format for Postcard {
 
     fn incoming<'a>(body: &'a mut Vec<u8>, (): &'a ()) -> &'a [u8] {
         body
+    }
+}
+
+impl Holds<Postcard> for Vec<u8> {
+    fn incoming<'a>(&'a mut self, scratch: &'a ()) -> &'a [u8] {
+        Postcard::incoming(self, scratch)
     }
 }
 

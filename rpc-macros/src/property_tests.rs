@@ -171,6 +171,10 @@ enum Ret {
     ParenNever,
     Infallible,
     PathInfallible,
+    /// `&str`, borrowed from the reply.
+    BorrowedRef,
+    /// `Result<Order<'_>, Fail>`, borrowed from the reply.
+    BorrowedFallible,
 }
 
 impl Ret {
@@ -184,6 +188,8 @@ impl Ret {
         Self::ParenNever,
         Self::Infallible,
         Self::PathInfallible,
+        Self::BorrowedRef,
+        Self::BorrowedFallible,
     ];
 
     fn tokens(self) -> TokenStream2 {
@@ -197,11 +203,20 @@ impl Ret {
             Self::ParenNever => quote! { -> Result<u32, (!)> },
             Self::Infallible => quote! { -> Result<u32, Infallible> },
             Self::PathInfallible => quote! { -> Result<(), core::convert::Infallible> },
+            Self::BorrowedRef => quote! { -> &str },
+            Self::BorrowedFallible => quote! { -> Result<Order<'_>, Fail> },
         }
     }
 
     fn fallible(self) -> bool {
-        matches!(self, Self::Fallible | Self::QualifiedFallible)
+        matches!(
+            self,
+            Self::Fallible | Self::QualifiedFallible | Self::BorrowedFallible
+        )
+    }
+
+    fn borrows(self) -> bool {
+        matches!(self, Self::BorrowedRef | Self::BorrowedFallible)
     }
 
     /// What the response variant should hold.
@@ -211,6 +226,10 @@ impl Ret {
             Self::Plain | Self::Never | Self::ParenNever | Self::Infallible => quote! { u32 },
             Self::Fallible => quote! { ::std::result::Result<u32, Fail> },
             Self::QualifiedFallible => quote! { ::std::result::Result<String, Fail> },
+            Self::BorrowedRef => quote! { &'__rpc_reply str },
+            Self::BorrowedFallible => {
+                quote! { ::std::result::Result<Order<'__rpc_reply>, Fail> }
+            }
         }
     }
 
@@ -236,6 +255,12 @@ fn draw_specs(tc: &TestCase, kind: Kind) -> Vec<Spec> {
         Kind::Portable => &[Arg::None, Arg::Owned, Arg::BorrowedRef, Arg::BorrowedStruct],
         Kind::Local => &[Arg::None, Arg::Owned],
     };
+    // A local service's results can't borrow.
+    let rets: Vec<Ret> = Ret::ALL
+        .iter()
+        .copied()
+        .filter(|ret| matches!(kind, Kind::Portable) || !ret.borrows())
+        .collect();
     let count = tc.draw(gs::integers::<usize>().max_value(6));
     let mut specs: Vec<Spec> = Vec::new();
     for _ in 0..count {
@@ -254,7 +279,7 @@ fn draw_specs(tc: &TestCase, kind: Kind) -> Vec<Spec> {
             name,
             variant,
             arg: tc.draw(gs::sampled_from(args)),
-            ret: tc.draw(gs::sampled_from(Ret::ALL)),
+            ret: tc.draw(gs::sampled_from(rets.clone())),
             is_async: tc.draw(gs::booleans()),
         });
     }
@@ -376,6 +401,11 @@ impl Expansion<'_> {
             request.generics.params.is_empty(),
             !self.specs.iter().any(|s| s.arg.borrows()),
             "the request enum has a lifetime only when an argument borrows"
+        );
+        assert_eq!(
+            response.generics.params.is_empty(),
+            !self.specs.iter().any(|s| s.ret.borrows()),
+            "the response enum has a lifetime only when a result borrows"
         );
         assert_eq!(request.variants.len(), self.specs.len());
         assert_eq!(response.variants.len(), self.specs.len());
@@ -554,10 +584,6 @@ impl Expansion<'_> {
                 dedup(paths_after(&body, "ShopRequest")),
                 [spec.variant.as_str()]
             );
-            assert_eq!(
-                dedup(paths_after(&body, "ShopResponse")),
-                [spec.variant.as_str()]
-            );
             let ReturnType::Type(_, call) = &f.sig.output else {
                 panic!("client method returns nothing")
             };
@@ -568,9 +594,52 @@ impl Expansion<'_> {
             else {
                 panic!("`Call` has no arguments");
             };
-            let error = args.args.last().unwrap();
-            assert_eq!(squash(error), spec.ret.error(), "{spec:?}");
+            let marker = format!("shop_methods::{}", spec.variant);
+            assert_eq!(squash(args.args.last().unwrap()), marker, "{spec:?}");
+
+            // The marker reads the method's own reply, and fails as it does.
+            let method = self.method_impl(&marker);
+            let reply = impl_fn(method, "reply");
+            let block = &reply.block;
+            let body = flatten(quote! { #block });
+            assert_eq!(
+                dedup(paths_after(&body, "ShopResponse")),
+                [spec.variant.as_str()]
+            );
+            let ImplItem::Type(error) = item_named(method, "Err") else {
+                panic!("`Err` is not a type")
+            };
+            assert_eq!(squash(&error.ty), spec.ret.error(), "{spec:?}");
+
+            // Only a result that borrows nothing can be awaited.
+            let owned = self.file.items.iter().any(|item| {
+                matches!(item, Item::Impl(i)
+                    if i.trait_
+                        .as_ref()
+                        .is_some_and(|(path, _)| last_ident(path) == "OwnedReply")
+                        && squash(&i.self_ty) == marker)
+            });
+            assert_eq!(owned, !spec.ret.borrows(), "{spec:?}");
         }
+    }
+
+    /// The `rpc::Method` impl for `marker`, as `shop_methods::Variant`.
+    fn method_impl(&self, marker: &str) -> &ItemImpl {
+        self.file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Impl(i)
+                    if i.trait_
+                        .as_ref()
+                        .is_some_and(|(path, _)| last_ident(path) == "Method")
+                        && squash(&i.self_ty) == marker =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no `Method` impl for `{marker}`"))
     }
 
     fn check_handler_trait(&self) {

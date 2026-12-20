@@ -1,5 +1,5 @@
 use rpc_core::{
-    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, Reply,
+    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, ReadRequestError, Reply,
     ServiceDispatcher, ServiceRequest,
 };
 
@@ -14,7 +14,7 @@ enum GreeterResponse {
 impl ServiceRequest for GreeterRequest {
     const SERVICE: &'static str = "Greeter";
     const METHODS: &'static [&'static str] = &["greet"];
-    type Response = GreeterResponse;
+    type Response<'r> = GreeterResponse;
 
     fn method_index(&self) -> u32 {
         match self {
@@ -44,12 +44,15 @@ where
         }
     }
 
-    fn read_reply(
+    fn read_reply<'r>(
         method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<GreeterResponse, CarryError<F::Error>> {
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<GreeterResponse, CarryError<F::Error>>
+    where
+        Self: 'r,
+    {
         match (method, reply) {
-            (0, Ok(body)) => F::decode(body)
+            (0, Ok(msg)) => CarryFrom::read(msg)
                 .map(GreeterResponse::Greet)
                 .map_err(CarryError::Format),
             // `greet` cannot fail.
@@ -65,12 +68,12 @@ impl<F: Format> ReadRequest<'_, F> for GreeterRequest
 where
     String: Carry<F>,
 {
-    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, ReadRequestError<F::Error>> {
         match method {
             0 => CarryFrom::read(msg)
                 .map(Self::Greet)
-                .map_err(CarryError::Format),
-            _ => Err(CarryError::UnknownMethod),
+                .map_err(ReadRequestError::Format),
+            _ => Err(ReadRequestError::UnknownMethod),
         }
     }
 }

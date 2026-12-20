@@ -124,3 +124,130 @@
 //!     let _ = NotesClient::new(transport).note("hello");
 //! }
 //! ```
+//!
+//! A reply read in place borrows from its `Received`, so it can't outlive
+//! the guard:
+//!
+//! ```compile_fail,E0505
+//! #[derive(rpc::Flat)]
+//! pub struct Order<'a> {
+//!     pub id: u64,
+//!     pub customer: &'a str,
+//! }
+//!
+//! #[rpc::rpc]
+//! pub trait Book {
+//!     async fn order(&self, id: u64) -> Order<'_>;
+//! }
+//!
+//! async fn customer(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//!     let guard = client.order(1).in_place().await.unwrap();
+//!     let customer = guard.get().customer;
+//!     drop(guard);
+//!     println!("{customer}");
+//! }
+//! ```
+//!
+//! and is read-only:
+//!
+//! ```compile_fail,E0594
+//! #[derive(rpc::Flat)]
+//! pub struct Order<'a> {
+//!     pub id: u64,
+//!     pub customer: &'a str,
+//! }
+//!
+//! #[rpc::rpc]
+//! pub trait Book {
+//!     async fn order(&self, id: u64) -> Order<'_>;
+//! }
+//!
+//! async fn renumber(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//!     let guard = client.order(1).in_place().await.unwrap();
+//!     guard.get().id = 2;
+//! }
+//! ```
+//!
+//! A borrowed reply's lifetime can only shorten, as a `Received` lends it
+//! for less than the reply lives: a type that can't, such as a `Cell` of a
+//! borrow, is refused.
+//!
+//! ```compile_fail
+//! #[rpc::rpc]
+//! pub trait Cells {
+//!     async fn cell(&self) -> std::cell::Cell<&str>;
+//! }
+//! ```
+//!
+//! A `Received` is shared between threads only if its reply can be:
+//!
+//! ```compile_fail,E0277
+//! #[rpc::rpc(local)]
+//! pub trait Counter {
+//!     async fn count(&self) -> std::cell::Cell<u32>;
+//! }
+//!
+//! fn shared<T: Sync>(_: &T) {}
+//!
+//! async fn count(client: CounterClient<rpc::DirectTransport>) {
+//!     let guard = client.count().in_place().await.unwrap();
+//!     shared(&guard);
+//! }
+//! ```
+//!
+//! A borrowed reply is read in place, not awaited, which would copy it out:
+//!
+//! ```compile_fail,E0277
+//! #[derive(rpc::Flat)]
+//! pub struct Order<'a> {
+//!     pub id: u64,
+//!     pub customer: &'a str,
+//! }
+//!
+//! #[rpc::rpc]
+//! pub trait Book {
+//!     async fn order(&self, id: u64) -> Order<'_>;
+//! }
+//!
+//! async fn order(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//!     let _ = client.order(1).await;
+//! }
+//! ```
+//!
+//! A local service's replies are moved to the caller, so they can't borrow:
+//!
+//! ```compile_fail
+//! #[rpc::rpc(local)]
+//! pub trait Notes {
+//!     async fn note(&self) -> &str;
+//! }
+//! ```
+//!
+//! and the `Direct` format can't carry a portable service's borrowed
+//! replies:
+//!
+//! ```compile_fail
+//! #[derive(rpc::Flat)]
+//! pub struct Order<'a> {
+//!     pub id: u64,
+//!     pub customer: &'a str,
+//! }
+//!
+//! #[rpc::rpc]
+//! pub trait Book {
+//!     async fn order(&self, id: u64) -> Order<'_>;
+//! }
+//!
+//! fn order(transport: rpc::DirectTransport) {
+//!     let _ = BookClient::new(transport).order(1).in_place();
+//! }
+//! ```
+//!
+//! A method's error is read owned, so it can't borrow:
+//!
+//! ```compile_fail
+//! #[rpc::rpc]
+//! pub trait Notes {
+//!     async fn note(&self) -> Result<u32, &str>;
+//! }
+//! ```

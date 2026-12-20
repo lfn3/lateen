@@ -69,11 +69,12 @@ impl FormatId {
     }
 }
 
-/// What a side of a connection sends before anything else. See the
-/// [byte layout](crate::frame#byte-layout).
+/// What this side of a connection sends before anything else: a hello of
+/// this [`VERSION`]. See the [byte layout](crate::frame#byte-layout).
+///
+/// What the peer sent is a [`PeerHello`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
-    pub version: u16,
     pub format: String,
     pub byte_order: Option<ByteOrder>,
     /// How long this side goes without sending before it sends a heartbeat,
@@ -96,7 +97,6 @@ impl Hello {
     /// never gives a connection up.
     pub fn of<F: Format>() -> Self {
         Self {
-            version: VERSION,
             format: F::ID.name.to_owned(),
             byte_order: F::ID.byte_order,
             heartbeat_interval: None,
@@ -118,63 +118,14 @@ impl Hello {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let order = match self.byte_order {
-            None => 0,
-            Some(ByteOrder::Little) => 1,
-            Some(ByteOrder::Big) => 2,
-        };
-        let mut bytes = Vec::with_capacity(15 + self.format.len());
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&self.version.to_le_bytes());
-        bytes.push(order);
+        let mut bytes = header(VERSION, self.byte_order, 8 + self.format.len());
         // Only this version's hello has the durations: a peer of another
         // version reads the rest as the format's name, then refuses the
         // version.
-        if self.version == VERSION {
-            bytes.extend_from_slice(&interval_millis(self.heartbeat_interval).to_le_bytes());
-            bytes.extend_from_slice(&timeout_millis(self.liveness_timeout).to_le_bytes());
-        }
+        bytes.extend_from_slice(&interval_millis(self.heartbeat_interval).to_le_bytes());
+        bytes.extend_from_slice(&timeout_millis(self.liveness_timeout).to_le_bytes());
         bytes.extend_from_slice(self.format.as_bytes());
         bytes
-    }
-
-    /// Reads a hello, refusing bytes that aren't one with
-    /// [`Incompatible::NoHello`].
-    ///
-    /// A hello of another version is read as far as every version agrees,
-    /// so that checking it names the version.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Incompatible> {
-        let (magic, rest) = bytes
-            .split_first_chunk::<4>()
-            .ok_or(Incompatible::NoHello)?;
-        let (version, rest) = rest.split_first_chunk::<2>().ok_or(Incompatible::NoHello)?;
-        let (&[order], mut name) = rest.split_first_chunk::<1>().ok_or(Incompatible::NoHello)?;
-        if *magic != MAGIC {
-            return Err(Incompatible::NoHello);
-        }
-        let byte_order = match order {
-            0 => None,
-            1 => Some(ByteOrder::Little),
-            2 => Some(ByteOrder::Big),
-            _ => return Err(Incompatible::NoHello),
-        };
-        let version = u16::from_le_bytes(*version);
-        let (mut heartbeat_interval, mut liveness_timeout) = (None, None);
-        if version == VERSION {
-            let (interval, rest) = name.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
-            let (timeout, rest) = rest.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
-            heartbeat_interval = from_millis(*interval);
-            liveness_timeout = from_millis(*timeout);
-            name = rest;
-        }
-        let format = std::str::from_utf8(name).map_err(|_| Incompatible::NoHello)?;
-        Ok(Self {
-            version,
-            format: format.to_owned(),
-            byte_order,
-            heartbeat_interval,
-            liveness_timeout,
-        })
     }
 
     /// Checks that a peer whose hello is `theirs` can talk to one whose
@@ -185,10 +136,10 @@ impl Hello {
     /// would be given up while both sides are well. Where either is missing
     /// there is nothing to check. Both sides of a connection come to the same
     /// verdict.
-    pub fn check(&self, theirs: &Self) -> Result<(), Incompatible> {
-        if theirs.version != self.version {
+    pub fn check(&self, theirs: &PeerHello) -> Result<(), Incompatible> {
+        if theirs.version != VERSION {
             return Err(Incompatible::Version {
-                ours: self.version,
+                ours: VERSION,
                 theirs: theirs.version,
             });
         }
@@ -220,8 +171,94 @@ impl Hello {
 
     /// Reads the hello in `bytes` and checks it against this one.
     pub fn check_bytes(&self, bytes: &[u8]) -> Result<(), Incompatible> {
-        self.check(&Self::from_bytes(bytes)?)
+        self.check(&PeerHello::from_bytes(bytes)?)
     }
+}
+
+/// The hello a peer sent, of whatever version: read it with
+/// [`PeerHello::from_bytes`] and check it with [`Hello::check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerHello {
+    pub version: u16,
+    pub format: String,
+    pub byte_order: Option<ByteOrder>,
+    /// How long the peer goes without sending before it sends a heartbeat,
+    /// if it sends them, in whole milliseconds. None in a hello of another
+    /// version.
+    pub heartbeat_interval: Option<Duration>,
+    /// How long the peer waits for something to arrive before giving the
+    /// connection up, if it ever does, in whole milliseconds. None in a hello
+    /// of another version.
+    pub liveness_timeout: Option<Duration>,
+}
+
+impl PeerHello {
+    /// Reads a hello, refusing bytes that aren't one with
+    /// [`Incompatible::NoHello`].
+    ///
+    /// A hello of another version is read as far as every version agrees,
+    /// so that checking it names the version.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Incompatible> {
+        let (magic, rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(Incompatible::NoHello)?;
+        let (version, rest) = rest.split_first_chunk::<2>().ok_or(Incompatible::NoHello)?;
+        let (&[order], mut name) = rest.split_first_chunk::<1>().ok_or(Incompatible::NoHello)?;
+        if *magic != MAGIC {
+            return Err(Incompatible::NoHello);
+        }
+        let byte_order = match order {
+            0 => None,
+            1 => Some(ByteOrder::Little),
+            2 => Some(ByteOrder::Big),
+            _ => return Err(Incompatible::NoHello),
+        };
+        let version = u16::from_le_bytes(*version);
+        let (mut heartbeat_interval, mut liveness_timeout) = (None, None);
+        if version == VERSION {
+            let (interval, rest) = name.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
+            let (timeout, rest) = rest.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
+            heartbeat_interval = from_millis(u32::from_le_bytes(*interval));
+            liveness_timeout = from_millis(u32::from_le_bytes(*timeout));
+            name = rest;
+        }
+        let format = std::str::from_utf8(name).map_err(|_| Incompatible::NoHello)?;
+        Ok(Self {
+            version,
+            format: format.to_owned(),
+            byte_order,
+            heartbeat_interval,
+            liveness_timeout,
+        })
+    }
+}
+
+/// This side's hello as the peer reads it: its durations in whole
+/// milliseconds.
+impl From<Hello> for PeerHello {
+    fn from(hello: Hello) -> Self {
+        Self {
+            version: VERSION,
+            format: hello.format,
+            byte_order: hello.byte_order,
+            heartbeat_interval: from_millis(interval_millis(hello.heartbeat_interval)),
+            liveness_timeout: from_millis(timeout_millis(hello.liveness_timeout)),
+        }
+    }
+}
+
+// What every version's hello starts with, with room for `rest` more bytes.
+fn header(version: u16, byte_order: Option<ByteOrder>, rest: usize) -> Vec<u8> {
+    let order = match byte_order {
+        None => 0,
+        Some(ByteOrder::Little) => 1,
+        Some(ByteOrder::Big) => 2,
+    };
+    let mut bytes = Vec::with_capacity(7 + rest);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.push(order);
+    bytes
 }
 
 // Comparing what the wire carries, not the durations themselves, gives both
@@ -250,14 +287,14 @@ fn saturate(millis: u128) -> u32 {
     u32::try_from(millis).unwrap_or(u32::MAX)
 }
 
-fn from_millis(bytes: [u8; 4]) -> Option<Duration> {
-    match u32::from_le_bytes(bytes) {
+fn from_millis(millis: u32) -> Option<Duration> {
+    match millis {
         0 => None,
         millis => Some(Duration::from_millis(millis.into())),
     }
 }
 
-/// Why a peer's [`Hello`] was refused.
+/// Why a [`PeerHello`] was refused.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum Incompatible {
@@ -326,6 +363,22 @@ mod tests {
             .map(|ms| Duration::from_millis(ms.into()))
     }
 
+    /// What a peer whose hello is `hello`, of any version, sends.
+    fn sent(hello: &PeerHello) -> Vec<u8> {
+        if hello.version == VERSION {
+            let ours = Hello {
+                format: hello.format.clone(),
+                byte_order: hello.byte_order,
+                heartbeat_interval: hello.heartbeat_interval,
+                liveness_timeout: hello.liveness_timeout,
+            };
+            return ours.to_bytes();
+        }
+        let mut bytes = header(hello.version, hello.byte_order, hello.format.len());
+        bytes.extend_from_slice(hello.format.as_bytes());
+        bytes
+    }
+
     #[hegel::test]
     fn hellos_round_trip(tc: TestCase) {
         let version = tc.draw(gs::integers::<u16>());
@@ -335,7 +388,7 @@ mod tests {
         } else {
             (None, None)
         };
-        let hello = Hello {
+        let hello = PeerHello {
             version,
             format: tc.draw(gs::text()),
             byte_order: tc.draw(gs::sampled_from(vec![
@@ -346,7 +399,7 @@ mod tests {
             heartbeat_interval,
             liveness_timeout,
         };
-        assert_eq!(Hello::from_bytes(&hello.to_bytes()), Ok(hello));
+        assert_eq!(PeerHello::from_bytes(&sent(&hello)), Ok(hello));
     }
 
     #[test]
@@ -369,8 +422,8 @@ mod tests {
     #[hegel::test]
     fn anything_but_a_hello_is_refused(tc: TestCase) {
         let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(64));
-        if let Ok(hello) = Hello::from_bytes(&bytes) {
-            assert_eq!(hello.to_bytes(), bytes);
+        if let Ok(hello) = PeerHello::from_bytes(&bytes) {
+            assert_eq!(sent(&hello), bytes);
         }
         for bytes in [
             &b"RPC"[..],
@@ -380,7 +433,7 @@ mod tests {
             // Too short for this version's durations.
             b"RPC\0\x02\x00\x01flat",
         ] {
-            assert_eq!(Hello::from_bytes(bytes), Err(Incompatible::NoHello));
+            assert_eq!(PeerHello::from_bytes(bytes), Err(Incompatible::NoHello));
         }
     }
 
@@ -388,7 +441,7 @@ mod tests {
     /// its version.
     #[test]
     fn a_hello_of_version_one_names_its_version() {
-        let theirs = Hello::from_bytes(b"RPC\0\x01\x00\x02flat").unwrap();
+        let theirs = PeerHello::from_bytes(b"RPC\0\x01\x00\x02flat").unwrap();
         assert_eq!(
             Hello::of::<Flat>().check(&theirs),
             Err(Incompatible::Version {
@@ -403,17 +456,20 @@ mod tests {
     fn flat_and_fixed_share_an_identity() {
         assert_eq!(<Flat as Format>::ID, <Fixed as Format>::ID);
         assert_eq!(<Flat>::ID.byte_order, Some(ByteOrder::NATIVE));
-        Hello::of::<Flat>().check(&Hello::of::<Fixed>()).unwrap();
+        Hello::of::<Flat>()
+            .check(&Hello::of::<Fixed>().into())
+            .unwrap();
     }
 
     #[test]
     fn each_difference_is_named() {
         let ours = Hello::of::<Flat>();
-        let refused = |theirs: Hello| ours.check(&theirs).unwrap_err();
+        let same = PeerHello::from(ours.clone());
+        let refused = |theirs: PeerHello| ours.check(&theirs).unwrap_err();
         assert_eq!(
-            refused(Hello {
+            refused(PeerHello {
                 version: 3,
-                ..ours.clone()
+                ..same.clone()
             }),
             Incompatible::Version {
                 ours: VERSION,
@@ -421,16 +477,16 @@ mod tests {
             }
         );
         assert!(matches!(
-            refused(Hello {
+            refused(PeerHello {
                 format: "postcard".into(),
                 byte_order: None,
-                ..ours.clone()
+                ..same.clone()
             }),
             Incompatible::Format { .. }
         ));
-        let swapped = refused(Hello {
+        let swapped = refused(PeerHello {
             byte_order: Some(other(ByteOrder::NATIVE)),
-            ..ours.clone()
+            ..same.clone()
         });
         assert_eq!(
             swapped.to_string(),
@@ -455,7 +511,7 @@ mod tests {
         let a = Hello::of::<Flat>().with_liveness(duration(), duration());
         let b = Hello::of::<Flat>().with_liveness(duration(), duration());
 
-        let wire = |hello: &Hello| Hello::from_bytes(&hello.to_bytes()).unwrap();
+        let wire = |hello: &Hello| PeerHello::from_bytes(&hello.to_bytes()).unwrap();
         let fits = |interval: Option<Duration>, timeout: Option<Duration>| match (
             interval_millis(interval),
             timeout_millis(timeout),
@@ -504,16 +560,16 @@ mod tests {
                 Some(Duration::from_millis(timeout)),
             )
         };
-        side(10, 30).check(&side(10, 30)).unwrap();
+        side(10, 30).check(&side(10, 30).into()).unwrap();
         assert_eq!(
-            side(10, 30).check(&side(30, 60)),
+            side(10, 30).check(&side(30, 60).into()),
             Err(Incompatible::HeartbeatTooSlow {
                 interval: Duration::from_millis(30),
                 timeout: Duration::from_millis(30),
             })
         );
         assert_eq!(
-            side(30, 60).check(&side(10, 30)),
+            side(30, 60).check(&side(10, 30).into()),
             Err(Incompatible::TimeoutTooShort {
                 interval: Duration::from_millis(30),
                 timeout: Duration::from_millis(30),

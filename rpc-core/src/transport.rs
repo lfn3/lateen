@@ -1,8 +1,9 @@
 use crate::{
-    BoxFuture, CallError, CancelOn, Format, Shutdown, WireResponse, codec,
+    BoxFuture, CallError, CancelOn, EncodedReply, Format, Shutdown, WireResponse, codec,
     dispatch::CatchUnwind,
-    error::TransportError,
+    error::{SourceError, TransportError},
     frame::{Batch, OutputItem, RequestItem},
+    reply::ReadReply,
 };
 use std::{
     future::Future,
@@ -30,11 +31,11 @@ use std::{
 /// # #[tokio::main]
 /// # async fn main() {
 /// let transport = InMemoryTransport::<Direct>::builder().register(Greeter).build();
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let mut reply = transport
+///     .call(GreeterRequest::Greet("ferris".into()))
+///     .await
+///     .unwrap();
+/// let GreeterResponse::Greet(reply) = reply.read::<GreeterRequest>().unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -46,8 +47,11 @@ pub trait ServiceRequest: Sized + Send {
     /// this list.
     const METHODS: &'static [&'static str];
 
-    /// The service's reply to any of its requests.
-    type Response: 'static;
+    /// The service's reply to any of its requests. It may borrow, for `'r`,
+    /// from the frame it is read from, or on the server from the handler and
+    /// the request; one that borrows nothing is the same type for every
+    /// `'r`: `type Response<'r> = GreeterResponse;`.
+    type Response<'r>;
 
     /// The index in [`METHODS`](Self::METHODS) of the method this request
     /// calls.
@@ -89,15 +93,24 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
     #[allow(clippy::type_complexity)]
     fn write_reply(
         method: u32,
-        reply: Self::Response,
+        reply: Self::Response<'_>,
     ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>>;
 
-    /// Reads the reply to method `method`, as [`write_reply`](Self::write_reply)
-    /// wrote it.
-    fn read_reply(
+    /// Reads the reply to method `method` from `reply`, as
+    /// [`write_reply`](Self::write_reply) wrote it. It may borrow from the
+    /// message for `'r`.
+    ///
+    /// Write the `where` clause in an implementation too: it holds for any
+    /// request that borrows nothing.
+    // The bound makes `'r` early-bound, as it already is in the trait, where
+    // it appears only in projections, so implementations can name it.
+    #[allow(clippy::type_complexity)]
+    fn read_reply<'r>(
         method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<Self::Response, CarryError<F::Error>>;
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<Self::Response<'r>, CarryError<F::Error>>
+    where
+        Self: 'r;
 }
 
 /// How a service's requests are read from messages in format `F` borrowed
@@ -107,11 +120,20 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
 /// A request that borrows nothing implements this for every `'a`.
 pub trait ReadRequest<'a, F: Format>: CarryRequest<F> {
     /// Reads the argument of method `method` from `msg`.
-    fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, CarryError<F::Error>>;
+    fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, ReadRequestError<F::Error>>;
 }
 
-/// Why a [`CarryRequest`] or [`ReadRequest`] could not write or read a
-/// message.
+/// Why a [`ReadRequest`] could not read a request.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReadRequestError<E> {
+    /// The service has no method with that index.
+    UnknownMethod,
+    /// The format could not read the argument.
+    Format(E),
+}
+
+/// Why a [`CarryRequest`] could not write or read a reply.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CarryError<E> {
@@ -189,8 +211,9 @@ impl<R: ServiceRequest> Request for Tell<R> {
 /// "Wrapping a transport" section shows a wrapper written once for every
 /// request.
 pub trait Transport<R>: Clone + Send + Sync + 'static {
-    /// What a request gets back: the service's reply to a [`ServiceRequest`],
-    /// or `()` for a [`Tell`].
+    /// What a request gets back: for a [`ServiceRequest`], the reply, which
+    /// [`ReadReply`] reads as `R`'s response, such as an
+    /// [`EncodedReply`] that holds its body; `()` for a [`Tell`].
     type Response;
 
     /// Why a request failed: [`CallError<!>`] for a [`ServiceRequest`], which
@@ -219,12 +242,12 @@ pub trait Flush: Clone + Send + Sync + 'static {
 ///
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
-/// use rpc_core::{CallError, Calls, Transport};
+/// use rpc_core::{CallError, Calls, ReadReply, Transport};
 ///
 /// async fn greet<T: Calls<GreeterRequest>>(transport: &T) -> Result<String, CallError<!>> {
-///     let GreeterResponse::Greet(reply) =
-///         transport.call(GreeterRequest::Greet("ferris".into())).await?;
-///     Ok(reply)
+///     let mut reply = transport.call(GreeterRequest::Greet("ferris".into())).await?;
+///     let GreeterResponse::Greet(greeting) = reply.read()?;
+///     Ok(greeting)
 /// }
 /// # fn main() {}
 /// ```
@@ -234,14 +257,14 @@ pub trait Flush: Clone + Send + Sync + 'static {
     note = "a transport for `{R}` implements `Transport<{R}>`, `Transport<Tell<{R}>>` and `Flush`; a wrapper must forward all three"
 )]
 pub trait Calls<R: ServiceRequest>:
-    Transport<R, Response = R::Response, Error = CallError<!>>
+    Transport<R, Response: ReadReply<R>, Error = CallError<!>>
     + Transport<Tell<R>, Response = (), Error = TransportError>
     + Flush
 {
 }
 
 impl<T, R: ServiceRequest> Calls<R> for T where
-    T: Transport<R, Response = R::Response, Error = CallError<!>>
+    T: Transport<R, Response: ReadReply<R>, Error = CallError<!>>
         + Transport<Tell<R>, Response = (), Error = TransportError>
         + Flush
 {
@@ -267,12 +290,13 @@ pub type Body<F> = <F as Format>::Body;
 /// replies still encoded.
 ///
 /// Every `EncodedTransport` is a [`Transport`] for each request its format
-/// carries, and for that request's [`Tell`]: it encodes each request's
-/// argument with [`codec::encode_request`] and sends it with
+/// carries, and for that request's [`Tell`], and is [`Flush`]: it encodes
+/// each request's argument with [`codec::encode_request`] and sends it with
 /// [`call_encoded`](Self::call_encoded) or
-/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
-/// call's reply with [`codec::decode_reply`]. Implement this, rather than
-/// `Transport`, to wrap a transport whose requests go over the wire, such as
+/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), returning a
+/// call's reply as an [`EncodedReply`] that holds its body. Implement this,
+/// rather than `Transport`, to wrap a transport whose requests go over the
+/// wire, such as
 /// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
 /// send the same body more than once, which it cannot do with a request it
 /// was given by value.
@@ -312,14 +336,14 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
 }
 
 impl<T: EncodedTransport, R: CarryRequest<T::Format>> Transport<R> for T {
-    type Response = R::Response;
+    type Response = EncodedReply<T::Format>;
     type Error = CallError<!>;
 
-    async fn call(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call(&self, req: R) -> Result<EncodedReply<T::Format>, CallError<!>> {
         let method = req.method_index();
         let body = codec::encode_request(req)?;
         let wire = self.call_encoded(R::SERVICE, method, body).await?;
-        codec::decode_reply::<T::Format, R>(method, wire)
+        EncodedReply::from_wire(method, wire)
     }
 }
 
@@ -330,9 +354,7 @@ impl<T: EncodedTransport, R: CarryRequest<T::Format>> Transport<Tell<R>> for T {
 
     async fn call(&self, Tell(req): Tell<R>) -> Result<(), TransportError> {
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         self.fire_and_forget_encoded(R::SERVICE, method, body).await
     }
 }
@@ -383,17 +405,17 @@ pub trait RpcSink: Send + Sync + 'static {
 /// call at a time, so no external synchronization is needed.
 ///
 /// For a batch that arrived whole but would not decode, return
-/// [`TransportError::UndecodableResponse`] with the call ids that can still be
+/// [`SourceError::UndecodableResponse`] with the call ids that can still be
 /// read: only those calls fail. Any other error ends the connection. To end
 /// it because nothing has arrived for too long, return
-/// [`TransportError::Unresponsive`], which the calls waiting are given.
+/// [`SourceError::Unresponsive`].
 pub trait RpcSource: Send + 'static {
     /// The format of the bodies this source receives.
     type Format: Format;
 
     fn recv(
         &mut self,
-    ) -> impl Future<Output = Result<Batch<OutputItem<Body<Self::Format>>>, TransportError>> + Send + '_;
+    ) -> impl Future<Output = Result<Batch<OutputItem<Body<Self::Format>>>, SourceError>> + Send + '_;
 }
 
 /// Answers the requests of one service.
@@ -429,12 +451,12 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     ) -> BoxFuture<'a, Reply<'a, Self::Request<'a>>>;
 }
 
-/// The reply type of request `R`.
-pub type Response<R> = <R as ServiceRequest>::Response;
+/// The reply type of request `R`, borrowing for `'r`.
+pub type Response<'r, R> = <R as ServiceRequest>::Response<'r>;
 
-/// Runs request `R` to completion, producing its reply. It may borrow for
-/// `'a`, as the request may.
-pub type Reply<'a, R> = BoxFuture<'a, Response<R>>;
+/// Runs request `R` to completion, producing its reply. Both may borrow for
+/// `'a`: the reply may borrow the handler and the request.
+pub type Reply<'a, R> = BoxFuture<'a, Response<'a, R>>;
 
 /// The request of dispatcher `D` that borrows for `'a`.
 pub(crate) type RequestOf<'a, D> = <D as ServiceDispatcher>::Request<'a>;
@@ -451,26 +473,37 @@ pub(crate) struct Dispatch<B> {
 
 /// How far a [`Dispatch`] has run: reading its request, admitting it, or
 /// running it once admitted.
-#[derive(Default)]
 pub(crate) struct Progress(AtomicU8);
 
-impl Progress {
-    const ADMITTING: u8 = 1;
-    const ADMITTED: u8 = 2;
+/// The stages of a [`Progress`], in the order `run` reaches them.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Stage {
+    Reading = 0,
+    Admitting = 1,
+    Admitted = 2,
+}
 
-    fn set(&self, stage: u8) {
+impl Default for Progress {
+    fn default() -> Self {
+        Self(AtomicU8::new(Stage::Reading as u8))
+    }
+}
+
+impl Progress {
+    fn set(&self, stage: Stage) {
         // Read by whoever polls the dispatch, after a poll returns.
-        self.0.store(stage, Ordering::Relaxed);
+        self.0.store(stage as u8, Ordering::Relaxed);
     }
 
     /// Whether the request has been read.
     pub fn read(&self) -> bool {
-        self.0.load(Ordering::Relaxed) >= Self::ADMITTING
+        self.0.load(Ordering::Relaxed) >= Stage::Admitting as u8
     }
 
     /// Whether the request has been admitted.
     pub fn admitted(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::ADMITTED
+        self.0.load(Ordering::Relaxed) == Stage::Admitted as u8
     }
 }
 
@@ -527,9 +560,9 @@ where
         Ok(req) => req,
         Err(refusal) => return refusal,
     };
-    progress.set(Progress::ADMITTING);
+    progress.set(Stage::Admitting);
     let reply = caught(ServiceDispatcher::dispatch(&*dispatcher, req)).await;
-    progress.set(Progress::ADMITTED);
+    progress.set(Stage::Admitted);
     // Whoever admitted the request takes the rest from here, so the reply
     // first runs where they run it, not as part of admitting.
     handover().await;

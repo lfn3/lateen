@@ -118,8 +118,8 @@ pub async fn write_hello(writer: &mut (impl AsyncWrite + Unpin), ours: &Hello) -
     writer.flush().await
 }
 
-/// Reads the peer's [`Hello`] frame and [checks](Hello::check) it against
-/// `ours`.
+/// Reads the peer's [`PeerHello`](rpc_core::hello::PeerHello) frame and
+/// [checks](Hello::check) it against `ours`.
 ///
 /// Fails with [`TransportError::Incompatible`] if it doesn't match, and with
 /// [`TransportError::ConnectionClosed`] if the peer closes first.
@@ -142,8 +142,9 @@ pub async fn read_hello(
 }
 
 /// The peer check over a byte stream: sends `ours`, then reads the peer's
-/// [`Hello`] and checks it, as [`read_hello`] does. Each side of a
-/// connection greets the other before sending anything else.
+/// [`PeerHello`](rpc_core::hello::PeerHello) and checks it, as
+/// [`read_hello`] does. Each side of a connection greets the other before
+/// sending anything else.
 pub async fn greet(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),

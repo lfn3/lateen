@@ -1,5 +1,5 @@
 use crate::{
-    BoxFuture, CallError, Direct, Dispatchers, Shutdown, TransportError, codec,
+    BoxFuture, CallError, Direct, Dispatchers, EncodedReply, Shutdown, TransportError, codec,
     local::Local,
     shutdown::InFlight,
     transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
@@ -54,11 +54,11 @@ pub const DEFAULT_QUEUE_LEN: usize = 1024;
 /// let (transport, driver) = DirectTransport::builder().register(Greeter).build();
 /// tokio::spawn(driver);
 ///
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let mut reply = transport
+///     .call(GreeterRequest::Greet("ferris".into()))
+///     .await
+///     .unwrap();
+/// let GreeterResponse::Greet(reply) = reply.read::<GreeterRequest>().unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -312,10 +312,10 @@ async fn drive(
 }
 
 impl<R: CarryRequest<Direct>> Transport<R> for DirectTransport {
-    type Response = R::Response;
+    type Response = EncodedReply<Direct>;
     type Error = CallError<!>;
 
-    async fn call(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call(&self, req: R) -> Result<EncodedReply<Direct>, CallError<!>> {
         // `Direct` moves the value into its body, so this costs no encoding.
         if self.inner.is_shutting_down() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
@@ -325,7 +325,7 @@ impl<R: CarryRequest<Direct>> Transport<R> for DirectTransport {
         let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         };
-        codec::decode_reply::<Direct, R>(method, reply.await)
+        EncodedReply::from_wire(method, reply.await)
     }
 }
 
@@ -341,9 +341,7 @@ impl<R: CarryRequest<Direct>> Transport<Tell<R>> for DirectTransport {
             return Err(self.inner.refusal());
         }
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         // Room is taken before admitting, so an admitted request is queued
         // unless the driver has gone.
         let room = self.inner.room.acquire_arc().await;

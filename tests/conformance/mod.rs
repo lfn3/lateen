@@ -506,7 +506,9 @@ where
     let method = reply.method_index();
     let written = <KitchenSinkRequest as CarryRequest<F>>::write_reply(method, reply.response())
         .expect("the reply encodes");
-    let read = <KitchenSinkRequest as CarryRequest<F>>::read_reply(method, written)
+    let mut written = rpc::EncodedReply::<F>::new(method, written);
+    let read = written
+        .read::<KitchenSinkRequest>()
         .expect("the reply decodes");
     assert_eq!(Reply::from_response(read), *reply);
 

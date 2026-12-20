@@ -3,6 +3,10 @@
 //! transports live in crates of their own, such as `rpc-tcp`. Depend on `rpc`
 //! rather than on this crate; it re-exports everything here.
 
+// Only `received` may use unsafe code, and the test allocator in `peak`;
+// `received`'s module docs say why it is sound.
+#![deny(unsafe_code)]
+
 mod call;
 pub mod cancel;
 pub mod codec;
@@ -18,6 +22,8 @@ pub mod memory;
 pub mod mux;
 #[cfg(test)]
 mod peak;
+pub mod received;
+pub mod reply;
 pub mod shutdown;
 pub mod transport;
 
@@ -25,16 +31,19 @@ pub use call::Call;
 pub use cancel::CancelOn;
 pub use direct::{DirectBuilder, DirectTransport, WeakDirectTransport};
 pub use dispatch::Dispatchers;
-pub use error::{BoxError, CallError, TransportError};
+pub use error::{BoxError, CallError, SourceError, TransportError};
 pub use format::{Carry, CarryFrom, Direct, Encodes, Fixed, Flat, Format};
 pub use frame::{CallId, WireResponse};
 pub use hello::FormatId;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
+pub use received::Received;
+pub use reply::{EncodedReply, Holds, Method, Owned, OwnedReply, OwnedResponse, ReadReply};
 pub use shutdown::{InFlight, Shutdown};
 pub use transport::{
-    Body, Calls, CarryError, CarryRequest, EncodedTransport, Flush, ReadRequest, Reply, Request,
-    Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Tell, Transport, TransportExt,
+    Body, Calls, CarryError, CarryRequest, EncodedTransport, Flush, ReadRequest, ReadRequestError,
+    Reply, Request, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Tell,
+    Transport, TransportExt,
 };
 
 /// Owned boxed future, returned by [`ServiceDispatcher::dispatch`].

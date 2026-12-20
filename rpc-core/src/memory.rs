@@ -1,5 +1,5 @@
 use crate::{
-    CallError, Dispatchers, Format, Shutdown, TransportError, WireResponse, codec,
+    CallError, Dispatchers, EncodedReply, Format, Shutdown, TransportError, WireResponse, codec,
     local::Local,
     transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
 };
@@ -119,10 +119,10 @@ impl<F: Format> InMemoryTransport<F> {
 }
 
 impl<F: Format, R: CarryRequest<F>> Transport<R> for InMemoryTransport<F> {
-    type Response = R::Response;
+    type Response = EncodedReply<F>;
     type Error = CallError<!>;
 
-    async fn call(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call(&self, req: R) -> Result<EncodedReply<F>, CallError<!>> {
         // Encoding both ways, though both ends are here, keeps tests honest
         // about what would cross the wire. Unguarded, so a handler's panic
         // fails the test that made the call.
@@ -133,7 +133,7 @@ impl<F: Format, R: CarryRequest<F>> Transport<R> for InMemoryTransport<F> {
             Ok(reply) => reply.await,
             Err(refusal) => refusal,
         };
-        codec::decode_reply::<F, R>(method, wire)
+        EncodedReply::from_wire(method, wire)
     }
 }
 
@@ -146,9 +146,7 @@ impl<F: Format, R: CarryRequest<F>> Transport<Tell<R>> for InMemoryTransport<F> 
     /// method, is dropped here too.
     async fn call(&self, Tell(req): Tell<R>) -> Result<(), TransportError> {
         let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = codec::encode_request(req)?;
         self.close_if_triggered().await;
         match self.local.admit_unguarded(R::SERVICE, method, body).await {
             Ok(reply) => {

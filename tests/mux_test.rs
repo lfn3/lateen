@@ -6,7 +6,8 @@ use std::time::Duration;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc::{
-    CallId, EncodedTransport, MultiplexedTransport, Postcard, RpcSink, RpcSource, TransportError,
+    CallId, EncodedTransport, MultiplexedTransport, Postcard, RpcSink, RpcSource, SourceError,
+    TransportError,
     frame::{Batch, ControlItem, OutputItem, ReplyItem, RequestItem},
 };
 use tokio::sync::mpsc;
@@ -65,8 +66,8 @@ struct ChannelSource {
 impl RpcSource for ChannelSource {
     type Format = Postcard;
 
-    async fn recv(&mut self) -> Result<Outputs, TransportError> {
-        self.rx.recv().await.ok_or(TransportError::ConnectionClosed)
+    async fn recv(&mut self) -> Result<Outputs, SourceError> {
+        self.rx.recv().await.ok_or(SourceError::Closed)
     }
 }
 
