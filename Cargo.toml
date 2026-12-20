@@ -47,3 +47,44 @@ hegeltest = "0.54"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Fixed-size messages derive its traits.
 zerocopy = { version = "0.8", features = ["derive"] }
+
+# Tests that send messages with Postcard. The rest run without default features.
+[[test]]
+name = "encoded_test"
+required-features = ["serde"]
+
+[[test]]
+name = "fire_and_forget_test"
+required-features = ["serde"]
+
+[[test]]
+name = "graceful_shutdown_test"
+required-features = ["serde"]
+
+[[test]]
+name = "method_names_test"
+required-features = ["serde"]
+
+[[test]]
+name = "mux_test"
+required-features = ["serde"]
+
+[[test]]
+name = "no_spawn_test"
+required-features = ["serde"]
+
+[[test]]
+name = "ping_test"
+required-features = ["serde"]
+
+[[test]]
+name = "return_types_test"
+required-features = ["serde"]
+
+[[test]]
+name = "shutdown_test"
+required-features = ["serde"]
+
+[[test]]
+name = "sync_methods_test"
+required-features = ["serde"]

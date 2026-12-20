@@ -4,7 +4,9 @@
 //! crate docs, the way rustdoc reads them: `//!` lines, plus
 //! `#![doc = include_str!("...")]` lines, which pull in a whole file (this is
 //! how the README shows the kv-store example's code without a second copy of
-//! it). Hidden lines in Rust code blocks are dropped, as rustdoc does.
+//! it), and `#![cfg_attr(feature = "serde", doc = "...")]` lines, read as
+//! with default features. Hidden lines in Rust code blocks are dropped, as
+//! rustdoc does.
 //!
 //! This test fails when README.md is out of date. To regenerate it, run:
 //!
@@ -60,8 +62,19 @@ fn crate_docs(src: &Path) -> String {
             if !included.ends_with('\n') {
                 docs.push('\n');
             }
+        } else if let Some(rest) = line.strip_prefix("#![cfg_attr(") {
+            // The README shows the docs as built with default features.
+            if let Some(text) = rest
+                .strip_prefix("feature = \"serde\", doc = \"")
+                .and_then(|rest| rest.strip_suffix("\")]"))
+            {
+                docs.push_str(text);
+                docs.push('\n');
+            } else if !rest.starts_with("not(feature = \"serde\"), doc = ") {
+                panic!("unexpected line in the crate docs of src/lib.rs: {line}");
+            }
         } else {
-            // The crate docs end at the first line that is neither.
+            // The crate docs end at the first line that is none of these.
             break;
         }
     }
