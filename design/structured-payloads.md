@@ -186,6 +186,37 @@ pub trait Transport: Clone + Send + Sync + 'static {
 - `CallError::Serialization` becomes format-agnostic.
 - Messages may be non-`'static`, so sending encodes before its future completes.
 
+As built, for borrowed arguments:
+
+- Reading takes a lifetime: formats implement `Encodes<'a, T>`, and types
+  implement `CarryFrom<'a, F>`, reading from `F::Incoming<'a>`. `Carry<F>`
+  remains, meaning `CarryFrom<'a, F>` for every `'a`: an owned type.
+- `Format` gains `Scratch`, memory a read borrows besides the body (the flat
+  formats' list views), and `incoming(&'a mut Body, &'a Scratch)`. `Direct`
+  takes its value out of the body there.
+- `CarryRequest<F>` keeps writing requests and both directions of replies;
+  reading a request moved to `ReadRequest<'a, F>`. `ServiceDispatcher` has
+  `type Request<'a>` and `dispatch<'a>`, so hand-written dispatchers borrow
+  as generated ones do. Replies are owned (`Response: 'static`).
+- Core runs each request as one `'static` future that owns the body and
+  scratch: it reads the request, admits it and runs it. `Dispatchers::admit`
+  keeps its two steps by polling that future until it reports itself
+  admitted. The dispatcher's futures are polled inside `catch_unwind`, so a
+  panic in one, or in its destructor, can't abort the process.
+- `#[rpc]` names an argument's borrowed lifetimes (`'_`, a bare `&T`, or one
+  the method declares) `'__rpc`; if any argument borrows, the request enum
+  is `XxxRequest<'__rpc>`. A local service's arguments can't borrow.
+- A flat body that doesn't start 16-aligned is copied once into scratch
+  memory that does. Allocator-aligned `Vec`s, as TCP framing and the
+  in-memory transport produce, are read in place.
+- The `Fixed` format reads copies: also reading `&'a T` would take a second
+  blanket `Encodes` impl overlapping the first. `&'a Tick` reads in place with
+  `Flat`.
+- `Postcard` reads `T: Deserialize<'a>`, so fields serde borrows point into
+  the body.
+- `Direct` moves values, so it can't carry borrowed arguments; a service with
+  one doesn't run over `DirectTransport`.
+
 ### Crate layout
 
 - `rpc-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
@@ -301,12 +332,13 @@ completes.
    Existing tests and examples move to `TcpTransport::<Postcard>` and
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
 2. **Flat and Fixed.** Done: the derives and layout, the `Flat` and
-   `Fixed` formats for owned messages over TCP and in memory, the direct
-   transport (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), and
-   the peer check over TCP, of format and byte order. Alignment and enum tag
+   `Fixed` formats over TCP and in memory, the direct transport
+   (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), borrowed
+   arguments read in place by generated and hand-written handlers, and the
+   peer check over TCP, of format and byte order. Alignment and enum tag
    sizes are not checked, so flat messages still go only between peers of
-   the same target architecture. To do: borrowed message types in handlers,
-   `Received` for replies, and lent buffers.
+   the same target architecture. To do: `Received` for replies, and lent
+   buffers.
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 

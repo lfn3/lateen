@@ -5,12 +5,12 @@
 
 use rpc::{
     BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InMemoryTransport, Reply,
-    ServiceDispatcher, Transport, TransportError, rpc,
+    ServiceDispatcher, Transport, TransportError, WeakDirectTransport, rpc,
 };
 use std::{
     future::IntoFuture,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -39,6 +39,8 @@ pub trait Work {
     async fn run(&self, n: u32);
     async fn echo(&self, text: String) -> Result<String, String>;
     async fn boom(&self) -> u32;
+    /// Reports `n` at once, with no `.await`.
+    fn log(&self, n: u32);
 }
 
 struct Worker {
@@ -62,6 +64,10 @@ impl Work for Worker {
 
     async fn boom(&self) -> u32 {
         panic!("boom")
+    }
+
+    fn log(&self, n: u32) {
+        let _ = self.done.send(n);
     }
 }
 
@@ -104,6 +110,19 @@ async fn fire_and_forget_returns_before_the_handler_runs() {
     let mut ran = [within(done.recv()).await, within(done.recv()).await];
     ran.sort();
     assert_eq!(ran, [Some(1), Some(2)]);
+}
+
+/// Admitting a request doesn't start its handler, even one with no `.await`:
+/// that runs on the driver.
+#[tokio::test]
+async fn fire_and_forget_runs_no_handler_on_the_senders_task() {
+    let (client, _gate, mut done) = worker();
+    within(client.log(7).fire_and_forget()).await.unwrap();
+    assert!(
+        done.try_recv().is_err(),
+        "the handler ran while being admitted"
+    );
+    assert_eq!(within(done.recv()).await, Some(7));
 }
 
 #[tokio::test]
@@ -192,15 +211,15 @@ pub trait Rally {
 struct Mailbox(mpsc::Sender<(u32, oneshot::Sender<()>)>);
 
 impl ServiceDispatcher for Mailbox {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let RallyRequest::Hit(n) = req;
             let (handled, handled_rx) = oneshot::channel();
             let _ = self.0.send((n, handled)).await;
-            let reply: Reply<RallyRequest> = Box::pin(async move {
+            let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = handled_rx.await;
                 RallyResponse::Hit(())
             });
@@ -288,10 +307,10 @@ struct Overlap {
 }
 
 impl ServiceDispatcher for Overlap {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let now = self.admitting.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
@@ -302,7 +321,8 @@ impl ServiceDispatcher for Overlap {
             let RallyRequest::Hit(n) = req;
             self.order.lock().unwrap().push(n);
             self.admitting.fetch_sub(1, Ordering::SeqCst);
-            let reply: Reply<RallyRequest> = Box::pin(std::future::ready(RallyResponse::Hit(())));
+            let reply: Reply<'_, RallyRequest> =
+                Box::pin(std::future::ready(RallyResponse::Hit(())));
             reply
         })
     }
@@ -361,4 +381,203 @@ async fn in_memory_admits_one_at_a_time_too() {
         .register(overlap.clone())
         .build();
     check_admitted_one_at_a_time(transport, &overlap).await;
+}
+
+// ── The driver going while a tell is admitted ─────────────────────────────────
+
+/// Admits each request once the gate opens, reporting when it starts
+/// admitting one and when one runs.
+struct GatedRally {
+    gate: watch::Receiver<bool>,
+    admitting: mpsc::UnboundedSender<u32>,
+    ran: mpsc::UnboundedSender<u32>,
+}
+
+impl ServiceDispatcher for GatedRally {
+    type Request<'a> = RallyRequest;
+
+    #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
+        Box::pin(async move {
+            let RallyRequest::Hit(n) = req;
+            let _ = self.admitting.send(n);
+            let _ = self.gate.clone().wait_for(|&open| open).await;
+            let ran = self.ran.clone();
+            let reply: Reply<'_, RallyRequest> = Box::pin(async move {
+                let _ = ran.send(n);
+                RallyResponse::Hit(())
+            });
+            reply
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tell_fails_if_the_driver_goes_while_it_is_admitted() {
+    let (gate, gate_rx) = watch::channel(false);
+    let (admitting, mut admitting_rx) = mpsc::unbounded_channel();
+    let (ran, mut ran_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(GatedRally {
+            gate: gate_rx,
+            admitting,
+            ran,
+        })
+        .build();
+    let client = RallyClient::new(transport);
+    let tell = tokio::spawn(async move { client.hit(1).fire_and_forget().await });
+
+    assert_eq!(within(admitting_rx.recv()).await, Some(1));
+    drop(driver);
+    gate.send_replace(true);
+    let sent = within(tell).await.unwrap();
+    assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
+    assert!(
+        ran_rx.try_recv().is_err(),
+        "the handler ran without a driver"
+    );
+}
+
+// ── A full queue ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_tell_waits_while_the_queue_is_full() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .queue_len(2)
+        .build();
+    let client = WorkClient::new(transport);
+
+    // With no driver running, the queue fills and a tell waits for room.
+    let mut sent = 0;
+    let waiting = loop {
+        let mut tell = Box::pin(client.run(sent).fire_and_forget());
+        if tokio::time::timeout(Duration::from_millis(20), &mut tell)
+            .await
+            .is_err()
+        {
+            break tell;
+        }
+        sent += 1;
+        assert!(sent <= 10, "a tell never waited for room");
+    };
+    assert_eq!(sent, 2, "the queue holds as many as its length");
+
+    tokio::spawn(driver);
+    within(waiting).await.unwrap();
+    let mut ran = Vec::new();
+    for _ in 0..=sent {
+        ran.push(within(done_rx.recv()).await.unwrap());
+    }
+    ran.sort();
+    assert_eq!(ran, (0..=sent).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_tell_waiting_for_room_fails_once_the_driver_is_gone() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .queue_len(1)
+        .build();
+    let client = WorkClient::new(transport);
+    within(client.run(0).fire_and_forget()).await.unwrap();
+
+    let mut waiting = Box::pin(client.run(1).fire_and_forget());
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+    assert!(early.is_err(), "sent with the queue full");
+    drop(driver);
+    let sent = within(waiting).await;
+    assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "a handler ran without a driver"
+    );
+}
+
+// ── Weak handles ──────────────────────────────────────────────────────────────
+
+#[rpc]
+pub trait Countdown {
+    /// Reports `n`, then tells itself `n - 1`, down to zero.
+    async fn count(&self, n: u32);
+}
+
+struct Counter {
+    me: OnceLock<CountdownClient<WeakDirectTransport>>,
+    seen: mpsc::UnboundedSender<u32>,
+}
+
+impl Countdown for Counter {
+    async fn count(&self, n: u32) {
+        let _ = self.seen.send(n);
+        if n > 0 {
+            let me = self.me.get().expect("set after build");
+            me.count(n - 1).fire_and_forget().await.unwrap();
+        }
+    }
+}
+
+/// A handler on the driver tells its own service, and holding only a weak
+/// handle to it lets the driver complete once the transport is dropped.
+#[tokio::test]
+async fn a_handler_can_tell_itself_through_a_weak_handle() {
+    let (seen, mut seen_rx) = mpsc::unbounded_channel();
+    let counter = Arc::new(Counter {
+        me: OnceLock::new(),
+        seen,
+    });
+    let (transport, driver) = DirectTransport::builder()
+        .register(CountdownDispatcher::from_arc(Arc::clone(&counter)))
+        .build();
+    let driver = tokio::spawn(driver);
+    let _ = counter.me.set(CountdownClient::new(transport.downgrade()));
+
+    let client = CountdownClient::new(transport);
+    within(client.count(20).fire_and_forget()).await.unwrap();
+    let mut counted = Vec::new();
+    while let Some(n) = within(seen_rx.recv()).await {
+        counted.push(n);
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(counted, (0..=20).rev().collect::<Vec<_>>());
+    drop(client);
+    within(driver).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_weak_handle_fails_once_the_transport_is_gone() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, _done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .build();
+    let driver = tokio::spawn(driver);
+    let weak = transport.downgrade();
+    assert!(weak.upgrade().is_some());
+    drop(transport);
+    within(driver).await.unwrap();
+
+    let client = WorkClient::new(weak);
+    let called = client.echo("hi".into()).await;
+    assert!(matches!(
+        called,
+        Err(CallError::Transport(TransportError::ConnectionClosed))
+    ));
+    let sent = client.run(1).fire_and_forget().await;
+    assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
 }

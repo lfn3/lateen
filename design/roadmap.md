@@ -30,7 +30,8 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | A public encoded-call layer beneath `Transport` | #30 |
 | Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
 | Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
-| Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | pending |
+| Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
+| Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | pending |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -96,17 +97,30 @@ connection. They differ in when a tell runs and what a panic does.
   runs on the caller's task, so dropping a call cancels it;
 - turns a panic in a dispatcher or handler into `CallError::Protocol`, as
   TCP does, where `InMemoryTransport` lets it reach the test;
+- queues tells for the driver in a bounded queue (`DirectBuilder::queue_len`),
+  so a sender waits for room rather than piling up handlers. A sender takes
+  its place, a semaphore permit, before admitting, so an admitted tell is
+  queued unless the driver has gone; the driver gives the permit back as it
+  takes the tell. The driver
+  takes a bounded batch per poll, so senders that keep it full can't keep
+  handlers from running;
 - has no going-away signal yet: the driver completes only once every clone
-  is dropped.
+  is dropped. A handler that sends to its own transport holds a
+  `WeakDirectTransport`, so it doesn't keep the transport alive.
 
 ### 2b. Flat and Fixed
 
 As in [structured payloads](structured-payloads.md#stages), stage 2:
 
-- the `Flat` and `Fixed` derives and their layout;
-- borrowed message types;
+- the `Flat` and `Fixed` derives and their layout (done);
+- borrowed message types (done for arguments; see "As built" under
+  [core traits](structured-payloads.md#core-traits-sketch));
 - `Received` for replies;
-- lent buffers and `*_in_place` sends.
+- lent buffers and `*_in_place` sends;
+- the peer check.
+
+A mailbox can't yet hold a borrowed request past its dispatcher's futures:
+holding the body itself as a guard comes with A2.
 
 Receive guards count towards admission, which matters once mailboxes hold
 them (A2).

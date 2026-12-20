@@ -800,14 +800,16 @@ types, and the compiler checks that it does when you call a method.
 
 | Format | Carries | Feature |
 | --- | --- | --- |
-| `Postcard` | any type that implements serde's `Serialize` and `DeserializeOwned` | `serde` (default) |
+| `Postcard` | any type that implements serde's `Serialize` and `Deserialize` | `serde` (default) |
 | `Flat` | types that `#[derive(rpc::Flat)]` or `#[derive(rpc::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
 | `Fixed` | types that `#[derive(rpc::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
 | `Direct` | any `Send + 'static` type, moved rather than encoded; in-process only | always |
 
-A type is carried by format `F` if it implements `Carry<F>`, which follows
-from the format implementing `Encodes<T>`. Code generic over the transport
-names the format it needs, as in `T: Transport<Format = Postcard>`.
+A type is carried by format `F` if it implements `Carry<F>`, or
+`CarryFrom<'a, F>` if it borrows from the message for `'a`; both follow
+from the format implementing `Encodes<'a, T>`. Code generic over the
+transport names the format it needs, as in
+`T: Transport<Format = Postcard>`.
 
 `Flat` writes each message as one block of bytes: its fixed-size fields,
 then its strings and lists. `Fixed` carries only messages with no
@@ -817,6 +819,12 @@ service whose messages are all fixed-size runs with either, and a `Fixed`
 client can call a `Flat` server. Both are in the machine's byte order and
 alignment, and peers check only the byte order: use them between peers
 built for the same target architecture.
+
+An argument can borrow from the frame it arrives in, so the handler reads
+it where it lies rather than from a copy. Here `customer` points into the
+frame, as do the ticks, which the handler can hold across `.await`. Owned
+fields (`String`, `Vec<Tick>`) work too, and a client can build the
+argument from values it only borrows.
 
 ```rust
 use rpc::{Flat, InMemoryTransport};
@@ -831,20 +839,21 @@ pub struct Tick {
 }
 
 #[derive(rpc::Flat)]
-pub struct Order {
-    pub customer: String,
-    pub ticks: Vec<Tick>,
+pub struct Order<'a> {
+    pub customer: &'a str,
+    pub ticks: &'a [Tick],
 }
 
 #[rpc::rpc]
 pub trait Orders {
-    async fn place(&self, order: Order) -> u64;
+    async fn place(&self, order: Order<'_>) -> u64;
 }
 
 struct Count;
 
 impl Orders for Count {
-    async fn place(&self, order: Order) -> u64 {
+    async fn place(&self, order: Order<'_>) -> u64 {
+        tokio::task::yield_now().await;
         order.ticks.iter().map(|tick| u64::from(tick.qty)).sum()
     }
 }
@@ -857,7 +866,7 @@ async fn main() {
     let client = OrdersClient::new(transport);
 
     let tick = Tick { instrument: 1, qty: 3, price: 100 };
-    let order = Order { customer: "ferris".into(), ticks: vec![tick, tick] };
+    let order = Order { customer: "ferris", ticks: &[tick, tick] };
     assert_eq!(client.place(order).await.unwrap(), 6);
 }
 ```
@@ -867,9 +876,13 @@ A `Fixed` type also derives the four
 be read from any bytes safely, so depend on `zerocopy` with its `derive`
 feature. They need `#[repr(C)]` on a struct, and a primitive representation
 such as `#[repr(u8)]` on an enum, and refuse a type with padding: add
-explicit padding fields where the compiler would put it. The `flat` module describes the layout,
-and reads messages whose fields borrow from the bytes, such as `&'a str`
-and `&'a [Tick]`. Handlers receive owned messages for now.
+explicit padding fields where the compiler would put it. The `flat` module
+describes the layout. `Fixed` reads copies; to borrow a fixed-size value in
+place, as `&'a Tick`, use `Flat`. `Postcard` borrows what serde borrows,
+such as a `&'a str` field.
+
+`Direct` moves values, so it can't carry an argument that borrows: a
+service with one runs only over formats that encode.
 
 ## Local services
 
@@ -939,8 +952,12 @@ same way, but runs a fire-and-forget request's handler before returning.
   request, so it should not block. The client method returns a `Call`
   either way.
 - The argument, `T` and `E` must all be carried by the transport's format:
-  for `Postcard`, implement `Serialize` and `DeserializeOwned`. Those of an
+  for `Postcard`, implement `Serialize` and `Deserialize`. Those of an
   `#[rpc(local)]` service can be any `Send + 'static` type.
+- The argument may borrow, as `Order<'_>`, `&str` or `Order<'a>` with `'a`
+  declared on the method do. Write a borrowed type's lifetime, even as
+  `'_`: `#[rpc]` can't see one left out. `T` and `E` are owned, and so is
+  every argument of an `#[rpc(local)]` service.
 - The code `#[rpc]` generates uses the never type `!`, so it needs Rust 1.100
   or later.
 - Implementations must be `Send + Sync + 'static`, and their futures `Send`.

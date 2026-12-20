@@ -401,15 +401,15 @@ mod mailbox {
     }
 
     impl ServiceDispatcher for Mailbox {
-        type Request = InboxRequest;
+        type Request<'a> = InboxRequest;
 
         #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-        fn dispatch(&self, req: InboxRequest) -> BoxFuture<'_, Reply<InboxRequest>> {
+        fn dispatch<'a>(&'a self, req: InboxRequest) -> BoxFuture<'a, Reply<'a, InboxRequest>> {
             Box::pin(async move {
                 let InboxRequest::Push(n) = req;
                 let (tx, rx) = oneshot::channel();
                 let _ = self.0.send((n, tx)).await;
-                let reply: Reply<InboxRequest> =
+                let reply: Reply<'_, InboxRequest> =
                     Box::pin(
                         async move { InboxResponse::Push(rx.await.expect("the worker stopped")) },
                     );
@@ -523,15 +523,18 @@ struct Gated {
 }
 
 impl rpc::ServiceDispatcher for Gated {
-    type Request = InboxRequest;
+    type Request<'a> = InboxRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: InboxRequest) -> rpc::BoxFuture<'_, rpc::Reply<InboxRequest>> {
+    fn dispatch<'a>(
+        &'a self,
+        req: InboxRequest,
+    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, InboxRequest>> {
         Box::pin(async move {
             let _ = self.gate.clone().wait_for(|&open| open).await;
             let InboxRequest::Push(n) = req;
             let _ = self.admitted.send(n);
-            let reply: rpc::Reply<InboxRequest> =
+            let reply: rpc::Reply<'_, InboxRequest> =
                 Box::pin(std::future::ready(InboxResponse::Push(n)));
             reply
         })

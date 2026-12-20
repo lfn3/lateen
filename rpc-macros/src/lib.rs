@@ -1,3 +1,4 @@
+mod borrow;
 mod flat;
 
 use proc_macro::TokenStream;
@@ -52,6 +53,12 @@ use syn::{
 ///
 /// For a portable service, the request argument, `T` and `E` must carry the
 /// transport's format (see above).
+///
+/// The argument may borrow from the frame it is read from: `Order<'_>`,
+/// `&str`, or a type naming a lifetime declared on the method. Write a
+/// borrowed type's lifetime, even as `'_`. The generated request enum then
+/// has a lifetime, `XxxRequest<'a>`, and the handler can hold the argument
+/// across `.await`. A local service's arguments can't borrow.
 ///
 /// Return types are recognised by how they are written: a `Result` must be
 /// written with both type arguments, and only `!` and `Infallible` (by any
@@ -164,6 +171,11 @@ struct MethodInfo<'a> {
     /// This method's variant in the request and response enums.
     variant: Ident,
     req_type: Option<&'a Type>,
+    /// The argument's type as the request enum holds it: borrowed lifetimes
+    /// named `'__rpc`.
+    req_enum_type: Option<Type>,
+    /// Whether the argument borrows from the frame it is read from.
+    borrows: bool,
     returns: Returns<'a>,
 }
 
@@ -267,11 +279,27 @@ fn collect_methods(input: &ItemTrait) -> syn::Result<Vec<MethodInfo<'_>>> {
             ReturnType::Default => Returns::Plain { ok: quote! { () } },
         };
 
+        let declared: Vec<Ident> = func
+            .sig
+            .generics
+            .lifetimes()
+            .map(|param| param.lifetime.ident.clone())
+            .collect();
+        let (req_enum_type, borrows) = match req_type {
+            Some(ty) => {
+                let (ty, borrows) = borrow::rewrite(ty, &declared);
+                (Some(ty), borrows)
+            }
+            None => (None, false),
+        };
+
         methods.push(MethodInfo {
             func,
             name_str: func.sig.ident.unraw().to_string(),
             variant,
             req_type,
+            req_enum_type,
+            borrows,
             returns,
         });
     }
@@ -337,11 +365,25 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     };
 
     let methods = collect_methods(&input)?;
-    let client_methods = methods.iter().map(|m| gen_client_method(m, &names));
+    let borrows = methods.iter().any(|m| m.borrows);
+    if let (Kind::Local, Some(m)) = (kind, methods.iter().find(|m| m.borrows)) {
+        return Err(syn::Error::new_spanned(
+            m.req_type,
+            "a local service's arguments are moved to its handler, so they can't borrow; \
+             use an owned type, or `#[rpc]`",
+        ));
+    }
+    let lt = borrow::lifetime();
+    // The request enum's lifetime, if any argument borrows.
+    let req_params = borrows.then(|| quote! { <#lt> });
+
+    let client_methods = methods
+        .iter()
+        .map(|m| gen_client_method(m, &names, borrows));
     let dispatch_arms = methods.iter().map(|m| gen_dispatch_arm(m, &names));
     let request_variants = methods.iter().map(|m| {
         let variant = &m.variant;
-        match m.req_type {
+        match &m.req_enum_type {
             Some(req_ty) => quote! { #variant(#req_ty) },
             None => quote! { #variant },
         }
@@ -363,48 +405,79 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     let request_doc = format!("A call to one of [`{trait_ident}`]'s methods.");
     let response_doc = format!("The reply to a [`{request_ident}`].");
 
-    // Every type a frame of this service carries: each argument (or `()`),
-    // each result and each error.
-    let carried: Vec<TokenStream2> = methods
-        .iter()
-        .flat_map(|m| {
-            let arg = match m.req_type {
-                Some(ty) => quote! { #ty },
-                None => quote! { () },
-            };
-            std::iter::once(arg).chain(m.returns.carried())
-        })
-        .collect();
+    // What format `format` must carry for every frame of this service: each
+    // argument (or `()`), each result and each error. A borrowed argument is
+    // read from a frame borrowed for `'__rpc`, or, with `any_lifetime`, for
+    // every lifetime.
+    let carried = |format: &TokenStream2, any_lifetime: bool| -> Vec<TokenStream2> {
+        methods
+            .iter()
+            .flat_map(|m| {
+                let arg = match (&m.req_enum_type, m.borrows) {
+                    (Some(ty), true) if any_lifetime => {
+                        quote! { for<#lt> #ty: ::rpc::CarryFrom<#lt, #format> }
+                    }
+                    (Some(ty), true) => quote! { #ty: ::rpc::CarryFrom<#lt, #format> },
+                    (Some(ty), false) => quote! { #ty: ::rpc::Carry<#format> },
+                    (None, _) => quote! { (): ::rpc::Carry<#format> },
+                };
+                let replies = m
+                    .returns
+                    .carried()
+                    .into_iter()
+                    .map(|ty| quote! { #ty: ::rpc::Carry<#format> });
+                std::iter::once(arg).chain(replies)
+            })
+            .collect()
+    };
 
     let carry_impl = match kind {
         Kind::Portable => {
             let format = quote! { __RpcFormat };
-            let body = gen_carry_request(&methods, &names, &format);
+            let (carry, read) = gen_carry_request(&methods, &names, &format);
+            let bounds = carried(&format, false);
+            let impl_lt = borrows.then(|| quote! { #lt, });
             quote! {
-                impl<__RpcFormat: ::rpc::Format> ::rpc::CarryRequest<__RpcFormat> for #request_ident
+                impl<#impl_lt __RpcFormat: ::rpc::Format> ::rpc::CarryRequest<__RpcFormat>
+                    for #request_ident #req_params
                 where
-                    #(#carried: ::rpc::Carry<__RpcFormat>,)*
+                    #(#bounds,)*
                 {
-                    #body
+                    #carry
+                }
+
+                impl<#lt, __RpcFormat: ::rpc::Format> ::rpc::ReadRequest<#lt, __RpcFormat>
+                    for #request_ident #req_params
+                where
+                    #(#bounds,)*
+                {
+                    #read
                 }
             }
         }
         Kind::Local => {
             let format = quote! { ::rpc::Direct };
-            let body = gen_carry_request(&methods, &names, &format);
+            let (carry, read) = gen_carry_request(&methods, &names, &format);
             quote! {
                 impl ::rpc::CarryRequest<::rpc::Direct> for #request_ident {
-                    #body
+                    #carry
+                }
+
+                impl<#lt> ::rpc::ReadRequest<#lt, ::rpc::Direct> for #request_ident {
+                    #read
                 }
             }
         }
     };
     let client_impl_header = match kind {
-        Kind::Portable => quote! {
-            impl<T: ::rpc::Transport> #client_ident<T>
-            where
-                #(#carried: ::rpc::Carry<<T as ::rpc::Transport>::Format>,)*
-        },
+        Kind::Portable => {
+            let bounds = carried(&quote! { <T as ::rpc::Transport>::Format }, true);
+            quote! {
+                impl<T: ::rpc::Transport> #client_ident<T>
+                where
+                    #(#bounds,)*
+            }
+        }
         Kind::Local => quote! {
             impl<T: ::rpc::Transport<Format = ::rpc::Direct>> #client_ident<T>
         },
@@ -414,7 +487,7 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         // Methods are sent by their index, so their order is part of the
         // wire format. The enums themselves are never encoded.
         #[doc = #request_doc]
-        #vis enum #request_ident {
+        #vis enum #request_ident #req_params {
             #(#request_variants,)*
         }
 
@@ -423,7 +496,7 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             #(#response_variants,)*
         }
 
-        impl ::rpc::ServiceRequest for #request_ident {
+        impl #req_params ::rpc::ServiceRequest for #request_ident #req_params {
             const SERVICE: &'static str = #service_name_lit;
             const METHODS: &'static [&'static str] = &[#(#method_names),*];
             type Response = #response_ident;
@@ -483,36 +556,37 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         }
 
         impl<H: #trait_ident> ::rpc::ServiceDispatcher for #dispatcher_ident<H> {
-            type Request = #request_ident;
+            type Request<#lt> = #request_ident #req_params;
 
-            fn dispatch(
-                &self,
-                req: #request_ident,
-            ) -> ::rpc::BoxFuture<'_, ::rpc::Reply<#request_ident>> {
-                // Admitted at once, so requests run concurrently. The reply
-                // outlives `self`, so it holds its own handle to the handler.
-                let handler = ::std::sync::Arc::clone(&self.handler);
-                let reply: ::rpc::Reply<#request_ident> = ::std::boxed::Box::pin(async move {
-                    let handler: &H = &handler;
-                    match req {
-                        #(#dispatch_arms,)*
-                    }
-                });
+            fn dispatch<#lt>(
+                &#lt self,
+                req: Self::Request<#lt>,
+            ) -> ::rpc::BoxFuture<#lt, ::rpc::Reply<#lt, Self::Request<#lt>>> {
+                // Admitted at once, so requests run concurrently.
+                let handler: &#lt H = &self.handler;
+                let reply: ::rpc::Reply<#lt, Self::Request<#lt>> =
+                    ::std::boxed::Box::pin(async move {
+                        match req {
+                            #(#dispatch_arms,)*
+                        }
+                    });
                 ::std::boxed::Box::pin(::std::future::ready(reply))
             }
         }
     })
 }
 
-/// The body of a `CarryRequest` impl for format `format`, which writes and
-/// reads one value per frame: an argument, a result or an error.
+/// The bodies of the `CarryRequest` and `ReadRequest` impls for format
+/// `format`, which write and read one value per frame: an argument, a result
+/// or an error.
 fn gen_carry_request(
     methods: &[MethodInfo<'_>],
     names: &Names<'_>,
     format: &TokenStream2,
-) -> TokenStream2 {
+) -> (TokenStream2, TokenStream2) {
     let Names { response, .. } = names;
     let f = quote! { <#format as ::rpc::Format> };
+    let lt = borrow::lifetime();
     let ok = quote! { ::std::result::Result::Ok };
     let err = quote! { ::std::result::Result::Err };
 
@@ -525,11 +599,16 @@ fn gen_carry_request(
         match m.req_type {
             Some(_) => {
                 write_request.push(quote! { Self::#variant(arg) => #f::encode(arg) });
-                read_request.push(quote! { #index => #f::decode(body).map(Self::#variant) });
+                read_request.push(quote! {
+                    #index => <_ as ::rpc::CarryFrom<#lt, #format>>::read(msg).map(Self::#variant)
+                });
             }
             None => {
                 write_request.push(quote! { Self::#variant => #f::encode(()) });
-                read_request.push(quote! { #index => #f::decode(body).map(|()| Self::#variant) });
+                read_request.push(quote! {
+                    #index => <() as ::rpc::CarryFrom<#lt, #format>>::read(msg)
+                        .map(|()| Self::#variant)
+                });
             }
         }
         match m.returns {
@@ -563,22 +642,11 @@ fn gen_carry_request(
 
     let body = quote! { #f::Body };
     let error = quote! { #f::Error };
-    quote! {
+    let carry = quote! {
         fn write_request(self) -> ::std::result::Result<#body, #error> {
             match self {
                 #(#write_request,)*
             }
-        }
-
-        fn read_request(
-            method: u32,
-            body: #body,
-        ) -> ::std::result::Result<Self, ::rpc::CarryError<#error>> {
-            let read: ::std::result::Result<Self, #error> = match method {
-                #(#read_request,)*
-                _ => return #err(::rpc::CarryError::UnknownMethod),
-            };
-            read.map_err(::rpc::CarryError::Format)
         }
 
         fn write_reply(
@@ -607,7 +675,20 @@ fn gen_carry_request(
             };
             read.map_err(::rpc::CarryError::Format)
         }
-    }
+    };
+    let read = quote! {
+        fn read_request(
+            method: u32,
+            msg: #f::Incoming<#lt>,
+        ) -> ::std::result::Result<Self, ::rpc::CarryError<#error>> {
+            let read: ::std::result::Result<Self, #error> = match method {
+                #(#read_request,)*
+                _ => return #err(::rpc::CarryError::UnknownMethod),
+            };
+            read.map_err(::rpc::CarryError::Format)
+        }
+    };
+    (carry, read)
 }
 
 /// The generated types each method's code refers to.
@@ -617,7 +698,9 @@ struct Names<'a> {
     response: &'a Ident,
 }
 
-fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
+/// A client method. `enum_borrows` says whether the request enum has a
+/// lifetime, because some method's argument borrows.
+fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>, enum_borrows: bool) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let method_lit = &m.name_str;
     let variant = &m.variant;
@@ -626,8 +709,16 @@ fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     } = names;
     let resp_ty = m.returns.ok_type();
     let err_ty = m.returns.err_type();
+    let lt = borrow::lifetime();
 
-    let (param, req) = match m.req_type {
+    // A borrowed argument is held for as long as the call, so the method is
+    // generic over its lifetime. Another method's request holds owned data.
+    let (generics, request_ty) = match (m.borrows, enum_borrows) {
+        (true, _) => (quote! { <#lt> }, quote! { #request<#lt> }),
+        (false, true) => (quote! {}, quote! { #request<'static> }),
+        (false, false) => (quote! {}, quote! { #request }),
+    };
+    let (param, req) = match &m.req_enum_type {
         Some(req_ty) => (quote! { req: #req_ty }, quote! { #request::#variant(req) }),
         None => (quote! {}, quote! { #request::#variant }),
     };
@@ -641,10 +732,10 @@ fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>) -> TokenStream2 {
     let mismatch = format!("the server did not answer `{method_lit}` with its reply");
 
     quote! {
-        pub fn #method_ident(
+        pub fn #method_ident #generics(
             &self,
             #param
-        ) -> ::rpc::Call<'_, T, #request, #resp_ty, #err_ty> {
+        ) -> ::rpc::Call<'_, T, #request_ty, #resp_ty, #err_ty> {
             ::rpc::Call::new(&self.transport, #req, |reply| match reply {
                 #response::#variant(reply) => #reply,
                 #[allow(unreachable_patterns)]

@@ -2,8 +2,8 @@
 //! in the same byte order, and a refused client has none of its requests run.
 
 use rpc::{
-    CallError, Carry, CarryRequest, Fixed, Flat, Format, Postcard, Server, ServiceRequest,
-    TcpTransport, TransportError,
+    CallError, Carry, CarryRequest, Fixed, Flat, Format, Postcard, ReadRequest, Server,
+    ServiceRequest, TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
     hello::{ByteOrder, Hello, Incompatible},
@@ -51,7 +51,7 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
 async fn serve_one<F>(count: &Count) -> (TcpListener, Server<F>)
 where
     F: Format<Body = Vec<u8>>,
-    CounterRequest: CarryRequest<F>,
+    for<'a> CounterRequest: ReadRequest<'a, F>,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = Server::<F>::new().register(CounterDispatcher::new(count.clone()));
@@ -72,7 +72,7 @@ async fn call<C, S>() -> u32
 where
     C: Format<Body = Vec<u8>>,
     S: Format<Body = Vec<u8>>,
-    CounterRequest: CarryRequest<S>,
+    for<'a> CounterRequest: ReadRequest<'a, S>,
     (): Carry<C>,
     u32: Carry<C>,
 {

@@ -1,12 +1,17 @@
 use crate::{
     BoxFuture, CallError, Format, WireResponse, codec,
+    dispatch::CatchUnwind,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
 };
 use std::{
     future::Future,
-    pin::Pin,
-    task::{Context, Poll},
+    panic,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    task::Poll,
 };
 
 /// A call to one of a service's methods: usually an enum with one variant per
@@ -33,7 +38,7 @@ use std::{
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
-pub trait ServiceRequest: Sized + Send + 'static {
+pub trait ServiceRequest: Sized + Send {
     /// The service's name on the wire.
     const SERVICE: &'static str;
 
@@ -71,14 +76,12 @@ pub(crate) fn method_name<R: ServiceRequest>(index: u32) -> &'static str {
 /// never encoded whole.
 ///
 /// `#[rpc]` implements this for every format that carries the service's
-/// argument, result and error types (see [`Carry`](crate::Carry)). See [`ServiceRequest`]
-/// for an implementation written by hand.
+/// argument, result and error types (see [`CarryFrom`](crate::CarryFrom)),
+/// along with [`ReadRequest`]. See [`ServiceRequest`] for an implementation
+/// written by hand.
 pub trait CarryRequest<F: Format>: ServiceRequest {
     /// Writes this request's argument. A method without one writes `()`.
     fn write_request(self) -> Result<F::Body, F::Error>;
-
-    /// Reads the argument of method `method` from `body`.
-    fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>>;
 
     /// Writes the reply to method `method`: `Ok` holds the handler's `Ok`
     /// value, or the whole value of a method that cannot fail, and `Err`
@@ -97,7 +100,18 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
     ) -> Result<Self::Response, CarryError<F::Error>>;
 }
 
-/// Why a [`CarryRequest`] could not write or read a message.
+/// How a service's requests are read from messages in format `F` borrowed
+/// for `'a`, so that an argument such as `Order<'a>` can borrow from the
+/// frame it arrived in.
+///
+/// A request that borrows nothing implements this for every `'a`.
+pub trait ReadRequest<'a, F: Format>: CarryRequest<F> {
+    /// Reads the argument of method `method` from `msg`.
+    fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, CarryError<F::Error>>;
+}
+
+/// Why a [`CarryRequest`] or [`ReadRequest`] could not write or read a
+/// message.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CarryError<E> {
@@ -126,7 +140,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
     fn call<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
-    ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send + '_;
+    ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send;
 
     /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
     /// means it was queued to be sent, not that it ran: the server drops one
@@ -134,7 +148,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
     fn fire_and_forget<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
-    ) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Waits until every request queued before it has been sent, failing if
     /// the connection failed or was dropped before they all were. A wrapping
@@ -282,10 +296,14 @@ pub trait RpcSource: Send + 'static {
 /// [`InMemoryTransport`](crate::InMemoryTransport). See [`ServiceRequest`] for
 /// one written by hand.
 pub trait ServiceDispatcher: Send + Sync + 'static {
-    type Request: ServiceRequest;
+    /// The requests it answers. They may borrow, for `'a`, from the frame
+    /// they were read from; one that borrows nothing is the same type for
+    /// every `'a`: `type Request<'a> = GreeterRequest;`.
+    type Request<'a>: ServiceRequest;
 
     /// Dispatches a request in two steps. The returned future *admits* it,
-    /// and the [`Reply`] it yields runs it.
+    /// and the [`Reply`] it yields runs it. Both may borrow the request until
+    /// the reply completes.
     ///
     /// A connection's requests to this service are admitted one at a time,
     /// in the order they were sent; their replies then run concurrently. A
@@ -297,122 +315,144 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     ///
     /// The server sends the reply to a call, and discards it for a
     /// fire-and-forget request.
-    fn dispatch(&self, req: Self::Request) -> BoxFuture<'_, Reply<Self::Request>>;
+    fn dispatch<'a>(
+        &'a self,
+        req: Self::Request<'a>,
+    ) -> BoxFuture<'a, Reply<'a, Self::Request<'a>>>;
 }
 
 /// The reply type of request `R`.
 pub type Response<R> = <R as ServiceRequest>::Response;
 
-/// Runs request `R` to completion, producing its reply.
-pub type Reply<R> = BoxFuture<'static, Response<R>>;
+/// Runs request `R` to completion, producing its reply. It may borrow for
+/// `'a`, as the request may.
+pub type Reply<'a, R> = BoxFuture<'a, Response<R>>;
 
-/// A request that has been decoded, ready to admit.
-pub(crate) struct Decoded<'a, B> {
+/// The request of dispatcher `D` that borrows for `'a`.
+pub(crate) type RequestOf<'a, D> = <D as ServiceDispatcher>::Request<'a>;
+
+/// A request routed to its dispatcher, not yet read.
+pub(crate) struct Dispatch<B> {
+    /// The name of the method it calls.
     pub method: &'static str,
-    /// Admits the request, yielding the future that runs it to its encoded
-    /// reply.
-    pub admit: BoxFuture<'a, BoxFuture<'static, WireResponse<B>>>,
+    /// How far `run` has got.
+    pub progress: Arc<Progress>,
+    /// Reads the request, admits it and runs it, to its encoded reply.
+    pub run: BoxFuture<'static, WireResponse<B>>,
+}
+
+/// How far a [`Dispatch`] has run: reading its request, admitting it, or
+/// running it once admitted.
+#[derive(Default)]
+pub(crate) struct Progress(AtomicU8);
+
+impl Progress {
+    const ADMITTING: u8 = 1;
+    const ADMITTED: u8 = 2;
+
+    fn set(&self, stage: u8) {
+        // Read by whoever polls the dispatch, after a poll returns.
+        self.0.store(stage, Ordering::Relaxed);
+    }
+
+    /// Whether the request has been read.
+    pub fn read(&self) -> bool {
+        self.0.load(Ordering::Relaxed) >= Self::ADMITTING
+    }
+
+    /// Whether the request has been admitted.
+    pub fn admitted(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::ADMITTED
+    }
 }
 
 /// A [`ServiceDispatcher`] that takes and returns encoded messages, so
 /// dispatchers of different services can be stored together.
 pub(crate) trait ErasedDispatcher<F: Format>: Send + Sync + 'static {
-    /// Decodes `body` as the argument of method `method`, or returns the
-    /// reply saying it could not.
+    /// Routes the request to method `method`, whose argument is encoded in
+    /// `body`, or returns the reply saying the service has no such method.
     #[allow(clippy::type_complexity)]
     fn dispatch(
-        &self,
+        self: Arc<Self>,
         method: u32,
         body: F::Body,
-    ) -> Result<Decoded<'_, F::Body>, WireResponse<F::Body>>;
+    ) -> Result<Dispatch<F::Body>, WireResponse<F::Body>>;
 }
 
 impl<F: Format, D: ServiceDispatcher> ErasedDispatcher<F> for D
 where
-    D::Request: CarryRequest<F>,
+    for<'a> RequestOf<'a, D>: ReadRequest<'a, F>,
 {
     fn dispatch(
-        &self,
+        self: Arc<Self>,
         method: u32,
         body: F::Body,
-    ) -> Result<Decoded<'_, F::Body>, WireResponse<F::Body>> {
-        let req = codec::decode_request::<F, D::Request>(method, body)?;
-        let admit = Box::pin(EncodedAdmit::<D, F> {
-            dispatcher: self,
-            method,
-            req: Some(req),
-            admitting: None,
-            format: std::marker::PhantomData,
-        });
-        Ok(Decoded {
-            method: method_name::<D::Request>(method),
-            admit,
+    ) -> Result<Dispatch<F::Body>, WireResponse<F::Body>> {
+        let name = codec::check_method::<RequestOf<'static, D>, _>(method)?;
+        let progress = Arc::new(Progress::default());
+        let run = Box::pin(run::<F, D>(self, method, body, Arc::clone(&progress)));
+        Ok(Dispatch {
+            method: name,
+            progress,
+            run,
         })
     }
 }
 
-/// Dispatches a request on its first poll, yielding its reply, encoded.
-//
-// Not an `async` block: that would drop the dispatcher's future as soon as it
-// finished, inside `poll`, so a panic from its destructor would lose the
-// reply. Holding it until this is dropped lets the server catch that panic
-// and keep the reply. Dispatching on the first poll means a panic in
-// `dispatch` itself is caught the same way, with the method known.
-struct EncodedAdmit<'a, D: ServiceDispatcher, F> {
-    dispatcher: &'a D,
+/// Reads a request from `body`, admits it and runs it, and encodes its
+/// reply.
+// One future, so that the request, and the dispatcher's futures that borrow
+// it, can borrow `body` and `scratch`. The dispatcher's futures are polled
+// and dropped inside `catch_unwind` (see `caught`).
+async fn run<F: Format, D: ServiceDispatcher>(
+    dispatcher: Arc<D>,
     method: u32,
-    req: Option<D::Request>,
-    admitting: Option<BoxFuture<'a, Reply<D::Request>>>,
-    format: std::marker::PhantomData<fn() -> F>,
-}
-
-// Nothing is pinned structurally: `req` is moved out, and the admitting
-// future is already boxed.
-impl<D: ServiceDispatcher, F> Unpin for EncodedAdmit<'_, D, F> {}
-
-impl<D: ServiceDispatcher, F: Format> Future for EncodedAdmit<'_, D, F>
+    mut body: F::Body,
+    progress: Arc<Progress>,
+) -> WireResponse<F::Body>
 where
-    D::Request: CarryRequest<F>,
+    for<'a> RequestOf<'a, D>: ReadRequest<'a, F>,
 {
-    type Output = BoxFuture<'static, WireResponse<F::Body>>;
+    let scratch = F::Scratch::default();
+    let msg = F::incoming(&mut body, &scratch);
+    let req = match codec::decode_request::<F, RequestOf<'_, D>>(method, msg) {
+        Ok(req) => req,
+        Err(refusal) => return refusal,
+    };
+    progress.set(Progress::ADMITTING);
+    let reply = caught(ServiceDispatcher::dispatch(&*dispatcher, req)).await;
+    progress.set(Progress::ADMITTED);
+    // Whoever admitted the request takes the rest from here, so the reply
+    // first runs where they run it, not as part of admitting.
+    handover().await;
+    let resp = caught(reply).await;
+    codec::encode_reply::<F, RequestOf<'_, D>>(method, resp)
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(req) = this.req.take() {
-            this.admitting = Some(ServiceDispatcher::dispatch(this.dispatcher, req));
+/// Returns `Pending` once, then `Ready`.
+// It wakes the admitting task, which may never poll again: the wake only
+// keeps `run` from stalling if it is polled without being handed over.
+fn handover() -> impl Future<Output = ()> {
+    let mut handed = false;
+    std::future::poll_fn(move |cx| {
+        if handed {
+            Poll::Ready(())
+        } else {
+            handed = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
         }
-        // Unset only if `dispatch` panicked on an earlier poll.
-        let Some(admitting) = &mut this.admitting else {
-            panic!("EncodedAdmit polled after its dispatch panicked");
-        };
-        let method = this.method;
-        admitting.as_mut().poll(cx).map(|reply| -> Self::Output {
-            Box::pin(EncodedReply::<D::Request, F> {
-                method,
-                reply,
-                format: std::marker::PhantomData,
-            })
-        })
-    }
+    })
 }
 
-/// Runs a reply and encodes it.
-// Not an `async` block, for the same reason as `EncodedAdmit`.
-struct EncodedReply<R: ServiceRequest, F> {
-    method: u32,
-    reply: Reply<R>,
-    format: std::marker::PhantomData<fn() -> F>,
-}
-
-impl<R: CarryRequest<F>, F: Format> Future for EncodedReply<R, F> {
-    type Output = WireResponse<F::Body>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let method = this.method;
-        this.reply
-            .as_mut()
-            .poll(cx)
-            .map(|resp| codec::encode_reply::<F, R>(method, resp))
+/// Runs `future`, dropping it as soon as it finishes or panics.
+// A panic unwinding out of an `async` block drops the futures it holds, and a
+// second panic from one's destructor would abort the process. `CatchUnwind`
+// drops it inside `catch_unwind` instead, keeping its output, and the panic
+// resumes with only `run`'s own state left to drop.
+async fn caught<T: Future + Unpin>(future: T) -> T::Output {
+    match CatchUnwind::new(future).await {
+        Ok(output) => output,
+        Err(payload) => panic::resume_unwind(payload),
     }
 }

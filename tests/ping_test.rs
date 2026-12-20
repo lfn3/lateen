@@ -14,10 +14,6 @@ macro_rules! carry_whole_request {
                 F::encode(self)
             }
 
-            fn read_request(_: u32, body: F::Body) -> Result<Self, rpc::CarryError<F::Error>> {
-                F::decode(body).map_err(rpc::CarryError::Format)
-            }
-
             fn write_reply(
                 _: u32,
                 reply: (),
@@ -33,6 +29,19 @@ macro_rules! carry_whole_request {
                     Ok(body) => F::decode(body).map_err(rpc::CarryError::Format),
                     Err(_) => Err(rpc::CarryError::WrongReply),
                 }
+            }
+        }
+
+        impl<F: rpc::Format> rpc::ReadRequest<'_, F> for $request
+        where
+            $request: rpc::Carry<F>,
+            (): rpc::Carry<F>,
+        {
+            fn read_request(
+                _: u32,
+                msg: F::Incoming<'_>,
+            ) -> Result<Self, rpc::CarryError<F::Error>> {
+                rpc::CarryFrom::read(msg).map_err(rpc::CarryError::Format)
             }
         }
     };
@@ -753,20 +762,20 @@ mod drop_panics {
     }
 
     impl ServiceDispatcher for Dispatcher {
-        type Request = Request;
+        type Request<'a> = Request;
 
-        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
             let panic_in_poll = matches!(req, Request::PanicInPoll | Request::AdmitPanicInPoll);
             match req {
                 Request::Ok | Request::PanicInPoll => {
-                    let reply: Reply<Request> = Box::pin(PanicOnDrop {
+                    let reply: Reply<'_, Request> = Box::pin(PanicOnDrop {
                         panic_in_poll,
                         output: Some(()),
                     });
                     Box::pin(std::future::ready(reply))
                 }
                 Request::AdmitOk | Request::AdmitPanicInPoll => {
-                    let reply: Reply<Request> = Box::pin(std::future::ready(()));
+                    let reply: Reply<'_, Request> = Box::pin(std::future::ready(()));
                     Box::pin(PanicOnDrop {
                         panic_in_poll,
                         output: Some(reply),
@@ -848,13 +857,13 @@ mod dispatch_panics {
     pub struct Dispatcher;
 
     impl ServiceDispatcher for Dispatcher {
-        type Request = Request;
+        type Request<'a> = Request;
 
-        fn dispatch(&self, req: Request) -> rpc::BoxFuture<'_, Reply<Request>> {
+        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
             match req {
                 Request::Boom => panic!("dispatch bug"),
                 Request::Admit => Box::pin(std::future::poll_fn(
-                    |_| -> std::task::Poll<Reply<Request>> { panic!("admission bug") },
+                    |_| -> std::task::Poll<Reply<'_, Request>> { panic!("admission bug") },
                 )),
             }
         }
@@ -890,10 +899,10 @@ mod decode_panics {
     pub struct Dispatcher;
 
     impl ServiceDispatcher for Dispatcher {
-        type Request = Request;
+        type Request<'a> = Request;
 
-        fn dispatch(&self, _req: Request) -> rpc::BoxFuture<'_, rpc::Reply<Request>> {
-            let reply: rpc::Reply<Request> = Box::pin(std::future::ready(()));
+        fn dispatch<'a>(&'a self, _req: Request) -> rpc::BoxFuture<'a, rpc::Reply<'a, Request>> {
+            let reply: rpc::Reply<'_, Request> = Box::pin(std::future::ready(()));
             Box::pin(std::future::ready(reply))
         }
     }
@@ -1001,13 +1010,13 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
 struct WrongReply;
 
 impl rpc::ServiceDispatcher for WrongReply {
-    type Request = PingServiceRequest;
+    type Request<'a> = PingServiceRequest;
 
-    fn dispatch(
-        &self,
+    fn dispatch<'a>(
+        &'a self,
         _req: PingServiceRequest,
-    ) -> rpc::BoxFuture<'_, rpc::Reply<PingServiceRequest>> {
-        let reply: rpc::Reply<PingServiceRequest> = Box::pin(async {
+    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, PingServiceRequest>> {
+        let reply: rpc::Reply<'_, PingServiceRequest> = Box::pin(async {
             PingServiceResponse::Reject(Ok(PingResponse {
                 echo: "wrong".into(),
             }))

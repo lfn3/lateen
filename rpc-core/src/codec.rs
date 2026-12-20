@@ -10,7 +10,7 @@
 
 use crate::{
     CallError, Format, TransportError, WireResponse,
-    transport::{CarryError, CarryRequest, method_name},
+    transport::{CarryError, CarryRequest, ReadRequest, ServiceRequest, method_name},
 };
 
 /// Encodes a request's argument as the body of a
@@ -40,7 +40,7 @@ pub fn decode_reply<F: Format, R: CarryRequest<F>>(
     };
     R::read_reply(method, reply).map_err(|e| match e {
         CarryError::Format(e) => CallError::Serialization(Box::new(e)),
-        CarryError::UnknownMethod => CallError::Protocol(unknown_method::<F, R>(method)),
+        CarryError::UnknownMethod => CallError::Protocol(unknown_method::<R>(method)),
         // Only an error can be the wrong reply to a method, when it cannot fail.
         CarryError::WrongReply => CallError::Protocol(format!(
             "the server answered `{}`, which cannot fail, with an error, \
@@ -52,20 +52,32 @@ pub fn decode_reply<F: Format, R: CarryRequest<F>>(
 
 /// Decodes the argument of method `method`, or returns the reply saying why
 /// it could not.
-pub(crate) fn decode_request<F: Format, R: CarryRequest<F>>(
+pub(crate) fn decode_request<'a, F: Format, R: ReadRequest<'a, F>>(
     method: u32,
-    body: F::Body,
+    msg: F::Incoming<'a>,
 ) -> Result<R, WireResponse<F::Body>> {
-    R::read_request(method, body).map_err(|e| {
+    R::read_request(method, msg).map_err(|e| {
         WireResponse::ProtocolError(match e {
             CarryError::Format(e) => format!(
                 "could not decode the arguments of {} method #{method} ({}): {e}",
                 R::SERVICE,
                 method_name::<R>(method),
             ),
-            CarryError::UnknownMethod | CarryError::WrongReply => unknown_method::<F, R>(method),
+            CarryError::UnknownMethod | CarryError::WrongReply => unknown_method::<R>(method),
         })
     })
+}
+
+/// The name of method `method` of `R`'s service, or the reply saying it has
+/// no such method.
+pub(crate) fn check_method<R: ServiceRequest, B>(
+    method: u32,
+) -> Result<&'static str, WireResponse<B>> {
+    usize::try_from(method)
+        .ok()
+        .and_then(|i| R::METHODS.get(i))
+        .copied()
+        .ok_or_else(|| WireResponse::ProtocolError(unknown_method::<R>(method)))
 }
 
 /// Encodes a dispatcher's reply to method `method`. If it cannot be encoded,
@@ -81,12 +93,12 @@ pub(crate) fn encode_reply<F: Format, R: CarryRequest<F>>(
             WireResponse::ProtocolError(format!("could not encode the reply: {e}"))
         }
         Err(CarryError::WrongReply | CarryError::UnknownMethod) => {
-            WireResponse::ProtocolError(wrong_reply::<F, R>(method))
+            WireResponse::ProtocolError(wrong_reply::<R>(method))
         }
     }
 }
 
-fn unknown_method<F: Format, R: CarryRequest<F>>(method: u32) -> String {
+fn unknown_method<R: ServiceRequest>(method: u32) -> String {
     format!(
         "{} has no method #{method}; it has {}",
         R::SERVICE,
@@ -94,7 +106,7 @@ fn unknown_method<F: Format, R: CarryRequest<F>>(method: u32) -> String {
     )
 }
 
-fn wrong_reply<F: Format, R: CarryRequest<F>>(method: u32) -> String {
+fn wrong_reply<R: ServiceRequest>(method: u32) -> String {
     format!(
         "the server did not answer `{}` with its reply",
         method_name::<R>(method)
@@ -104,7 +116,7 @@ fn wrong_reply<F: Format, R: CarryRequest<F>>(method: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Carry, Direct, ServiceRequest};
+    use crate::{Carry, CarryFrom, Direct, ServiceRequest};
 
     /// A service with one method that can fail and one that cannot.
     enum Req {
@@ -143,16 +155,6 @@ mod tests {
             }
         }
 
-        fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>> {
-            match method {
-                0 => F::decode(body).map(Self::Div).map_err(CarryError::Format),
-                1 => F::decode(body)
-                    .map(|()| Self::Ping)
-                    .map_err(CarryError::Format),
-                _ => Err(CarryError::UnknownMethod),
-            }
-        }
-
         fn write_reply(
             method: u32,
             reply: Resp,
@@ -179,6 +181,30 @@ mod tests {
             };
             read.map_err(CarryError::Format)
         }
+    }
+
+    impl<F: Format> ReadRequest<'_, F> for Req
+    where
+        u32: Carry<F>,
+        String: Carry<F>,
+        (): Carry<F>,
+    {
+        fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+            match method {
+                0 => CarryFrom::read(msg).map(Self::Div),
+                1 => CarryFrom::read(msg).map(|()| Self::Ping),
+                _ => return Err(CarryError::UnknownMethod),
+            }
+            .map_err(CarryError::Format)
+        }
+    }
+
+    /// Reads the argument of method `method` from `body`.
+    fn decode_request_body(
+        method: u32,
+        mut body: Box<dyn std::any::Any + Send>,
+    ) -> Result<Req, WireResponse<Box<dyn std::any::Any + Send>>> {
+        decode_request::<Direct, Req>(method, Direct::incoming(&mut body, &()))
     }
 
     #[test]
@@ -238,7 +264,7 @@ mod tests {
     #[test]
     fn an_unknown_method_names_how_many_there_are() {
         let Err(WireResponse::ProtocolError(msg)) =
-            decode_request::<Direct, Req>(5, Direct::encode(()).unwrap())
+            decode_request_body(5, Direct::encode(()).unwrap())
         else {
             panic!("expected a protocol error");
         };
@@ -248,7 +274,7 @@ mod tests {
     #[test]
     fn an_undecodable_argument_names_its_method() {
         let Err(WireResponse::ProtocolError(msg)) =
-            decode_request::<Direct, Req>(0, Direct::encode("x").unwrap())
+            decode_request_body(0, Direct::encode("x").unwrap())
         else {
             panic!("expected a protocol error");
         };
