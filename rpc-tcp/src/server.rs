@@ -1208,4 +1208,74 @@ mod tests {
             "kept accepting after a fatal error"
         );
     }
+
+    /// Over a script of retryable errors split into calls, each ended by a
+    /// success or a fatal error: the k-th resource error of a call is
+    /// followed by a sleep of 5 ms × 2^k capped at 1 s, connection errors
+    /// are retried at once, and each call returns its own ending.
+    #[tokio::test(start_paused = true)]
+    #[hegel::test]
+    async fn accept_backoff_follows_the_schedule(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+
+        #[cfg(unix)]
+        let emfile = libc::EMFILE;
+        #[cfg(windows)]
+        let emfile = 10024;
+        let connection = [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::Interrupted,
+            ErrorKind::NetworkDown,
+        ];
+        let fatal = [
+            ErrorKind::InvalidInput,
+            ErrorKind::PermissionDenied,
+            ErrorKind::AddrInUse,
+        ];
+
+        let mut script = Vec::new();
+        // The wait expected after each scripted result.
+        let mut waits = Vec::new();
+        let mut endings = Vec::new();
+        for id in 0..tc.draw(gs::integers::<u32>().min_value(1).max_value(4)) {
+            let mut k = 0;
+            // Mostly resource errors, so calls often reach the cap.
+            for resources in tc.draw(gs::vecs(gs::weighted_booleans(0.75)).max_size(16)) {
+                if resources {
+                    script.push(Err(if tc.draw(gs::booleans()) {
+                        ErrorKind::OutOfMemory.into()
+                    } else {
+                        io::Error::from_raw_os_error(emfile)
+                    }));
+                    waits.push((ms(5) * 2u32.pow(k)).min(ms(1000)));
+                    k += 1;
+                } else {
+                    script.push(Err(tc.draw(gs::sampled_from(&connection)).into()));
+                    // Pins a deliberate choice: a connection error between
+                    // resource errors leaves `k` alone, since it says nothing
+                    // about whether the shortage has cleared.
+                    waits.push(Duration::ZERO);
+                }
+            }
+            let ending = if tc.draw(gs::booleans()) {
+                Ok(id)
+            } else {
+                Err(tc.draw(gs::sampled_from(&fatal)))
+            };
+            script.push(ending.map_err(io::Error::from));
+            waits.push(Duration::ZERO);
+            endings.push(ending);
+        }
+        waits.pop();
+
+        let mut source = Scripted::new(script);
+        let mut returned = Vec::new();
+        for _ in 0..endings.len() {
+            returned.push(accept_retrying(&mut source).await.map_err(|e| e.kind()));
+        }
+        assert_eq!(returned, endings);
+        assert!(source.results.is_empty());
+        assert_eq!(source.gaps(), waits);
+    }
 }
