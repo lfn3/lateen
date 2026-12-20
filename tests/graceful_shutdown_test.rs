@@ -3,7 +3,7 @@
 //! for the grace period unless a client holds them open.
 
 use rpc::{
-    CallError, CarryRequest, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
+    CallError, CarryRequest, InFlight, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
     TransportError,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
@@ -473,4 +473,85 @@ async fn serve_waits_for_cancelled_handlers_to_stop() {
     s.stop.trigger();
     within(s.serve).await.unwrap().unwrap();
     assert_eq!(s.state.blocked.load(SeqCst), 1);
+}
+
+// ── A client's own shutdown ───────────────────────────────────────────────────
+
+/// A client that shuts down on `stop`, with its driver spawned.
+async fn client_until(
+    addr: std::net::SocketAddr,
+    stop: &Shutdown,
+    in_flight: InFlight,
+) -> (JobClient<TcpTransport<Postcard>>, JoinHandle<()>) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (transport, driver) = TcpTransport::<Postcard>::builder()
+        .shutdown(stop.clone(), in_flight)
+        .from_stream(stream);
+    (JobClient::new(transport), tokio::spawn(driver))
+}
+
+/// The client refuses later calls unsent, and the server, though still
+/// serving, answers the call in flight, then closes the connection.
+#[tokio::test]
+async fn a_client_shutting_down_still_gets_replies_to_calls_in_flight() {
+    let s = serve(NEVER).await;
+    let stop = Shutdown::new();
+    let (client, driver) = client_until(s.addr, &stop, InFlight::Continue).await;
+    let running = tokio::spawn({
+        let client = client.clone();
+        async move { client.run().await }
+    });
+    until(|| s.state.started.load(SeqCst) == 1).await;
+
+    stop.trigger();
+    let refused = within(client.ping()).await;
+    assert!(is_shutting_down(&refused), "got {refused:?}");
+    assert_eq!(s.state.pings.load(SeqCst), 0, "a refused call ran");
+
+    s.state.gate.send_replace(true);
+    assert_eq!(within(running).await.unwrap().unwrap(), 1);
+    // The server closed the connection once it had answered.
+    within(driver).await.unwrap();
+    assert!(!s.serve.is_finished(), "the server shut down too");
+}
+
+#[tokio::test]
+async fn a_client_cancelling_on_shutdown_fails_calls_in_flight_at_once() {
+    let s = serve(NEVER).await;
+    let stop = Shutdown::new();
+    let (client, driver) = client_until(s.addr, &stop, InFlight::Cancel).await;
+    let running = tokio::spawn({
+        let client = client.clone();
+        async move { client.run().await }
+    });
+    until(|| s.state.started.load(SeqCst) == 1).await;
+
+    stop.trigger();
+    let cancelled = within(running).await.unwrap();
+    assert!(
+        matches!(
+            cancelled,
+            Err(CallError::Transport(TransportError::ConnectionClosed))
+        ),
+        "got {cancelled:?}"
+    );
+    within(driver).await.unwrap();
+    let refused = within(client.ping()).await;
+    assert!(is_shutting_down(&refused), "got {refused:?}");
+}
+
+/// One trigger stops a server and its clients together.
+#[tokio::test]
+async fn one_shutdown_stops_a_server_and_its_clients() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stop = Shutdown::new();
+    let s = serve_on(listener, stop.clone(), NEVER);
+    let (client, driver) = client_until(s.addr, &stop, InFlight::Continue).await;
+    assert_eq!(within(client.ping()).await.unwrap(), 1);
+
+    stop.trigger();
+    within(driver).await.unwrap();
+    within(s.serve).await.unwrap().unwrap();
+    let refused = within(client.ping()).await;
+    assert!(is_shutting_down(&refused), "got {refused:?}");
 }
