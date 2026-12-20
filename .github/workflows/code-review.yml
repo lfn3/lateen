@@ -49,9 +49,3 @@ jobs:
           # nothing is posted.
           claude_args: >-
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
-          # TEMPORARY: shows the session's transcript, to find out why reviews
-          # end early. Remove before merging.
-          show_full_output: true
-          # TEMPORARY: the Claude App token is refused while this file differs
-          # from main's, so use the job's own token. Remove before merging.
-          github_token: ${{ github.token }}
