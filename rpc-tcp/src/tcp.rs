@@ -780,3 +780,6 @@ mod tests {
         assert!(matches!(got, Ok(WireResponse::Ok(_))), "got {got:?}");
     }
 }
+
+#[cfg(test)]
+mod sink_model_tests;
