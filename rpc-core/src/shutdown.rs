@@ -1,9 +1,16 @@
+use crate::BoxFuture;
 use futures_channel::oneshot;
 use futures_util::future::{FutureExt, Shared};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-/// Starts a graceful shutdown of every server given it. Clones share one
-/// trigger.
+/// Starts a graceful shutdown of every server and transport given it. Clones
+/// share one trigger.
 ///
 /// To shut down on a signal, trigger it from wherever you wait for the
 /// signal:
@@ -25,6 +32,8 @@ struct Inner {
     /// Taken by the first trigger.
     trigger: Mutex<Option<oneshot::Sender<()>>>,
     triggered: Shared<oneshot::Receiver<()>>,
+    // Set by the first trigger, so checking needs no lock.
+    is_triggered: AtomicBool,
 }
 
 impl Default for Shutdown {
@@ -39,6 +48,7 @@ impl Shutdown {
         Self(Arc::new(Inner {
             trigger: Mutex::new(Some(trigger)),
             triggered: triggered.shared(),
+            is_triggered: AtomicBool::new(false),
         }))
     }
 
@@ -46,12 +56,13 @@ impl Shutdown {
     pub fn trigger(&self) {
         let trigger = self.trigger_slot().take();
         if let Some(trigger) = trigger {
+            self.0.is_triggered.store(true, Ordering::Release);
             let _ = trigger.send(());
         }
     }
 
     pub fn is_triggered(&self) -> bool {
-        self.trigger_slot().is_none()
+        self.0.is_triggered.load(Ordering::Acquire)
     }
 
     /// Completes once the shutdown is triggered, at once if it already was.
@@ -73,6 +84,41 @@ impl Shutdown {
             .trigger
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a transport does with the requests it is running when its
+/// [`Shutdown`] is triggered. Requests that arrive later are refused with
+/// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown).
+pub enum InFlight {
+    /// Lets them run to completion.
+    Continue,
+    /// Drops them at once.
+    Cancel,
+    /// Lets them run until a deadline, then drops the rest. See
+    /// [`grace`](Self::grace).
+    Grace(Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>),
+}
+
+impl InFlight {
+    /// Lets requests run until the future `deadline` returns completes, then
+    /// drops the rest. `deadline` is called when the shutdown is triggered,
+    /// so `|| tokio::time::sleep(grace)` gives them `grace` from then.
+    pub fn grace<D>(deadline: impl FnOnce() -> D + Send + 'static) -> Self
+    where
+        D: Future<Output = ()> + Send + 'static,
+    {
+        Self::Grace(Box::new(move || Box::pin(deadline())))
+    }
+}
+
+impl fmt::Debug for InFlight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Continue => "Continue",
+            Self::Cancel => "Cancel",
+            Self::Grace(_) => "Grace",
+        })
     }
 }
 

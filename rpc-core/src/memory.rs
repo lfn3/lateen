@@ -1,5 +1,5 @@
 use crate::{
-    CallError, Dispatchers, Format, TransportError, codec,
+    CallError, Dispatchers, Format, Shutdown, TransportError, WireResponse, codec,
     local::Local,
     transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
 };
@@ -21,6 +21,10 @@ use std::sync::Arc;
 /// connection, the requests to one service are admitted one at a time, and
 /// clones share one connection. A handler's panic reaches the caller.
 ///
+/// Every handler runs on its caller's task, so on shutdown (see
+/// [`InMemoryBuilder::shutdown`]) the requests in flight finish, or are
+/// dropped, with their callers.
+///
 /// # Example
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
@@ -34,12 +38,14 @@ use std::sync::Arc;
 /// ```
 pub struct InMemoryTransport<F: Format> {
     local: Arc<Local<F>>,
+    shutdown: Option<Shutdown>,
 }
 
 impl<F: Format> Clone for InMemoryTransport<F> {
     fn clone(&self) -> Self {
         Self {
             local: Arc::clone(&self.local),
+            shutdown: self.shutdown.clone(),
         }
     }
 }
@@ -47,12 +53,14 @@ impl<F: Format> Clone for InMemoryTransport<F> {
 /// Builder for [`InMemoryTransport`].
 pub struct InMemoryBuilder<F: Format> {
     dispatchers: Dispatchers<F>,
+    shutdown: Option<Shutdown>,
 }
 
 impl<F: Format> Default for InMemoryBuilder<F> {
     fn default() -> Self {
         Self {
             dispatchers: Dispatchers::new(),
+            shutdown: None,
         }
     }
 }
@@ -66,8 +74,25 @@ impl<F: Format> InMemoryBuilder<F> {
         self
     }
 
+    /// Shuts the transport down when `shutdown` is triggered, whoever still
+    /// holds it.
+    ///
+    /// The transport has no driver, so its first request after the trigger
+    /// carries it out: it takes each service's dispatcher away, once the
+    /// admission in progress for it has finished, and is refused, as are
+    /// all later requests, with [`TransportError::ShuttingDown`]. A
+    /// dispatcher, and the handler it holds, is dropped once the requests it
+    /// is running have finished.
+    pub fn shutdown(mut self, shutdown: Shutdown) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
     pub fn build(self) -> InMemoryTransport<F> {
-        self.dispatchers.into()
+        InMemoryTransport {
+            local: Arc::new(self.dispatchers.into()),
+            shutdown: self.shutdown,
+        }
     }
 }
 
@@ -75,6 +100,7 @@ impl<F: Format> From<Dispatchers<F>> for InMemoryTransport<F> {
     fn from(dispatchers: Dispatchers<F>) -> Self {
         Self {
             local: Arc::new(dispatchers.into()),
+            shutdown: None,
         }
     }
 }
@@ -82,6 +108,14 @@ impl<F: Format> From<Dispatchers<F>> for InMemoryTransport<F> {
 impl<F: Format> InMemoryTransport<F> {
     pub fn builder() -> InMemoryBuilder<F> {
         InMemoryBuilder::default()
+    }
+
+    /// Takes the dispatchers away once the shutdown is triggered, so the
+    /// request about to be admitted is refused.
+    async fn close_if_triggered(&self) {
+        if self.shutdown.as_ref().is_some_and(Shutdown::is_triggered) {
+            self.local.close().await;
+        }
     }
 }
 
@@ -94,6 +128,7 @@ impl<F: Format> Transport for InMemoryTransport<F> {
         // fails the test that made the call.
         let method = req.method_index();
         let body = codec::encode_request(req)?;
+        self.close_if_triggered().await;
         let wire = match self.local.admit_unguarded(R::SERVICE, method, body).await {
             Ok(reply) => reply.await,
             Err(refusal) => refusal,
@@ -109,8 +144,13 @@ impl<F: Format> Transport for InMemoryTransport<F> {
         let body = req
             .write_request()
             .map_err(|e| TransportError::Serialization(Box::new(e)))?;
-        if let Ok(reply) = self.local.admit_unguarded(R::SERVICE, method, body).await {
-            reply.await;
+        self.close_if_triggered().await;
+        match self.local.admit_unguarded(R::SERVICE, method, body).await {
+            Ok(reply) => {
+                reply.await;
+            }
+            Err(WireResponse::ShuttingDown) => return Err(TransportError::ShuttingDown),
+            Err(_dropped) => {}
         }
         Ok(())
     }
