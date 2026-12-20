@@ -1,5 +1,7 @@
 mod borrow;
 mod flat;
+#[cfg(test)]
+mod property_tests;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
