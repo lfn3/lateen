@@ -16,3 +16,6 @@ proc-macro = true
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "3", features = ["full", "visit-mut"] }
+
+[dev-dependencies]
+hegeltest = "0.54"

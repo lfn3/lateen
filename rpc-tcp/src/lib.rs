@@ -7,6 +7,8 @@ pub mod server;
 pub mod tcp;
 
 #[cfg(test)]
+mod sink_contract;
+#[cfg(test)]
 mod test_format;
 #[cfg(test)]
 mod turmoil_tests;

@@ -544,6 +544,7 @@ dependencies = [
 name = "rpc-macros"
 version = "0.1.0"
 dependencies = [
+ "hegeltest",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -553,6 +554,7 @@ dependencies = [
 name = "rpc-serde"
 version = "0.1.0"
 dependencies = [
+ "hegeltest",
  "postcard",
  "rpc-core",
  "serde",
