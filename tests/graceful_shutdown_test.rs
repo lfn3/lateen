@@ -101,8 +101,12 @@ async fn client(addr: std::net::SocketAddr) -> JobClient<TcpTransport<Postcard>>
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
-    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
+    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
+    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
