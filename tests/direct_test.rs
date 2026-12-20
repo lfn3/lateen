@@ -1,0 +1,288 @@
+//! `DirectTransport`: requests move to their handlers unencoded, and a
+//! fire-and-forget request returns once admitted, so services that send to
+//! themselves or to each other don't wait on themselves.
+
+use rpc::{BoxFuture, CallError, DirectTransport, Reply, ServiceDispatcher, rpc};
+use std::{
+    future::IntoFuture,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Bounds every await so a regression fails the test rather than hanging it.
+async fn within<F: IntoFuture>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .expect("timed out")
+}
+
+// ── A generated service ───────────────────────────────────────────────────────
+
+#[rpc]
+pub trait Work {
+    /// Waits for the gate to open, then reports `n`.
+    async fn run(&self, n: u32);
+    async fn echo(&self, text: String) -> Result<String, String>;
+    async fn boom(&self) -> u32;
+}
+
+struct Worker {
+    gate: watch::Receiver<bool>,
+    done: mpsc::UnboundedSender<u32>,
+}
+
+impl Work for Worker {
+    async fn run(&self, n: u32) {
+        let _ = self.gate.clone().wait_for(|&open| open).await;
+        let _ = self.done.send(n);
+    }
+
+    async fn echo(&self, text: String) -> Result<String, String> {
+        if text.is_empty() {
+            Err("nothing to echo".into())
+        } else {
+            Ok(text)
+        }
+    }
+
+    async fn boom(&self) -> u32 {
+        panic!("boom")
+    }
+}
+
+fn worker() -> (
+    WorkClient<DirectTransport>,
+    watch::Sender<bool>,
+    mpsc::UnboundedReceiver<u32>,
+) {
+    let (gate, gate_rx) = watch::channel(false);
+    let (done, done_rx) = mpsc::unbounded_channel();
+    let transport = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .build();
+    (WorkClient::new(transport), gate, done_rx)
+}
+
+#[tokio::test]
+async fn calls_return_replies_and_service_errors() {
+    let (client, _gate, _done) = worker();
+    assert_eq!(client.echo("hi".into()).await.unwrap(), "hi");
+    let refused = client.echo(String::new()).await;
+    assert!(matches!(refused, Err(CallError::Service(e)) if e == "nothing to echo"));
+}
+
+#[tokio::test]
+async fn fire_and_forget_returns_before_the_handler_runs() {
+    let (client, gate, mut done) = worker();
+    within(client.run(1).fire_and_forget()).await.unwrap();
+    within(client.run(2).fire_and_forget()).await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        done.try_recv().is_err(),
+        "a handler ran before its gate opened"
+    );
+
+    gate.send_replace(true);
+    let mut ran = [within(done.recv()).await, within(done.recv()).await];
+    ran.sort();
+    assert_eq!(ran, [Some(1), Some(2)]);
+}
+
+#[tokio::test]
+async fn a_panicking_handler_fails_only_its_call() {
+    let (client, _gate, _done) = worker();
+    let Err(CallError::Protocol(msg)) = client.boom().await else {
+        panic!("a panicking handler's call should fail");
+    };
+    assert_eq!(msg, "handler panicked: Work.boom");
+    assert_eq!(client.echo("still".into()).await.unwrap(), "still");
+
+    client.boom().fire_and_forget().await.unwrap();
+    assert_eq!(client.echo("and still".into()).await.unwrap(), "and still");
+}
+
+#[tokio::test]
+async fn an_unknown_service_is_a_protocol_error() {
+    let client = WorkClient::new(DirectTransport::builder().build());
+    let Err(CallError::Protocol(msg)) = client.echo("hi".into()).await else {
+        panic!("a call to an unregistered service should fail");
+    };
+    assert_eq!(msg, "unknown service: Work");
+    // Dropped, as a server drops a fire-and-forget request it cannot route.
+    client.run(1).fire_and_forget().await.unwrap();
+}
+
+// ── Actors that send to themselves and to each other ─────────────────────────
+
+/// Passes a number back and forth, one less each time.
+#[rpc(local)]
+pub trait Rally {
+    async fn hit(&self, n: u32);
+}
+
+/// Queues each request for one worker while admitting it, as an actor's
+/// mailbox would. Holds one at most, so admitting waits while it is full.
+/// The reply is ready once the worker has handled the request.
+struct Mailbox(mpsc::Sender<(u32, oneshot::Sender<()>)>);
+
+impl ServiceDispatcher for Mailbox {
+    type Request = RallyRequest;
+
+    #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
+    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+        Box::pin(async move {
+            let RallyRequest::Hit(n) = req;
+            let (handled, handled_rx) = oneshot::channel();
+            let _ = self.0.send((n, handled)).await;
+            let reply: Reply<RallyRequest> = Box::pin(async move {
+                let _ = handled_rx.await;
+                RallyResponse::Hit(())
+            });
+            reply
+        })
+    }
+}
+
+/// Starts an actor that handles one number at a time: it reports `n`, then
+/// sends `n - 1` to its peer and waits until the peer has admitted it. Send
+/// it its peer before the first number.
+fn player() -> (
+    Mailbox,
+    oneshot::Sender<RallyClient<DirectTransport>>,
+    mpsc::UnboundedReceiver<u32>,
+) {
+    let (mailbox, mut letters) = mpsc::channel::<(u32, oneshot::Sender<()>)>(1);
+    let (peer_tx, peer_rx) = oneshot::channel::<RallyClient<DirectTransport>>();
+    let (handled, handled_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Ok(peer) = peer_rx.await else { return };
+        while let Some((n, done)) = letters.recv().await {
+            let _ = handled.send(n);
+            if n > 0 {
+                peer.hit(n - 1).fire_and_forget().await.unwrap();
+            }
+            let _ = done.send(());
+        }
+    });
+    (Mailbox(mailbox), peer_tx, handled_rx)
+}
+
+/// Every number `handled` reports, up to and including `last`.
+async fn handled_until(handled: &mut mpsc::UnboundedReceiver<u32>, last: u32) -> Vec<u32> {
+    let mut seen = Vec::new();
+    while let Some(n) = within(handled.recv()).await {
+        seen.push(n);
+        if n == last {
+            break;
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn an_actor_can_send_to_itself() {
+    let (mailbox, peer, mut handled) = player();
+    let transport = DirectTransport::builder().register(mailbox).build();
+    let _ = peer.send(RallyClient::new(transport.clone()));
+
+    within(RallyClient::new(transport).hit(100).fire_and_forget())
+        .await
+        .unwrap();
+    let seen = handled_until(&mut handled, 0).await;
+    assert_eq!(seen, (0..=100).rev().collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_actors_can_send_to_each_other() {
+    let (a_mailbox, a_peer, mut a_handled) = player();
+    let (b_mailbox, b_peer, mut b_handled) = player();
+    let a = DirectTransport::builder().register(a_mailbox).build();
+    let b = DirectTransport::builder().register(b_mailbox).build();
+    let _ = a_peer.send(RallyClient::new(b.clone()));
+    let _ = b_peer.send(RallyClient::new(a.clone()));
+
+    within(RallyClient::new(a).hit(100).fire_and_forget())
+        .await
+        .unwrap();
+    let a_seen = handled_until(&mut a_handled, 0).await;
+    let b_seen = handled_until(&mut b_handled, 1).await;
+    assert_eq!(a_seen, (0..=100).rev().step_by(2).collect::<Vec<_>>());
+    assert_eq!(b_seen, (1..=99).rev().step_by(2).collect::<Vec<_>>());
+}
+
+// ── Admission ─────────────────────────────────────────────────────────────────
+
+/// Records the requests it admits, in order, and the most it was ever
+/// admitting at once.
+#[derive(Clone, Default)]
+struct Overlap {
+    admitting: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+    order: Arc<Mutex<Vec<u32>>>,
+}
+
+impl ServiceDispatcher for Overlap {
+    type Request = RallyRequest;
+
+    #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
+    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+        Box::pin(async move {
+            let now = self.admitting.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            // Let other senders run, to catch any admitted alongside.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let RallyRequest::Hit(n) = req;
+            self.order.lock().unwrap().push(n);
+            self.admitting.fetch_sub(1, Ordering::SeqCst);
+            let reply: Reply<RallyRequest> = Box::pin(std::future::ready(RallyResponse::Hit(())));
+            reply
+        })
+    }
+}
+
+/// Requests from many tasks sharing one transport are admitted one at a
+/// time, and each task's in the order it sent them, calls and
+/// fire-and-forget requests alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_are_admitted_one_at_a_time_in_order() {
+    const TASKS: u32 = 8;
+    const EACH: u32 = 50;
+    let overlap = Overlap::default();
+    let transport = DirectTransport::builder().register(overlap.clone()).build();
+
+    let senders: Vec<_> = (0..TASKS)
+        .map(|task| {
+            let client = RallyClient::new(transport.clone());
+            tokio::spawn(async move {
+                for i in 0..EACH {
+                    let n = task * 1000 + i;
+                    if i % 3 == 0 {
+                        client.hit(n).await.unwrap();
+                    } else {
+                        client.hit(n).fire_and_forget().await.unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        within(sender).await.unwrap();
+    }
+
+    assert_eq!(overlap.most.load(Ordering::SeqCst), 1);
+    let order = overlap.order.lock().unwrap();
+    assert_eq!(order.len(), (TASKS * EACH) as usize);
+    for task in 0..TASKS {
+        let sent: Vec<u32> = order.iter().copied().filter(|n| n / 1000 == task).collect();
+        assert_eq!(sent, (0..EACH).map(|i| task * 1000 + i).collect::<Vec<_>>());
+    }
+}

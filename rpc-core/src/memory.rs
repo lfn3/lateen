@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// [`Direct`](crate::Direct), values are moved rather than encoded, which
 /// also serves local services.
 ///
+/// A fire-and-forget request runs its handler before
+/// [`fire_and_forget`](Transport::fire_and_forget) returns, so a handler that
+/// sends to a service waiting on it never returns. Between services of one
+/// process, use [`DirectTransport`](crate::DirectTransport).
+///
 /// # Example
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));

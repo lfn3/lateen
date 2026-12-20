@@ -275,7 +275,8 @@ pub trait RpcSource: Send + 'static {
 /// Answers the requests of one service.
 ///
 /// `#[rpc]` generates one, `XxxDispatcher<H>`, which calls your handler `H`.
-/// Register it with a [`Server`](crate::Server) or an
+/// Register it with a [`Server`](crate::Server), a
+/// [`DirectTransport`](crate::DirectTransport) or an
 /// [`InMemoryTransport`](crate::InMemoryTransport). See [`ServiceRequest`] for
 /// one written by hand.
 pub trait ServiceDispatcher: Send + Sync + 'static {

@@ -1,8 +1,8 @@
 //! A small, typed RPC library for async Rust. You describe a service as a trait,
 //! put `#[rpc]` on it, and get a client and a server-side dispatcher generated for
-//! you. Calls run over TCP or, for tests, entirely in memory, with messages in
-//! the format each transport is given, such as
-//! [postcard](https://docs.rs/postcard).
+//! you. Calls run over TCP, between tasks of one process, or, for tests,
+//! entirely in memory, with messages in the format each transport is given,
+//! such as [postcard](https://docs.rs/postcard).
 //!
 //! - **Define once:** one trait is the contract for both client and server.
 //! - **Typed errors:** a method that can fail returns `Result<T, E>`, and your
@@ -517,7 +517,9 @@
 //! may run in either order, and so may one and the call after it. A hand-written
 //! `ServiceDispatcher` that queues requests for a single worker while
 //! admitting them keeps them in order (see `ServiceDispatcher::dispatch`).
-//! `InMemoryTransport` runs the handler before `fire_and_forget` returns.
+//! `InMemoryTransport` runs the handler before `fire_and_forget` returns;
+//! `DirectTransport` returns once the service has admitted the request (see
+//! [Local services](#local-services)).
 //!
 //! A `Call` is awaited through `IntoFuture`, so a function that takes
 //! `impl Future` needs `.into_future()` on it first. `tokio::join!` and
@@ -840,11 +842,11 @@
 //! `#[rpc(local)]` makes a service that runs only in-process. Its messages can
 //! be any `Send + 'static` type, such as a channel or an `Arc`, since they are
 //! never encoded. Its client needs a transport whose format is `Direct`, such
-//! as `InMemoryTransport::<Direct>`; using it with a transport that leaves the
-//! process is a compile error.
+//! as `DirectTransport`; using it with a transport that leaves the process is
+//! a compile error.
 //!
 //! ```rust
-//! use rpc::{Direct, InMemoryTransport};
+//! use rpc::DirectTransport;
 //! use std::sync::Arc;
 //! use tokio::sync::oneshot;
 //!
@@ -865,7 +867,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() {
-//!     let transport = InMemoryTransport::<Direct>::builder()
+//!     let transport = DirectTransport::builder()
 //!         .register(JobsDispatcher::new(RunAtOnce))
 //!         .build();
 //!     let client = JobsClient::new(transport);
@@ -876,8 +878,17 @@
 //! }
 //! ```
 //!
-//! A portable service runs over `InMemoryTransport::<Direct>` too, without
-//! encoding its messages.
+//! A portable service runs over `DirectTransport` too, without encoding its
+//! messages.
+//!
+//! `DirectTransport` admits a service's requests one at a time, in the order
+//! they were sent, as a server does for one connection. A fire-and-forget
+//! request returns once admitted, and its handler runs in a task spawned onto
+//! the current tokio runtime, so a handler can send to its own service, or to
+//! one that sends back to it, without waiting for itself. A call runs its
+//! handler on the caller's task. `InMemoryTransport::<Direct>` also carries
+//! local services, but runs a fire-and-forget request's handler before
+//! returning.
 //!
 //! ## Rules for `#[rpc]` traits
 //!

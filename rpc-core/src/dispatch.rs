@@ -164,7 +164,7 @@ fn panicked<B>(service: &str, method: Option<&str>) -> WireResponse<B> {
 /// The future is not polled again after it panics. Whatever state the panic
 /// left behind (a handler's half-updated data, say) is not repaired, which is
 /// what `AssertUnwindSafe` accepts.
-struct CatchUnwind<F>(Option<F>);
+pub(crate) struct CatchUnwind<F>(pub(crate) Option<F>);
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;
