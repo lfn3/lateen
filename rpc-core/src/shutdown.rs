@@ -115,10 +115,11 @@ impl InFlight {
         Self::Grace(Arc::new(move || Box::pin(deadline())))
     }
 
-    /// Settles requests in flight: completes at once for
+    /// Completes when the requests in flight are to be dropped: at once for
     /// [`Cancel`](Self::Cancel), at the deadline for [`Grace`](Self::Grace),
-    /// and never for [`Continue`](Self::Continue).
-    pub(crate) fn until_cancelled(&self) -> BoxFuture<'static, ()> {
+    /// and never for [`Continue`](Self::Continue). For a transport to call
+    /// when its shutdown is triggered, and to await before dropping them.
+    pub fn until_cancelled(&self) -> BoxFuture<'static, ()> {
         match self {
             Self::Continue => Box::pin(std::future::pending()),
             Self::Cancel => Box::pin(std::future::ready(())),

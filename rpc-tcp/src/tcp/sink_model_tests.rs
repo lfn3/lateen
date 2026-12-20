@@ -35,7 +35,9 @@ struct WireState {
     wire: Wire,
 }
 
-/// The write half the driver is given, scripted by the machine.
+/// The write half the driver is given, scripted by the machine. Its sending
+/// side ends only once shut down, as a TLS writer's does, unlike a TCP write
+/// half's, which also ends when dropped.
 struct ScriptedWriter(Arc<Mutex<WireState>>);
 
 impl ScriptedWriter {
@@ -84,13 +86,6 @@ impl AsyncWrite for ScriptedWriter {
     }
 }
 
-// Dropping a TCP write half shuts its sending side down.
-impl Drop for ScriptedWriter {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().wire.ended = true;
-    }
-}
-
 type Boxed<T> = Pin<Box<dyn Future<Output = T>>>;
 
 struct SinkMachine {
@@ -107,16 +102,15 @@ struct SinkMachine {
 
 impl SinkMachine {
     fn new(queue_bytes: usize) -> Self {
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = Arc::new(TcpSink::<Bytes>::new(write_tx, queue_bytes));
+        let (sink, queue) = TcpSink::<Bytes>::new(queue_bytes);
+        let sink = Arc::new(sink);
         let writer = Arc::new(Mutex::new(WireState {
             mode: Mode::Ready { chunk: usize::MAX },
             wire: Wire::default(),
         }));
         let write_half = ScriptedWriter(Arc::clone(&writer));
-        let wrote_all = Arc::clone(&sink.wrote_all);
         let driver = Box::pin(async move {
-            write_requests(write_half, write_rx, &wrote_all, None).await;
+            write_requests(write_half, queue, None).await;
         });
         Self {
             sink,
@@ -268,6 +262,20 @@ impl SinkMachine {
         self.contract.close();
         self.sink.close();
         self.poll_ops();
+    }
+
+    /// Outside the contract, which forbids it: refused at once, and nothing
+    /// reaches the wire.
+    #[rule(weight = 0.3)]
+    fn send_after_close(&mut self, tc: TestCase) {
+        tc.assume(self.closed);
+        let (batch, _) = frame(u64::MAX, 0);
+        let mut send = std::pin::pin!(self.sink.send(batch));
+        let sent = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(sent, Poll::Ready(Err(TransportError::ConnectionClosed))),
+            "a send after close got {sent:?}"
+        );
     }
 
     #[rule(weight = 0.5)]

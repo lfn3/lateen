@@ -34,9 +34,10 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
 | `DirectTransport` fixes: a bounded queue whose place is taken before admitting, a bounded drain per poll, `WeakDirectTransport` | #51 |
 | Stage 2c, first part: shutdown for `DirectTransport` and `InMemoryTransport`, `InFlight`, `cancel_on` | #57 |
-| Stage 2c, second part: shutdown for `MultiplexedTransport` and the TCP client | pending |
-| Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | pending |
-| `Transport<R>`: a transport is typed by the requests it sends, a tell is `Transport<Tell<R>>`, `Flush` is its own trait, and generated clients bound on `Calls<R>`. A sender for one service is checked at compile time, and one wrapper covers calls and tells | pending |
+| Stage 2c, second part: shutdown for `MultiplexedTransport` and the TCP client | #74 |
+| Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | #54 |
+| The peer check: a TCP client and server compare formats and byte orders on connecting | #53 |
+| `Transport<R>`: a transport is typed by the requests it sends, a tell is `Transport<Tell<R>>`, `Flush` is its own trait, and generated clients bound on `Calls<R>`. A sender for one service is checked at compile time, and one wrapper covers calls and tells | #83 |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -73,8 +74,8 @@ actors                      └─► A1 local actors ───►└─► A2 r
 - 2a is small and unblocks A1. The two can be written side by side, but A1
   merges after 2a.
 - 2b and A1 are independent of each other.
-- 2c, shutdown, needs only 2a, and can run alongside 2b and A1. A1 can
-  stop actors only by dropping them until it lands.
+- 2c, shutdown, needed only 2a, and is done, so A1 can stop actors with
+  a `Shutdown`.
 - Instance addressing (see open questions) must be settled before stage 3
   fixes `Publication` and `Subscription`.
 
@@ -116,10 +117,9 @@ connection. They differ in when a tell runs and what a panic does.
   takes the tell. The driver
   takes a bounded batch per poll, so senders that keep it full can't keep
   handlers from running;
-- has no going-away signal yet: the driver completes only once every clone
-  is dropped. A handler that sends to its own transport holds a
-  `WeakDirectTransport`, so it doesn't keep the transport alive. Stage 2c
-  adds shutdown.
+- without a `Shutdown` (2c), completes its driver only once every clone is
+  dropped. A handler that sends to its own transport can hold a
+  `WeakDirectTransport`, so it doesn't keep the transport alive.
 
 ### 2c. Shutdown for every transport
 
@@ -244,6 +244,23 @@ As built, the second:
 - `Server` keeps its `grace_period`. Whether it takes an `InFlight` instead
   is left for the README PR, which documents the two together.
 
+As built, the third:
+
+- The README's "Shutting down" covers clients and in-process transports
+  beside the server: one `Shutdown` for all, the three modes, and
+  `cancel_on` for calls on the caller's task.
+- `Server::shutdown(shutdown, in_flight)` replaces `with_graceful_shutdown`
+  and `grace_period`, so a server is set up as its clients are, and one
+  `InFlight` serves them all. Each connection makes its own deadline once
+  the trigger fires, as `grace_period` timed it. `Cancel` still sends
+  `GoingAway` first, as a grace of zero did: a connection gets one turn of
+  the runtime's I/O driver before it is dropped, as a zero-length sleep
+  gave it, so one still in its hello, such as one taken from the accept
+  queue, can finish it. A server without a `Shutdown`
+  is stopped by dropping `serve`, with `Continue`: it can no longer have a
+  grace period without one.
+- `InFlight::until_cancelled` is public, for transports outside core.
+
 **Open:**
 
 - Whether "drained" includes in-process calls in flight, which would mean
@@ -261,7 +278,7 @@ As in [structured payloads](structured-payloads.md#stages), stage 2:
   [core traits](structured-payloads.md#core-traits-sketch));
 - `Received` for replies;
 - lent buffers and `*_in_place` sends;
-- the peer check.
+- the peer check (done, #53).
 
 A mailbox can't yet hold a borrowed request past its dispatcher's futures:
 holding the body itself as a guard comes with A2.
