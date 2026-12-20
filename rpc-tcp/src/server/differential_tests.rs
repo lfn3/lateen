@@ -197,11 +197,11 @@ struct Item {
 
 #[derive(Debug)]
 struct Script {
-    // Ends half a tick off the steps, so nothing the script causes (a
-    // handler finishing, the client closing, `GoingAway` on the trigger)
-    // happens at the instant the connection is given up: the two paths poll
-    // in different orders, so such a tie may go either way on each. This is
-    // also why a grace of zero is never drawn.
+    // Nothing the script causes (a handler finishing, the client closing)
+    // may happen at the instant the connection is given up: the two paths
+    // poll in different orders, so such a tie may go either way on each. So
+    // a grace period ends half a tick off the steps, or is zero and `play`
+    // gives the trigger an instant of its own.
     grace: Option<Duration>,
     queue_bytes: usize,
     steps: Vec<Step>,
@@ -228,9 +228,18 @@ fn draw_script(tc: &TestCase) -> Script {
             _ => Step::Garbage(tc.draw(gs::binary().max_size(16))),
         }
     });
-    let grace = gs::optional(gs::integers::<u32>().max_value(MAX_GRACE_TICKS));
+    let ticks = gs::integers::<u32>()
+        .min_value(1)
+        .max_value(MAX_GRACE_TICKS);
+    // Zero often: it is where a connection is given up the moment it says
+    // it is going away.
+    let grace = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => None,
+        1 => Some(Duration::ZERO),
+        _ => Some(TICK * tc.draw(ticks) - TICK / 2),
+    };
     Script {
-        grace: tc.draw(grace).map(|ticks| TICK * ticks + TICK / 2),
+        grace,
         queue_bytes: tc.draw(gs::sampled_from(vec![
             0,
             1,
@@ -241,13 +250,13 @@ fn draw_script(tc: &TestCase) -> Script {
     }
 }
 
-/// Plays `steps` as the client, then opens every gate and closes, so that
-/// every run ends.
-async fn play(steps: &[Step], client: &Client, shared: &Shared, shutdown: &Shutdown) {
+/// Plays the script's steps as the client, then opens every gate and
+/// closes, so that every run ends.
+async fn play(script: &Script, client: &Client, shared: &Shared, shutdown: &Shutdown) {
     client.send(&Hello::of::<Bytes>().to_bytes());
     let mut ids = 0..;
     let mut closed = false;
-    for step in steps {
+    for step in &script.steps {
         match step {
             Step::Wait(ticks) => sleep(TICK * *ticks).await,
             Step::Send(_) | Step::Garbage(_) if closed => {}
@@ -273,6 +282,12 @@ async fn play(steps: &[Step], client: &Client, shared: &Shared, shutdown: &Shutd
             }
             Step::Garbage(bytes) => client.send(bytes),
             Step::Open(gate) => shared.open(*gate),
+            // With no grace the trigger is the deadline.
+            Step::Trigger if script.grace == Some(Duration::ZERO) => {
+                sleep(TICK / 2).await;
+                shutdown.trigger();
+                sleep(TICK / 2).await;
+            }
             Step::Trigger => shutdown.trigger(),
             Step::Close => {
                 if !std::mem::replace(&mut closed, true) {
@@ -377,7 +392,7 @@ fn serve(script: &Script, path: Path) -> Outcome {
         };
         let (completed, ()) = tokio::join!(
             timeout(HANG, serving),
-            play(&script.steps, &client, &shared, &shutdown),
+            play(script, &client, &shared, &shutdown),
         );
 
         let wire = client.wire();
@@ -431,6 +446,10 @@ fn serve_connection_and_serve_spawning_agree(tc: TestCase) {
         ("cancelled a handler", connection.handled("dropped")),
         ("gave the connection up", connection.shut_down.is_none()),
         ("hung", connection.completed.is_none()),
+        (
+            "gave the connection up with no grace",
+            connection.shut_down.is_none() && script.grace == Some(Duration::ZERO),
+        ),
     ] {
         if seen {
             tc.event(label);
