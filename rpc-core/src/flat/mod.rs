@@ -24,8 +24,8 @@
 //!
 //! Padding is counted from the start of the message and is always zero, so a
 //! value has exactly one encoding; reading refuses padding that isn't. Values
-//! are in the machine's byte order. Reading a borrowed field in place needs the message
-//! to start at an address aligned for it.
+//! are in the machine's byte order. Reading a borrowed field in place needs
+//! the message to start at an address aligned for it.
 //!
 //! Byte order, alignment and the size of `repr(C)` enum tags all depend on
 //! the target. Peers check that they agree on byte order when they connect
