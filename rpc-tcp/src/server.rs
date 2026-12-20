@@ -952,6 +952,10 @@ pub(crate) mod scripted_reader;
 
 #[cfg(test)]
 mod admission_model;
+#[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
+mod scripted;
 
 #[cfg(test)]
 mod tests {
