@@ -34,10 +34,10 @@
 //! only between peers built for the same target architecture.
 //!
 //! Reading refuses values nested deeper than a limit (lists and boxes within
-//! one another), and lists of items that take no bytes, such as `()`, longer
-//! than a limit or the message's length in bytes. [`ReadLimits`] holds the
-//! limits; [`read_with`] and [`Reader::with_limits`] take them, and the
-//! formats take them as a type that implements [`Limits`].
+//! one another), and messages whose lists hold more items that take no bytes,
+//! such as `()`, in all than a limit or the message's length in bytes.
+//! [`ReadLimits`] holds the limits; [`read_with`] and [`Reader::with_limits`]
+//! take them, and the formats take them as a type that implements [`Limits`].
 
 #[doc(hidden)]
 pub mod fixed;
@@ -122,9 +122,10 @@ pub enum FlatError {
     NotUtf8,
     /// A string or list is longer than a `u32` can count.
     TooLong(usize),
-    /// A list of items that take no bytes claims more items than the reader
-    /// accepts: [`ReadLimits::empty_items`], or as many as the message has
-    /// bytes if that is more.
+    /// The message's lists hold more items that take no bytes, in all, than
+    /// the reader accepts: [`ReadLimits::empty_items`], or as many as the
+    /// message has bytes if that is more. The count is the length of the list
+    /// that went past it.
     TooMany(usize),
     /// Values are nested, as lists or boxes in one another, deeper than this
     /// limit ([`ReadLimits::depth`]).
@@ -149,7 +150,10 @@ impl fmt::Display for FlatError {
             Self::Invalid(ty) => write!(f, "the bytes are not a valid `{ty}`"),
             Self::NotUtf8 => f.write_str("a string is not UTF-8"),
             Self::TooLong(n) => write!(f, "{n} items are too many for a u32 length"),
-            Self::TooMany(n) => write!(f, "a list of {n} items that take no bytes is too long"),
+            Self::TooMany(n) => write!(
+                f,
+                "a list of {n} items that take no bytes goes past the limit on such items"
+            ),
             Self::TooDeep(depth) => write!(f, "values are nested more than {depth} deep"),
             Self::Overrun => f.write_str("the value wrote more bytes than it measured"),
         }
@@ -221,6 +225,8 @@ pub struct Reader<'a> {
     scratch: &'a Scratch,
     limits: ReadLimits,
     depth: usize,
+    // Items that take no bytes left to read, across all lists.
+    empty_items: usize,
 }
 
 /// How much of an untrusted message reading accepts before refusing it.
@@ -229,9 +235,10 @@ pub struct ReadLimits {
     /// How deep values may nest, as lists or boxes in one another.
     // Reading recurses once per level, so this bounds the stack it uses.
     pub depth: usize,
-    /// How many items a list of items that take no bytes, such as `()`, may
-    /// have, unless the message has more bytes than this.
-    // The message's length can't bound the work of reading such a list.
+    /// How many items that take no bytes, such as `()`, a message's lists may
+    /// hold in all, unless the message has more bytes than this.
+    // The message's length can't bound the work of reading such items. One
+    // budget per message, not per list, so many short lists can't multiply it.
     pub empty_items: usize,
 }
 
@@ -295,6 +302,7 @@ impl<'a> Reader<'a> {
             scratch,
             limits,
             depth: 0,
+            empty_items: buf.len().max(limits.empty_items),
         }
     }
 
@@ -318,12 +326,15 @@ impl<'a> Reader<'a> {
         n.min(self.remaining() / size_of::<T>().max(1))
     }
 
-    /// Refuses a list of `n` items whose item, read from `start`, took no
-    /// bytes, past the limit on such lists.
-    // Then only the untrusted length bounds the work of reading the list.
-    fn check_item(&self, n: usize, start: usize) -> Result<(), FlatError> {
-        if self.pos == start && n > self.buf.len().max(self.limits.empty_items) {
-            return Err(FlatError::TooMany(n));
+    /// Counts an item of a list of `n`, read from `start`, against the limit
+    /// on items that take no bytes if it took none.
+    // Only such items escape the bound the message's length puts on the work.
+    fn check_item(&mut self, n: usize, start: usize) -> Result<(), FlatError> {
+        if self.pos == start {
+            self.empty_items = self
+                .empty_items
+                .checked_sub(1)
+                .ok_or(FlatError::TooMany(n))?;
         }
         Ok(())
     }
@@ -596,6 +607,45 @@ mod tests {
         assert_eq!(
             read::<Option<u8>>(&two, &scratch),
             Err(FlatError::Invalid("Option"))
+        );
+    }
+
+    thread_local! {
+        static EMPTY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An item that takes no bytes and counts its reads, to measure the work
+    /// of reading without timing it.
+    struct Counted;
+
+    impl<'a> Flat<'a> for Counted {
+        fn write(_: &Self, _: &mut Writer<'_>) -> Result<(), FlatError> {
+            Ok(())
+        }
+
+        fn read(_: &mut Reader<'a>) -> Result<Self, FlatError> {
+            EMPTY_READS.with(|reads| reads.set(reads.get() + 1));
+            Ok(Counted)
+        }
+    }
+
+    #[hegel::test]
+    fn reading_is_linear_in_the_message(tc: TestCase) {
+        // Lists of lists, each inner list claiming up to twice the limit.
+        let lens = tc.draw(gs::vecs(gs::integers::<u32>().max_value(2 << 16)).max_size(16));
+        let mut bytes = (lens.len() as u32).to_ne_bytes().to_vec();
+        for len in &lens {
+            bytes.extend(len.to_ne_bytes());
+        }
+
+        EMPTY_READS.with(|reads| reads.set(0));
+        let _ = read::<Vec<Vec<Counted>>>(&bytes, &Scratch::new());
+        let reads = EMPTY_READS.with(|reads| reads.get());
+        tc.target(reads as f64 / bytes.len() as f64);
+        assert!(
+            reads <= bytes.len() + ReadLimits::DEFAULT.empty_items,
+            "{reads} reads of a {}-byte message",
+            bytes.len()
         );
     }
 
