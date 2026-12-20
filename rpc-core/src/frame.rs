@@ -646,7 +646,7 @@ mod tests {
 
         pub fn outputs() -> impl PrintableGenerator<OutputItem<Vec<u8>>> {
             hegel::compose!(|tc| {
-                match tc.draw(gs::integers::<u8>().max_value(2)) {
+                match tc.draw(gs::integers::<u8>().max_value(3)) {
                     0 => OutputItem::Reply(ReplyItem {
                         call: tc.draw(call_ids()),
                         payload: tc.draw(responses()),
@@ -655,7 +655,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: tc.draw(bodies()),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    2 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             })
         }
@@ -699,6 +700,7 @@ mod tests {
             ShuttingDown(CallId),
             Event(u32, &'a [u8]),
             GoingAway,
+            Heartbeat,
         }
 
         fn output(item: &OutputItem<Vec<u8>>) -> Output<'_> {
@@ -711,6 +713,7 @@ mod tests {
                 },
                 OutputItem::Event(EventItem { method, body }) => Output::Event(*method, body),
                 OutputItem::Control(ControlItem::GoingAway) => Output::GoingAway,
+                OutputItem::Control(ControlItem::Heartbeat) => Output::Heartbeat,
             }
         }
 
@@ -991,7 +994,7 @@ mod tests {
                         payload,
                     })
                 };
-                match tc.draw(gs::integers::<u8>().max_value(5)) {
+                match tc.draw(gs::integers::<u8>().max_value(6)) {
                     0 => reply(WireResponse::Ok(draw_body(tc))),
                     1 => reply(WireResponse::Err(draw_body(tc))),
                     2 => reply(WireResponse::ProtocolError(tc.draw(gs::text().max_size(8)))),
@@ -1000,7 +1003,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: draw_body(tc),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    5 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             }
 
