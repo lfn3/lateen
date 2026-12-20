@@ -614,6 +614,17 @@ mod tests {
         assert_eq!(read::<u64>(unaligned, &Scratch::new()), Ok(7));
     }
 
+    /// An empty list has no padding, so it reads wherever its length ends.
+    #[test]
+    fn empty_lists_of_aligned_items_read_in_place() {
+        let bytes = to_vec(&(1u32, &[][..] as &[u64])).unwrap();
+        assert_eq!(bytes.len(), 8);
+        let buf = aligned(&bytes);
+        let scratch = Scratch::new();
+        let read: (u32, &[u64]) = read(&buf.as_bytes()[..8], &scratch).unwrap();
+        assert_eq!(read, (1, &[][..]));
+    }
+
     #[test]
     fn bad_bytes_are_refused() {
         let scratch = Scratch::new();
@@ -645,6 +656,95 @@ mod tests {
         assert_eq!(
             read::<Option<u8>>(&two, &scratch),
             Err(FlatError::Invalid("Option"))
+        );
+    }
+
+    /// The most memory `read` holds at once, scratch memory included.
+    fn peak_reading(read: impl FnOnce(&Scratch)) -> usize {
+        crate::peak::start();
+        read(&Scratch::new());
+        crate::peak::stop()
+    }
+
+    /// Untrusted bytes: a list of strings, lists or options, with some bytes
+    /// overwritten and perhaps cut short, or bytes of any kind.
+    fn untrusted(tc: &TestCase) -> Vec<u8> {
+        // Drawn first, as Hegel otherwise keeps lists short.
+        let n = tc.draw(gs::integers::<usize>().max_value(2000));
+        let mut bytes = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => to_vec(&tc.draw(gs::vecs(gs::text().max_size(4)).min_size(n).max_size(n))),
+            1 => to_vec(
+                &tc.draw(
+                    gs::vecs(gs::vecs(gs::integers::<u16>()).max_size(4))
+                        .min_size(n)
+                        .max_size(n),
+                ),
+            ),
+            2 => to_vec(
+                &tc.draw(
+                    gs::vecs(gs::optional(gs::tuples!(
+                        gs::integers::<u8>(),
+                        gs::text().max_size(4)
+                    )))
+                    .min_size(n)
+                    .max_size(n),
+                ),
+            ),
+            _ => Ok(tc.draw(gs::binary().min_size(n).max_size(n))),
+        }
+        .unwrap();
+        let edits = gs::vecs(gs::tuples!(gs::integers::<usize>(), gs::integers::<u8>()));
+        for (at, byte) in tc.draw(edits.max_size(4)) {
+            let len = bytes.len().max(1);
+            if let Some(b) = bytes.get_mut(at % len) {
+                *b = byte;
+            }
+        }
+        if tc.draw(gs::booleans()) {
+            bytes.truncate(tc.draw(gs::integers::<usize>().max_value(bytes.len())));
+        }
+        bytes
+    }
+
+    /// Reading untrusted bytes holds memory at most a constant times their
+    /// length at once, plus the scratch memory's first chunk.
+    #[hegel::test(test_cases = 300)]
+    fn reading_untrusted_bytes_holds_memory_linear_in_their_length(tc: TestCase) {
+        // Each item read here takes at least 4 bytes, and at most 24 in
+        // memory (a `String`), and a list's room may double past its items.
+        // A borrowed list also keeps the room it outgrew, in scratch memory
+        // that grows by doubling chunks. Types whose items are larger in
+        // memory than on the wire, such as `Option<[u8; 1024]>`, need more.
+        const OWNED: usize = 16;
+        const BORROWED: usize = 40;
+        const FIRST_CHUNK: usize = 1024;
+        let bytes = untrusted(&tc);
+        let buf = aligned(&bytes);
+        let bytes = &buf.as_bytes()[..bytes.len()];
+        let owned = [
+            peak_reading(|s| drop(read::<Vec<String>>(bytes, s))),
+            peak_reading(|s| drop(read::<Vec<Vec<u16>>>(bytes, s))),
+            peak_reading(|s| drop(read::<Vec<Option<Box<(u8, String)>>>>(bytes, s))),
+            peak_reading(|s| drop(read::<(String, Vec<u64>, Option<Vec<String>>)>(bytes, s))),
+            peak_reading(|s| drop(read::<Box<Option<Vec<Box<u32>>>>>(bytes, s))),
+        ];
+        let borrowed = [
+            peak_reading(|s| drop(read::<&[(&str, u64)]>(bytes, s))),
+            peak_reading(|s| drop(read::<&[&[u32]]>(bytes, s))),
+            peak_reading(|s| drop(read::<&[Option<&str>]>(bytes, s))),
+        ];
+        let ratio = |peaks: &[usize], k: usize| {
+            let most = peaks.iter().copied().max().unwrap_or(0);
+            #[allow(clippy::cast_precision_loss)]
+            let ratio = most as f64 / (k * bytes.len() + FIRST_CHUNK) as f64;
+            ratio
+        };
+        let (owned_ratio, borrowed_ratio) = (ratio(&owned, OWNED), ratio(&borrowed, BORROWED));
+        tc.target(owned_ratio.max(borrowed_ratio));
+        assert!(
+            owned_ratio <= 1.0 && borrowed_ratio <= 1.0,
+            "{} bytes held {owned:?} owned, {borrowed:?} borrowed",
+            bytes.len()
         );
     }
 
