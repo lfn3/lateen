@@ -34,14 +34,11 @@ use std::{
 /// let dispatchers = Dispatchers::<Direct>::new().register(Greeter);
 ///
 /// // What a server reads from its channel...
-/// let req = GreeterRequest::Greet("ferris".into());
-/// let method = req.method_index();
-/// let body = codec::encode_request::<Direct, _>(req).unwrap();
+/// let body = codec::encode_request::<Direct, Greet>("ferris".into()).unwrap();
 /// // ...and what it sends back.
-/// let reply: WireResponse<_> = dispatchers.answer("Greeter", method, body).await;
+/// let reply: WireResponse<_> = dispatchers.answer("Greeter", Greet::INDEX, body).await;
 ///
-/// let GreeterResponse::Greet(reply) =
-///     codec::decode_reply::<Direct, GreeterRequest>(method, reply).unwrap();
+/// let reply = codec::decode_reply::<Direct, Greet>(reply).unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```

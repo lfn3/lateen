@@ -29,35 +29,21 @@ pub enum Call {
 pub const SHOUT: u32 = 1;
 
 impl Call {
-    pub fn request(&self) -> KitchenSinkRequest {
-        match self.clone() {
-            Self::Halve(n) => KitchenSinkRequest::Halve(n),
-            Self::Shout(text) => KitchenSinkRequest::Shout(text),
-            Self::Negate(n) => KitchenSinkRequest::Negate(n),
-            Self::Reverse(bytes) => KitchenSinkRequest::Reverse(bytes),
-            Self::Sum(a, b) => KitchenSinkRequest::Sum((a, b)),
-            Self::Note(n) => KitchenSinkRequest::Note(n),
-            Self::Ping => KitchenSinkRequest::Ping,
-            Self::Count => KitchenSinkRequest::Count,
-            Self::Blob(len) => KitchenSinkRequest::Blob(len.into()),
-            Self::Boom(n) => KitchenSinkRequest::Boom(n),
-        }
-    }
-
+    /// The call a request read on the server makes.
     pub fn from_request(request: KitchenSinkRequest) -> Self {
         match request {
-            KitchenSinkRequest::Halve(n) => Self::Halve(n),
-            KitchenSinkRequest::Shout(text) => Self::Shout(text),
-            KitchenSinkRequest::Negate(n) => Self::Negate(n),
-            KitchenSinkRequest::Reverse(bytes) => Self::Reverse(bytes),
-            KitchenSinkRequest::Sum((a, b)) => Self::Sum(a, b),
-            KitchenSinkRequest::Note(n) => Self::Note(n),
-            KitchenSinkRequest::Ping => Self::Ping,
-            KitchenSinkRequest::Count => Self::Count,
-            KitchenSinkRequest::Blob(len) => {
+            KitchenSinkRequest::Halve(n, _) => Self::Halve(n),
+            KitchenSinkRequest::Shout(text, _) => Self::Shout(text),
+            KitchenSinkRequest::Negate(n, _) => Self::Negate(n),
+            KitchenSinkRequest::Reverse(bytes, _) => Self::Reverse(bytes),
+            KitchenSinkRequest::Sum((a, b), _) => Self::Sum(a, b),
+            KitchenSinkRequest::Note(n, _) => Self::Note(n),
+            KitchenSinkRequest::Ping(_) => Self::Ping,
+            KitchenSinkRequest::Count(_) => Self::Count,
+            KitchenSinkRequest::Blob(len, _) => {
                 Self::Blob(u16::try_from(len).expect("a blob length drawn as u16"))
             }
-            KitchenSinkRequest::Boom(n) => Self::Boom(n),
+            KitchenSinkRequest::Boom(n, _) => Self::Boom(n),
         }
     }
 
@@ -91,14 +77,14 @@ impl Reply {
             Self::Odd(e) => R::Halve(Err(e)),
             Self::Shouted(text) => R::Shout(Ok(text)),
             Self::OddLength(len) => R::Shout(Err(len)),
-            Self::Negated(n) => R::Negate(n),
-            Self::Reversed(bytes) => R::Reverse(bytes),
-            Self::Sum(n) => R::Sum(n),
-            Self::Noted => R::Note(()),
-            Self::Pong => R::Ping(()),
-            Self::Count(n) => R::Count(n),
-            Self::Blob(text) => R::Blob(text),
-            Self::Boom(n) => R::Boom(n),
+            Self::Negated(n) => R::Negate(Ok(n)),
+            Self::Reversed(bytes) => R::Reverse(Ok(bytes)),
+            Self::Sum(n) => R::Sum(Ok(n)),
+            Self::Noted => R::Note(Ok(())),
+            Self::Pong => R::Ping(Ok(())),
+            Self::Count(n) => R::Count(Ok(n)),
+            Self::Blob(text) => R::Blob(Ok(text)),
+            Self::Boom(n) => R::Boom(Ok(n)),
         }
     }
 
@@ -109,14 +95,14 @@ impl Reply {
             R::Halve(Err(e)) => Self::Odd(e),
             R::Shout(Ok(text)) => Self::Shouted(text),
             R::Shout(Err(len)) => Self::OddLength(len),
-            R::Negate(n) => Self::Negated(n),
-            R::Reverse(bytes) => Self::Reversed(bytes),
-            R::Sum(n) => Self::Sum(n),
-            R::Note(()) => Self::Noted,
-            R::Ping(()) => Self::Pong,
-            R::Count(n) => Self::Count(n),
-            R::Blob(text) => Self::Blob(text),
-            R::Boom(n) => Self::Boom(n),
+            R::Negate(Ok(n)) => Self::Negated(n),
+            R::Reverse(Ok(bytes)) => Self::Reversed(bytes),
+            R::Sum(Ok(n)) => Self::Sum(n),
+            R::Note(Ok(())) => Self::Noted,
+            R::Ping(Ok(())) => Self::Pong,
+            R::Count(Ok(n)) => Self::Count(n),
+            R::Blob(Ok(text)) => Self::Blob(text),
+            R::Boom(Ok(n)) => Self::Boom(n),
         }
     }
 

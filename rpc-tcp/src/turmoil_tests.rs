@@ -15,8 +15,9 @@ use crate::{
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, EncodedTransport, Flat, Format, ReadRequest, Reply,
-    ServiceDispatcher, ServiceRequest, Shutdown, TransportError, WireResponse,
+    BoxFuture, CannotFail, CarryError, CarryReply, EncodedTransport, Flat, Format, Method, Outcome,
+    ReadRequest, Reply, ReplyTo, ServiceDispatcher, ServiceRequest, Shutdown, TransportError,
+    WireResponse, WriteReply, codec,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     hello::{ByteOrder, Hello, Incompatible},
 };
@@ -66,6 +67,23 @@ fn sim<'a>(seed: u64, min: Duration, max: Duration) -> Sim<'a> {
 struct EchoRequest {
     id: u64,
     delay: Duration,
+    reply: ReplyTo<EchoBytes>,
+}
+
+/// The one method of `Echo`, whose argument and reply are bytes.
+enum EchoBytes {}
+
+impl Method for EchoBytes {
+    const SERVICE: &'static str = "Echo";
+    const NAME: &'static str = "echo";
+    const INDEX: u32 = 0;
+    type Arg<'a> = Vec<u8>;
+    type Returns = CannotFail<Vec<u8>>;
+    type Response = Outcome<Self>;
+
+    fn wrap(reply: Outcome<Self>) -> Outcome<Self> {
+        reply
+    }
 }
 
 fn echo_body(id: u64, delay: Duration) -> Vec<u8> {
@@ -76,40 +94,22 @@ fn echo_body(id: u64, delay: Duration) -> Vec<u8> {
 impl ServiceRequest for EchoRequest {
     const SERVICE: &'static str = "Echo";
     const METHODS: &'static [&'static str] = &["echo"];
-    type Response = u64;
-
-    fn method_index(&self) -> u32 {
-        0
-    }
+    type Response = Outcome<EchoBytes>;
 }
 
-impl CarryRequest<Bytes> for EchoRequest {
-    fn write_request(self) -> Result<Vec<u8>, io::Error> {
-        Ok(echo_body(self.id, self.delay))
-    }
-
-    fn write_reply(
-        _method: u32,
-        reply: u64,
-    ) -> Result<Result<Vec<u8>, Vec<u8>>, CarryError<io::Error>> {
-        Ok(Ok(reply.to_be_bytes().to_vec()))
-    }
-
-    fn read_reply(
-        _method: u32,
-        reply: Result<Vec<u8>, Vec<u8>>,
-    ) -> Result<u64, CarryError<io::Error>> {
-        let body = reply.map_err(|_| CarryError::WrongReply)?;
-        let bytes = body.try_into().map_err(|_| CarryError::WrongReply)?;
-        Ok(u64::from_be_bytes(bytes))
+impl WriteReply<Bytes> for EchoRequest {
+    fn write_reply(reply: Outcome<EchoBytes>) -> Result<Result<Vec<u8>, Vec<u8>>, io::Error> {
+        <EchoBytes as CarryReply<Bytes>>::write_reply(reply)
     }
 }
 
 impl ReadRequest<'_, Bytes> for EchoRequest {
     fn read_request(method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
-        if method != 0 {
+        if method != EchoBytes::INDEX {
             return Err(CarryError::UnknownMethod);
         }
+        let (body, reply) =
+            codec::read_call::<Bytes, EchoBytes>(body).map_err(CarryError::Format)?;
         let field = |at: usize| {
             body.get(at..at + 8)
                 .and_then(|bytes| bytes.try_into().ok())
@@ -119,6 +119,7 @@ impl ReadRequest<'_, Bytes> for EchoRequest {
         Ok(Self {
             id: field(0)?,
             delay: ms(field(8)?),
+            reply,
         })
     }
 }
@@ -151,7 +152,7 @@ impl ServiceDispatcher for Echo {
             log.started.lock().unwrap().push(req.id);
             sleep(req.delay).await;
             log.finished.lock().unwrap().push(req.id);
-            req.id
+            req.reply.send(Ok(req.id.to_be_bytes().to_vec()))
         });
         Box::pin(std::future::ready(reply))
     }

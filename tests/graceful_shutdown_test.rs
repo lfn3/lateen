@@ -3,8 +3,7 @@
 //! for the grace period unless a client holds them open.
 
 use rpc::{
-    CallError, CarryRequest, InFlight, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
-    TransportError,
+    CallError, CarryMethod, InFlight, Postcard, Server, Shutdown, TcpTransport, TransportError,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
@@ -148,19 +147,19 @@ async fn until_refused(client: &JobClient<TcpTransport<Postcard>>) {
 
 /// A batch calling `Job.run`.
 fn run_request(id: u64) -> Vec<u8> {
-    request(id, JobRequest::Run)
+    request::<job::Run>(id, ())
 }
 
-/// The frame a client sends for call `id` of `req`.
-fn request(id: u64, req: JobRequest) -> Vec<u8> {
+/// The frame a client sends for call `id` to method `M` with `arg`.
+fn request<M: CarryMethod<Postcard>>(id: u64, arg: M::Arg<'_>) -> Vec<u8> {
     let request = RequestItem {
         call: Some(CallId {
             session: 1,
             number: id,
         }),
-        service: "Job".into(),
-        method: req.method_index(),
-        body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+        service: M::SERVICE.into(),
+        method: M::INDEX,
+        body: M::write_arg(arg).unwrap(),
     };
     Batch::of(request).to_bytes().unwrap()
 }
@@ -465,7 +464,7 @@ async fn serve_waits_for_cancelled_handlers_to_stop() {
     let s = serve(Duration::from_millis(50)).await;
     let mut stream = TcpStream::connect(s.addr).await.unwrap();
     hello(&mut stream).await;
-    write_frame(&mut stream, &request(1, JobRequest::Block(500)))
+    write_frame(&mut stream, &request::<job::Block>(1, 500))
         .await
         .unwrap();
     until(|| s.state.started.load(SeqCst) == 1).await;

@@ -2,8 +2,8 @@
 //! in the same byte order, and a refused client has none of its requests run.
 
 use rpc::{
-    CallError, Carry, CarryRequest, Fixed, Flat, Format, Postcard, ReadRequest, Server,
-    ServiceRequest, TcpTransport, TransportError,
+    CallError, Carry, CarryMethod, Fixed, Flat, Format, Method, Postcard, ReadRequest, Server,
+    TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
     hello::{ByteOrder, Hello, Incompatible},
@@ -195,15 +195,14 @@ async fn a_client_of_another_byte_order_is_refused() {
     let mut stream = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
-    let bump = CounterRequest::Bump;
     let request = Batch::of(RequestItem {
         call: Some(CallId {
             session: 1,
             number: 1,
         }),
-        service: CounterRequest::SERVICE.into(),
-        method: bump.method_index(),
-        body: CarryRequest::<Flat>::write_request(bump).unwrap(),
+        service: counter::Bump::SERVICE.into(),
+        method: counter::Bump::INDEX,
+        body: <counter::Bump as CarryMethod<Flat>>::write_arg(()).unwrap(),
     });
     write_frame(&mut stream, &swapped_hello()).await.unwrap();
     write_frame(&mut stream, &request.to_bytes().unwrap())

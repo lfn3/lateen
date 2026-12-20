@@ -2,7 +2,7 @@ use crate::{
     BoxFuture, CallError, Direct, Dispatchers, Shutdown, TransportError, codec,
     local::Local,
     shutdown::InFlight,
-    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
+    transport::{CarryMethod, ErrOf, OkOf, ReadRequest, ServiceDispatcher, Transport},
 };
 use async_lock::{Semaphore, SemaphoreGuardArc};
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -54,11 +54,7 @@ pub const DEFAULT_QUEUE_LEN: usize = 1024;
 /// let (transport, driver) = DirectTransport::builder().register(Greeter).build();
 /// tokio::spawn(driver);
 ///
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let reply = transport.call::<Greet>("ferris".into()).await.unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -314,30 +310,32 @@ async fn drive(
 impl Transport for DirectTransport {
     type Format = Direct;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<'a, M: CarryMethod<Direct>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<OkOf<M>, CallError<ErrOf<M>>> {
         // `Direct` moves the value into its body, so this costs no encoding.
         if self.inner.is_shutting_down() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         }
-        let method = req.method_index();
-        let body = codec::encode_request(req)?;
-        let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
+        let body = codec::encode_request::<Direct, M>(arg)?;
+        let Ok(reply) = self.inner.local.admit(M::SERVICE, M::INDEX, body).await else {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         };
-        codec::decode_reply::<Direct, R>(method, reply.await)
+        codec::decode_reply::<Direct, M>(reply.await)
     }
 
     /// Returns once there is room in the queue and the request is admitted.
     /// One the server would drop, to an unknown service or method, is dropped
     /// here too.
-    async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
+    async fn fire_and_forget<'a, M: CarryMethod<Direct>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<(), TransportError> {
         if self.inner.runs.is_closed() || self.inner.is_shutting_down() {
             return Err(self.inner.refusal());
         }
-        let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        let body = M::write_arg(arg).map_err(|e| TransportError::Serialization(Box::new(e)))?;
         // Room is taken before admitting, so an admitted request is queued
         // unless the driver has gone.
         let room = self.inner.room.acquire_arc().await;
@@ -348,7 +346,7 @@ impl Transport for DirectTransport {
         }
         // Admitting catches a handler's panic, so one can't stop the driver
         // running the others.
-        let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
+        let Ok(reply) = self.inner.local.admit(M::SERVICE, M::INDEX, body).await else {
             return Err(TransportError::ShuttingDown);
         };
         let run: Run = Box::pin(async move {
@@ -371,16 +369,22 @@ impl Transport for DirectTransport {
 impl Transport for WeakDirectTransport {
     type Format = Direct;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<'a, M: CarryMethod<Direct>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<OkOf<M>, CallError<ErrOf<M>>> {
         let transport = self
             .upgrade()
             .ok_or(CallError::Transport(TransportError::ConnectionClosed))?;
-        transport.call(req).await
+        transport.call::<M>(arg).await
     }
 
-    async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
+    async fn fire_and_forget<'a, M: CarryMethod<Direct>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<(), TransportError> {
         let transport = self.upgrade().ok_or(TransportError::ConnectionClosed)?;
-        transport.fire_and_forget(req).await
+        transport.fire_and_forget::<M>(arg).await
     }
 
     async fn flush(&self) -> Result<(), TransportError> {

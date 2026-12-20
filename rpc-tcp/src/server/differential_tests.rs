@@ -10,8 +10,8 @@ use super::{
 use crate::test_format::Bytes;
 use hegel::{TestCase, generators as gs};
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, Dispatchers, ReadRequest, Reply, ServiceDispatcher,
-    ServiceRequest, Shutdown,
+    BoxFuture, CannotFail, CarryError, CarryReply, Dispatchers, Method, ReadRequest, Reply,
+    ReplyTo, ServiceDispatcher, ServiceRequest, Shutdown, WriteReply, codec,
     frame::{Batch, CallId, OutputItem, RequestItem},
     hello::Hello,
 };
@@ -39,6 +39,24 @@ struct GatedRequest<const S: usize> {
     id: u64,
     admit: Option<u8>,
     run: Option<u8>,
+    reply: ReplyTo<Run<S>>,
+}
+
+/// The one method of service `SERVICES[S]`, whose argument and reply are
+/// bytes.
+enum Run<const S: usize> {}
+
+impl<const S: usize> Method for Run<S> {
+    const SERVICE: &'static str = SERVICES[S];
+    const NAME: &'static str = "run";
+    const INDEX: u32 = 0;
+    type Arg<'a> = Vec<u8>;
+    type Returns = CannotFail<Vec<u8>>;
+    type Response = rpc_core::Outcome<Self>;
+
+    fn wrap(reply: rpc_core::Outcome<Self>) -> rpc_core::Outcome<Self> {
+        reply
+    }
 }
 
 fn gated_body(id: u64, admit: Option<u8>, run: Option<u8>) -> Vec<u8> {
@@ -49,36 +67,21 @@ fn gated_body(id: u64, admit: Option<u8>, run: Option<u8>) -> Vec<u8> {
 impl<const S: usize> ServiceRequest for GatedRequest<S> {
     const SERVICE: &'static str = SERVICES[S];
     const METHODS: &'static [&'static str] = &["run"];
-    type Response = u64;
-
-    fn method_index(&self) -> u32 {
-        0
-    }
+    type Response = rpc_core::Outcome<Run<S>>;
 }
 
-impl<const S: usize> CarryRequest<Bytes> for GatedRequest<S> {
-    fn write_request(self) -> Result<Vec<u8>, io::Error> {
-        Ok(gated_body(self.id, self.admit, self.run))
-    }
-
+impl<const S: usize> WriteReply<Bytes> for GatedRequest<S> {
     fn write_reply(
-        _method: u32,
-        reply: u64,
-    ) -> Result<Result<Vec<u8>, Vec<u8>>, CarryError<io::Error>> {
-        Ok(Ok(reply.to_be_bytes().to_vec()))
-    }
-
-    fn read_reply(
-        _method: u32,
-        _reply: Result<Vec<u8>, Vec<u8>>,
-    ) -> Result<u64, CarryError<io::Error>> {
-        unreachable!("the server never reads a reply")
+        reply: rpc_core::Outcome<Run<S>>,
+    ) -> Result<Result<Vec<u8>, Vec<u8>>, io::Error> {
+        <Run<S> as CarryReply<Bytes>>::write_reply(reply)
     }
 }
 
 impl<const S: usize> ReadRequest<'_, Bytes> for GatedRequest<S> {
     fn read_request(_method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
         let invalid = || CarryError::Format(io::ErrorKind::InvalidData.into());
+        let (body, reply) = codec::read_call::<Bytes, Run<S>>(body).map_err(CarryError::Format)?;
         let (id, gates) = body.split_first_chunk::<8>().ok_or_else(invalid)?;
         let &[admit, run] = gates else {
             return Err(invalid());
@@ -88,6 +91,7 @@ impl<const S: usize> ReadRequest<'_, Bytes> for GatedRequest<S> {
             id: u64::from_be_bytes(*id),
             admit: gate(admit),
             run: gate(run),
+            reply,
         })
     }
 }
@@ -169,7 +173,7 @@ impl<const S: usize> ServiceDispatcher for Gated<S> {
                 };
                 shared.pass(req.run).await;
                 running.done("finished");
-                req.id
+                req.reply.send(Ok(req.id.to_be_bytes().to_vec()))
             });
             reply
         })

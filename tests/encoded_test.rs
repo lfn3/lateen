@@ -2,8 +2,8 @@
 // encoded requests with `Dispatchers`.
 
 use rpc::{
-    Body, CallError, Dispatchers, EncodedTransport, Postcard, ServiceRequest, TransportError,
-    WireResponse, codec, rpc,
+    Body, CallError, Dispatchers, EncodedTransport, Method, Postcard, TransportError, WireResponse,
+    codec, rpc,
 };
 use std::{
     collections::VecDeque,
@@ -192,11 +192,9 @@ async fn gives_up_after_its_attempts() {
 async fn dispatchers_refuse_an_unknown_service() {
     let dispatchers =
         Dispatchers::<Postcard>::new().register(TallyDispatcher::new(Runs::default()));
-    let req = TallyRequest::Bump(1);
-    let method = req.method_index();
-    let body = codec::encode_request::<Postcard, _>(req).unwrap();
+    let body = codec::encode_request::<Postcard, tally::Bump>(1).unwrap();
 
-    let reply = dispatchers.answer("Nope", method, body).await;
+    let reply = dispatchers.answer("Nope", tally::Bump::INDEX, body).await;
     assert!(matches!(
         reply,
         WireResponse::ProtocolError(msg) if msg == "unknown service: Nope"

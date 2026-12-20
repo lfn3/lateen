@@ -1,11 +1,13 @@
 //! A service with its messages, client and dispatcher written by hand, without
 //! `#[rpc]`.
 //!
-//! The service's requests and replies are each an enum with a variant per
-//! method. The enums are never sent whole: each frame carries one value, the
-//! method's argument or its result, written in the transport's format, with
-//! the method's index in the frame's header. What's written here is what
-//! `#[rpc]` would generate for this trait:
+//! Each method is a type of its own, which says where the method is sent,
+//! what it takes and what it returns. A call is to one method, and on the
+//! server each request carries the right to answer it with that method's
+//! reply, so neither side can mix up two methods' replies. Each frame
+//! carries one value, the method's argument or its result, written in the
+//! transport's format, with the method's index in the frame's header. What's
+//! written here is what `#[rpc]` would generate for this trait:
 //!
 //! ```rust,ignore
 //! #[rpc]
@@ -19,8 +21,9 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
-    ReadRequest, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    BoxFuture, CallError, CanFail, CannotFail, Carry, CarryError, CarryReply, Format, Method,
+    Outcome, Postcard, ReadRequest, Reply, ReplyTo, Server, ServiceDispatcher, ServiceRequest,
+    TcpTransport, Transport, WriteReply, codec,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -31,23 +34,61 @@ pub enum CounterError {
     Overflow,
 }
 
-// ---- Messages --------------------------------------------------------------
+// ---- Methods ---------------------------------------------------------------
 
 // Methods are sent by their index, so both sides must number them the same
-// way. Their names don't matter on the wire. Nothing is derived on the enums,
-// since they are never encoded whole.
+// way. Their names don't matter on the wire. The types are never made: they
+// only name a method.
 
-/// A call to one of the service's methods, holding its argument.
-pub enum CounterRequest {
-    Add(u64),
-    Total,
+/// `add`: adds to the total, and can fail.
+pub enum Add {}
+
+/// `total`: takes no argument, and cannot fail.
+pub enum Total {}
+
+impl Method for Add {
+    const SERVICE: &'static str = "Counter";
+    const NAME: &'static str = "add";
+    const INDEX: u32 = 0;
+    type Arg<'a> = u64;
+    /// A method that can fail replies with its `Ok` value or its error.
+    type Returns = CanFail<u64, CounterError>;
+    type Response = CounterResponse;
+
+    fn wrap(reply: Outcome<Self>) -> CounterResponse {
+        CounterResponse::Add(reply)
+    }
 }
 
-/// The reply to a `CounterRequest`, in a variant of the same name. A method
-/// that can fail replies with its `Result`.
+impl Method for Total {
+    const SERVICE: &'static str = "Counter";
+    const NAME: &'static str = "total";
+    const INDEX: u32 = 1;
+    /// A method without an argument sends `()`.
+    type Arg<'a> = ();
+    type Returns = CannotFail<u64>;
+    type Response = CounterResponse;
+
+    fn wrap(reply: Outcome<Self>) -> CounterResponse {
+        CounterResponse::Total(reply)
+    }
+}
+
+// ---- Messages --------------------------------------------------------------
+
+// Nothing is derived on the enums, since they are never encoded whole.
+
+/// A request as the server reads it: the method's argument, and the right
+/// to answer it.
+pub enum CounterRequest {
+    Add(u64, ReplyTo<Add>),
+    Total(ReplyTo<Total>),
+}
+
+/// The reply to a `CounterRequest`, whichever method it answers.
 pub enum CounterResponse {
-    Add(Result<u64, CounterError>),
-    Total(u64),
+    Add(Outcome<Add>),
+    Total(Outcome<Total>),
 }
 
 impl ServiceRequest for CounterRequest {
@@ -56,58 +97,21 @@ impl ServiceRequest for CounterRequest {
     /// The methods, in the order of their indexes.
     const METHODS: &'static [&'static str] = &["add", "total"];
     type Response = CounterResponse;
-
-    fn method_index(&self) -> u32 {
-        match self {
-            Self::Add(_) => 0,
-            Self::Total => 1,
-        }
-    }
 }
 
-/// How each method's argument and result are written, in any format that
-/// carries the types involved: with `Postcard`, any serde type.
-impl<F: Format> CarryRequest<F> for CounterRequest
+/// How each reply is written, in any format that carries the types
+/// involved: with `Postcard`, any serde type. Each method writes its own.
+impl<F: Format> WriteReply<F> for CounterRequest
 where
     u64: Carry<F>,
     CounterError: Carry<F>,
     (): Carry<F>,
 {
-    fn write_request(self) -> Result<F::Body, F::Error> {
-        match self {
-            Self::Add(amount) => F::encode(amount),
-            // A method without an argument sends `()`.
-            Self::Total => F::encode(()),
+    fn write_reply(reply: CounterResponse) -> Result<Result<F::Body, F::Body>, F::Error> {
+        match reply {
+            CounterResponse::Add(reply) => <Add as CarryReply<F>>::write_reply(reply),
+            CounterResponse::Total(reply) => <Total as CarryReply<F>>::write_reply(reply),
         }
-    }
-
-    /// A reply is the handler's `Ok` value or its `Err`, never the `Result`.
-    fn write_reply(
-        method: u32,
-        reply: CounterResponse,
-    ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>> {
-        let written = match (method, reply) {
-            (0, CounterResponse::Add(Ok(total))) => F::encode(total).map(Ok),
-            (0, CounterResponse::Add(Err(e))) => F::encode(e).map(Err),
-            (1, CounterResponse::Total(total)) => F::encode(total).map(Ok),
-            _ => return Err(CarryError::WrongReply),
-        };
-        written.map_err(CarryError::Format)
-    }
-
-    fn read_reply(
-        method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<CounterResponse, CarryError<F::Error>> {
-        let read = match (method, reply) {
-            (0, Ok(body)) => F::decode(body).map(|total| CounterResponse::Add(Ok(total))),
-            (0, Err(body)) => F::decode(body).map(|e| CounterResponse::Add(Err(e))),
-            (1, Ok(body)) => F::decode(body).map(CounterResponse::Total),
-            // `total` cannot fail.
-            (1, Err(_)) => return Err(CarryError::WrongReply),
-            _ => return Err(CarryError::UnknownMethod),
-        };
-        read.map_err(CarryError::Format)
     }
 }
 
@@ -148,10 +152,12 @@ where
     CounterError: Carry<F>,
     (): Carry<F>,
 {
+    /// Each method's request is read with its own type, which gives it the
+    /// right to answer.
     fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
         let read = match method {
-            0 => CarryFrom::read(msg).map(Self::Add),
-            1 => CarryFrom::read(msg).map(|()| Self::Total),
+            Add::INDEX => codec::read_call::<F, Add>(msg).map(|(n, reply)| Self::Add(n, reply)),
+            Total::INDEX => codec::read_call::<F, Total>(msg).map(|((), reply)| Self::Total(reply)),
             _ => return Err(CarryError::UnknownMethod),
         };
         read.map_err(CarryError::Format)
@@ -168,12 +174,14 @@ impl ServiceDispatcher for CounterDispatcher {
     type Request<'a> = CounterRequest;
 
     /// Admits each call at once, so calls on a connection run concurrently.
+    /// Each request is answered through its own `ReplyTo`, which takes only
+    /// its method's reply.
     fn dispatch<'a>(&'a self, req: CounterRequest) -> BoxFuture<'a, Reply<'a, CounterRequest>> {
         let handler = &self.handler;
         let reply: Reply<'a, CounterRequest> = Box::pin(async move {
             match req {
-                CounterRequest::Add(amount) => CounterResponse::Add(handler.add(amount).await),
-                CounterRequest::Total => CounterResponse::Total(handler.total().await),
+                CounterRequest::Add(amount, reply) => reply.send(handler.add(amount).await),
+                CounterRequest::Total(reply) => reply.send(Ok(handler.total().await)),
             }
         });
         Box::pin(std::future::ready(reply))
@@ -187,9 +195,12 @@ pub struct CounterClient<T: Transport> {
     transport: T,
 }
 
+/// A call is to one method, so it returns that method's reply.
 impl<T: Transport> CounterClient<T>
 where
-    CounterRequest: CarryRequest<T::Format>,
+    u64: Carry<T::Format>,
+    CounterError: Carry<T::Format>,
+    (): Carry<T::Format>,
 {
     pub fn new(transport: T) -> Self {
         Self { transport }
@@ -198,20 +209,12 @@ where
     /// A method that can fail: the handler's error comes back as
     /// `CallError::Service`.
     pub async fn add(&self, amount: u64) -> Result<u64, CallError<CounterError>> {
-        match self.transport.call(CounterRequest::Add(amount)).await {
-            Ok(CounterResponse::Add(reply)) => reply.map_err(CallError::Service),
-            Ok(_) => Err(CallError::Protocol("not the reply to `add`".into())),
-            // The transport's error has no `Service` variant to convert.
-            Err(e) => Err(e.widen()),
-        }
+        self.transport.call::<Add>(amount).await
     }
 
     /// A method that cannot fail and takes no argument.
     pub async fn total(&self) -> Result<u64, CallError<!>> {
-        match self.transport.call(CounterRequest::Total).await? {
-            CounterResponse::Total(total) => Ok(total),
-            _ => Err(CallError::Protocol("not the reply to `total`".into())),
-        }
+        self.transport.call::<Total>(()).await
     }
 }
 

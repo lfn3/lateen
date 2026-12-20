@@ -2,8 +2,7 @@
 //! one down without losing work.
 
 use rpc::{
-    CallError, CarryRequest, Listener, Postcard, Server, ServiceRequest, TcpTransport,
-    TransportError,
+    CallError, CarryMethod, Listener, Postcard, Server, TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
     rpc,
@@ -346,21 +345,21 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
         Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     tokio::spawn(server.serve_listener(listener));
 
-    let request = |number, req: JobRequest| {
+    fn request<M: CarryMethod<Postcard>>(number: u64, arg: M::Arg<'_>) -> Vec<u8> {
         let request = RequestItem {
             call: Some(CallId { session: 1, number }),
-            service: "Job".into(),
-            method: req.method_index(),
-            body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+            service: M::SERVICE.into(),
+            method: M::INDEX,
+            body: M::write_arg(arg).unwrap(),
         };
         Batch::of(request).to_bytes().unwrap()
-    };
+    }
     let mut stream = TcpStream::connect(addr).await.unwrap();
     hello(&mut stream).await;
-    write_frame(&mut stream, &request(1, JobRequest::Run))
+    write_frame(&mut stream, &request::<job::Run>(1, ()))
         .await
         .unwrap();
-    write_frame(&mut stream, &request(2, JobRequest::Hold))
+    write_frame(&mut stream, &request::<job::Hold>(2, ()))
         .await
         .unwrap();
     until(|| state.started.load(SeqCst) == 2).await;

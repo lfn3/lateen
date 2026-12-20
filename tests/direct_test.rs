@@ -216,12 +216,12 @@ impl ServiceDispatcher for Mailbox {
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
     fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
-            let RallyRequest::Hit(n) = req;
+            let RallyRequest::Hit(n, reply) = req;
             let (handled, handled_rx) = oneshot::channel();
             let _ = self.0.send((n, handled)).await;
             let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = handled_rx.await;
-                RallyResponse::Hit(())
+                reply.send(Ok(()))
             });
             reply
         })
@@ -318,11 +318,10 @@ impl ServiceDispatcher for Overlap {
             for _ in 0..3 {
                 tokio::task::yield_now().await;
             }
-            let RallyRequest::Hit(n) = req;
+            let RallyRequest::Hit(n, reply) = req;
             self.order.lock().unwrap().push(n);
             self.admitting.fetch_sub(1, Ordering::SeqCst);
-            let reply: Reply<'_, RallyRequest> =
-                Box::pin(std::future::ready(RallyResponse::Hit(())));
+            let reply: Reply<'_, RallyRequest> = Box::pin(std::future::ready(reply.send(Ok(()))));
             reply
         })
     }
@@ -399,13 +398,13 @@ impl ServiceDispatcher for GatedRally {
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
     fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
-            let RallyRequest::Hit(n) = req;
+            let RallyRequest::Hit(n, reply) = req;
             let _ = self.admitting.send(n);
             let _ = self.gate.clone().wait_for(|&open| open).await;
             let ran = self.ran.clone();
             let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = ran.send(n);
-                RallyResponse::Hit(())
+                reply.send(Ok(()))
             });
             reply
         })

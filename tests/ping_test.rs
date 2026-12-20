@@ -1,51 +1,5 @@
-use rpc::{CarryRequest, InMemoryTransport, Postcard, Server, ServiceRequest, TcpTransport, rpc};
+use rpc::{InMemoryTransport, Method, Postcard, Server, TcpTransport, rpc};
 use serde::{Deserialize, Serialize};
-
-/// Implements `CarryRequest` for a hand-written request type whose replies
-/// are all `()`, by sending the whole request as the method's argument.
-macro_rules! carry_whole_request {
-    ($request:ty) => {
-        impl<F: rpc::Format> rpc::CarryRequest<F> for $request
-        where
-            $request: rpc::Carry<F>,
-            (): rpc::Carry<F>,
-        {
-            fn write_request(self) -> Result<F::Body, F::Error> {
-                F::encode(self)
-            }
-
-            fn write_reply(
-                _: u32,
-                reply: (),
-            ) -> Result<Result<F::Body, F::Body>, rpc::CarryError<F::Error>> {
-                F::encode(reply).map(Ok).map_err(rpc::CarryError::Format)
-            }
-
-            fn read_reply(
-                _: u32,
-                reply: Result<F::Body, F::Body>,
-            ) -> Result<(), rpc::CarryError<F::Error>> {
-                match reply {
-                    Ok(body) => F::decode(body).map_err(rpc::CarryError::Format),
-                    Err(_) => Err(rpc::CarryError::WrongReply),
-                }
-            }
-        }
-
-        impl<F: rpc::Format> rpc::ReadRequest<'_, F> for $request
-        where
-            $request: rpc::Carry<F>,
-            (): rpc::Carry<F>,
-        {
-            fn read_request(
-                _: u32,
-                msg: F::Incoming<'_>,
-            ) -> Result<Self, rpc::CarryError<F::Error>> {
-                rpc::CarryFrom::read(msg).map_err(rpc::CarryError::Format)
-            }
-        }
-    };
-}
 
 // ── Message types ─────────────────────────────────────────────────────────────
 
@@ -358,15 +312,17 @@ async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite +
 
 /// The request a client sends to ping with `text`, as call `id`.
 fn ping_request(id: u64, text: &str) -> rpc::frame::RequestItem<Vec<u8>> {
-    let req = PingServiceRequest::Ping(PingRequest { text: text.into() });
     rpc::frame::RequestItem {
         call: Some(rpc::CallId {
             session: 1,
             number: id,
         }),
-        service: "PingService".into(),
-        method: req.method_index(),
-        body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+        service: ping_service::Ping::SERVICE.into(),
+        method: ping_service::Ping::INDEX,
+        body: rpc::codec::encode_request::<Postcard, ping_service::Ping>(PingRequest {
+            text: text.into(),
+        })
+        .unwrap(),
     }
 }
 
@@ -431,10 +387,7 @@ fn ping_reply(response: rpc::frame::ReplyItem<Vec<u8>>) -> PingResponse {
     let rpc::WireResponse::Ok(body) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    rpc::codec::decode_reply::<Postcard, PingServiceRequest>(0, rpc::WireResponse::Ok(body))
-        .map(|(PingServiceResponse::Ping(reply) | PingServiceResponse::Reject(reply))| reply)
-        .unwrap()
-        .unwrap()
+    rpc::codec::decode_reply::<Postcard, ping_service::Ping>(rpc::WireResponse::Ok(body)).unwrap()
 }
 
 #[tokio::test]
@@ -707,39 +660,21 @@ async fn tcp_handler_panic_is_protocol_error() {
 /// either returned a reply or panicked while polled. For the `Admit` methods,
 /// it is the admitting future that does.
 mod drop_panics {
-    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
-    use serde::{Deserialize, Serialize};
+    use rpc::{Reply, ServiceDispatcher};
     use std::{
         future::Future,
         pin::Pin,
         task::{Context, Poll},
     };
 
-    #[derive(Serialize, Deserialize)]
-    pub enum Request {
-        Ok,
-        PanicInPoll,
-        AdmitOk,
-        AdmitPanicInPoll,
+    /// Each method says how the dispatcher fails; none has a handler.
+    #[rpc::rpc]
+    pub trait DropPanics {
+        fn ok(&self);
+        fn panic_in_poll(&self);
+        fn admit_ok(&self);
+        fn admit_panic_in_poll(&self);
     }
-
-    impl ServiceRequest for Request {
-        const SERVICE: &'static str = "DropPanics";
-        const METHODS: &'static [&'static str] =
-            &["ok", "panic_in_poll", "admit_ok", "admit_panic_in_poll"];
-        type Response = ();
-
-        fn method_index(&self) -> u32 {
-            match self {
-                Self::Ok => 0,
-                Self::PanicInPoll => 1,
-                Self::AdmitOk => 2,
-                Self::AdmitPanicInPoll => 3,
-            }
-        }
-    }
-
-    carry_whole_request!(Request);
 
     pub struct Dispatcher;
 
@@ -766,25 +701,30 @@ mod drop_panics {
     }
 
     impl ServiceDispatcher for Dispatcher {
-        type Request<'a> = Request;
+        type Request<'a> = DropPanicsRequest;
 
-        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
-            let panic_in_poll = matches!(req, Request::PanicInPoll | Request::AdmitPanicInPoll);
-            match req {
-                Request::Ok | Request::PanicInPoll => {
-                    let reply: Reply<'_, Request> = Box::pin(PanicOnDrop {
-                        panic_in_poll,
-                        output: Some(()),
-                    });
-                    Box::pin(std::future::ready(reply))
-                }
-                Request::AdmitOk | Request::AdmitPanicInPoll => {
-                    let reply: Reply<'_, Request> = Box::pin(std::future::ready(()));
-                    Box::pin(PanicOnDrop {
-                        panic_in_poll,
-                        output: Some(reply),
-                    })
-                }
+        fn dispatch<'a>(
+            &'a self,
+            req: DropPanicsRequest,
+        ) -> rpc::BoxFuture<'a, Reply<'a, DropPanicsRequest>> {
+            let (admitting, panic_in_poll, replied) = match req {
+                DropPanicsRequest::Ok(reply) => (false, false, reply.send(Ok(()))),
+                DropPanicsRequest::PanicInPoll(reply) => (false, true, reply.send(Ok(()))),
+                DropPanicsRequest::AdmitOk(reply) => (true, false, reply.send(Ok(()))),
+                DropPanicsRequest::AdmitPanicInPoll(reply) => (true, true, reply.send(Ok(()))),
+            };
+            if admitting {
+                let reply: Reply<'_, DropPanicsRequest> = Box::pin(std::future::ready(replied));
+                Box::pin(PanicOnDrop {
+                    panic_in_poll,
+                    output: Some(reply),
+                })
+            } else {
+                let reply: Reply<'_, DropPanicsRequest> = Box::pin(PanicOnDrop {
+                    panic_in_poll,
+                    output: Some(replied),
+                });
+                Box::pin(std::future::ready(reply))
             }
         }
     }
@@ -792,8 +732,8 @@ mod drop_panics {
 
 #[tokio::test]
 async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
-    use drop_panics::Request;
-    use rpc::{CallError, ServiceRequest, Transport};
+    use rpc::CallError;
+    use std::future::IntoFuture;
 
     let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -802,19 +742,27 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
     let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
+    let client = drop_panics::DropPanicsClient::new(transport.clone());
+    let within = |call| tokio::time::timeout(std::time::Duration::from_secs(5), call);
 
-    let call = |req| tokio::time::timeout(std::time::Duration::from_secs(5), transport.call(req));
-
-    for (ok, panics) in [
-        (Request::Ok, Request::PanicInPoll),
-        (Request::AdmitOk, Request::AdmitPanicInPoll),
+    for (ok, panics, method) in [
+        (
+            client.ok().into_future(),
+            client.panic_in_poll().into_future(),
+            "panic_in_poll",
+        ),
+        (
+            client.admit_ok().into_future(),
+            client.admit_panic_in_poll().into_future(),
+            "admit_panic_in_poll",
+        ),
     ] {
         // The reply was ready before the drop panicked, so it is still sent.
-        call(ok).await.expect("no reply").unwrap();
+        within(ok).await.expect("no reply").unwrap();
 
         // Poll panicked, then the drop panicked too: still one protocol error.
-        let expected = format!("handler panicked: DropPanics.{}", panics.method());
-        let resp = call(panics).await.expect("no reply");
+        let expected = format!("handler panicked: DropPanics.{method}");
+        let resp = within(panics).await.expect("no reply");
         assert!(
             matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
             "got {resp:?}"
@@ -834,40 +782,30 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 /// returns a future, or for `Admit`, while admitting. Generated dispatchers
 /// can't: their work is all inside the reply.
 mod dispatch_panics {
-    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
-    use serde::{Deserialize, Serialize};
+    use rpc::{Reply, ServiceDispatcher};
 
-    #[derive(Clone, Copy, Serialize, Deserialize)]
-    pub enum Request {
-        Boom,
-        Admit,
+    /// Each method says how the dispatcher fails; none has a handler.
+    #[rpc::rpc]
+    pub trait DispatchPanics {
+        fn boom(&self);
+        fn admit(&self);
     }
-
-    impl ServiceRequest for Request {
-        const SERVICE: &'static str = "DispatchPanics";
-        const METHODS: &'static [&'static str] = &["boom", "admit"];
-        type Response = ();
-
-        fn method_index(&self) -> u32 {
-            match self {
-                Self::Boom => 0,
-                Self::Admit => 1,
-            }
-        }
-    }
-
-    carry_whole_request!(Request);
 
     pub struct Dispatcher;
 
     impl ServiceDispatcher for Dispatcher {
-        type Request<'a> = Request;
+        type Request<'a> = DispatchPanicsRequest;
 
-        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
+        fn dispatch<'a>(
+            &'a self,
+            req: DispatchPanicsRequest,
+        ) -> rpc::BoxFuture<'a, Reply<'a, DispatchPanicsRequest>> {
             match req {
-                Request::Boom => panic!("dispatch bug"),
-                Request::Admit => Box::pin(std::future::poll_fn(
-                    |_| -> std::task::Poll<Reply<'_, Request>> { panic!("admission bug") },
+                DispatchPanicsRequest::Boom(_) => panic!("dispatch bug"),
+                DispatchPanicsRequest::Admit(_) => Box::pin(std::future::poll_fn(
+                    |_| -> std::task::Poll<Reply<'_, DispatchPanicsRequest>> {
+                        panic!("admission bug")
+                    },
                 )),
             }
         }
@@ -876,50 +814,40 @@ mod dispatch_panics {
 
 /// A request whose `Deserialize` panics, before the handler is known.
 mod decode_panics {
-    use rpc::{ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Deserializer, Serialize};
 
     #[derive(Serialize)]
-    pub struct Request;
+    pub struct Bomb;
 
-    impl<'de> Deserialize<'de> for Request {
+    impl<'de> Deserialize<'de> for Bomb {
         fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
             panic!("decode bug");
         }
     }
 
-    impl ServiceRequest for Request {
-        const SERVICE: &'static str = "DecodePanics";
-        const METHODS: &'static [&'static str] = &["m"];
-        type Response = ();
-
-        fn method_index(&self) -> u32 {
-            0
-        }
+    #[rpc::rpc]
+    pub trait DecodePanics {
+        fn m(&self, bomb: Bomb);
     }
 
-    carry_whole_request!(Request);
+    pub struct Handler;
 
-    pub struct Dispatcher;
-
-    impl ServiceDispatcher for Dispatcher {
-        type Request<'a> = Request;
-
-        fn dispatch<'a>(&'a self, _req: Request) -> rpc::BoxFuture<'a, rpc::Reply<'a, Request>> {
-            let reply: rpc::Reply<'_, Request> = Box::pin(std::future::ready(()));
-            Box::pin(std::future::ready(reply))
-        }
+    impl DecodePanics for Handler {
+        fn m(&self, _: Bomb) {}
     }
 }
 
 #[tokio::test]
 async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
-    use rpc::{CallError, ServiceRequest, Transport};
+    use rpc::{BoxFuture, CallError, TransportError};
+    use std::future::IntoFuture;
 
     let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
         .register(dispatch_panics::Dispatcher)
-        .register(decode_panics::Dispatcher);
+        .register(decode_panics::DecodePanicsDispatcher::new(
+            decode_panics::Handler,
+        ));
     let port = start_server_with(server).await;
     let transport = TcpTransport::<Postcard>::connect(format!("127.0.0.1:{port}"))
         .await
@@ -928,24 +856,35 @@ async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
         tokio::time::timeout(std::time::Duration::from_secs(5), call)
     }
 
-    for req in [
-        dispatch_panics::Request::Boom,
-        dispatch_panics::Request::Admit,
-    ] {
-        let resp = within(transport.call(req))
+    let client = dispatch_panics::DispatchPanicsClient::new(transport.clone());
+    let calls: [(&str, _, BoxFuture<'_, Result<(), TransportError>>); 2] = [
+        (
+            "boom",
+            client.boom().into_future(),
+            Box::pin(client.boom().fire_and_forget()),
+        ),
+        (
+            "admit",
+            client.admit().into_future(),
+            Box::pin(client.admit().fire_and_forget()),
+        ),
+    ];
+    for (method, call, tell) in calls {
+        let resp = within(call)
             .await
             .expect("no reply to a call whose dispatcher panicked");
-        let expected = format!("handler panicked: DispatchPanics.{}", req.method());
+        let expected = format!("handler panicked: DispatchPanics.{method}");
         assert!(
             matches!(&resp, Err(CallError::Protocol(m)) if *m == expected),
             "got {resp:?}"
         );
 
         // Without a reply wanted, the panic is dropped.
-        transport.fire_and_forget(req).await.unwrap();
+        tell.await.unwrap();
     }
 
-    let resp = within(transport.call(decode_panics::Request))
+    let decodes = decode_panics::DecodePanicsClient::new(transport.clone());
+    let resp = within(decodes.m(decode_panics::Bomb).into_future())
         .await
         .expect("no reply to a call whose request panicked while decoding");
     assert!(
@@ -1007,39 +946,4 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
         .expect("call after an oversized response hung")
         .unwrap();
     assert_eq!(small, vec![0; 16]);
-}
-
-/// A hand-written `PingService` dispatcher that answers every call with the
-/// reply to `reject`.
-struct WrongReply;
-
-impl rpc::ServiceDispatcher for WrongReply {
-    type Request<'a> = PingServiceRequest;
-
-    fn dispatch<'a>(
-        &'a self,
-        _req: PingServiceRequest,
-    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, PingServiceRequest>> {
-        let reply: rpc::Reply<'_, PingServiceRequest> = Box::pin(async {
-            PingServiceResponse::Reject(Ok(PingResponse {
-                echo: "wrong".into(),
-            }))
-        });
-        Box::pin(std::future::ready(reply))
-    }
-}
-
-#[tokio::test]
-async fn reply_to_another_method_is_protocol_error() {
-    let transport = InMemoryTransport::<Postcard>::builder()
-        .register(WrongReply)
-        .build();
-    let err = PingServiceClient::new(transport)
-        .ping(PingRequest { text: "x".into() })
-        .await
-        .unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
-        panic!("expected CallError::Protocol, got {err:?}");
-    };
-    assert_eq!(msg, "the server did not answer `ping` with its reply");
 }

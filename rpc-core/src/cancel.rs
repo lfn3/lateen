@@ -1,6 +1,9 @@
 //! Stopping requests in flight when a [`Shutdown`] is triggered.
 
-use crate::{BoxFuture, CallError, Shutdown, Transport, TransportError, transport::CarryRequest};
+use crate::{
+    BoxFuture, CallError, Shutdown, Transport, TransportError,
+    transport::{CarryMethod, ErrOf, OkOf},
+};
 use std::{
     future::{Future, poll_fn},
     pin::pin,
@@ -36,7 +39,7 @@ use std::{
 /// let transport = transport.cancel_on(shutdown.clone());
 ///
 /// shutdown.trigger();
-/// let refused = transport.call(GreeterRequest::Greet("ferris".into())).await;
+/// let refused = transport.call::<Greet>("ferris".into()).await;
 /// assert!(matches!(
 ///     refused,
 ///     Err(CallError::Transport(TransportError::ShuttingDown))
@@ -66,26 +69,26 @@ impl<T> CancelOn<T> {
 impl<T: Transport> Transport for CancelOn<T> {
     type Format = T::Format;
 
-    async fn call<R: CarryRequest<Self::Format>>(
+    async fn call<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
-    ) -> Result<R::Response, CallError<!>> {
+        arg: M::Arg<'a>,
+    ) -> Result<OkOf<M>, CallError<ErrOf<M>>> {
         if self.shutdown.is_triggered() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
         }
-        until_triggered(self.transport.call(req), &self.shutdown)
+        until_triggered(self.transport.call::<M>(arg), &self.shutdown)
             .await
             .unwrap_or(Err(CallError::Transport(TransportError::ConnectionClosed)))
     }
 
-    async fn fire_and_forget<R: CarryRequest<Self::Format>>(
+    async fn fire_and_forget<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
+        arg: M::Arg<'a>,
     ) -> Result<(), TransportError> {
         if self.shutdown.is_triggered() {
             return Err(TransportError::ShuttingDown);
         }
-        until_triggered(self.transport.fire_and_forget(req), &self.shutdown)
+        until_triggered(self.transport.fire_and_forget::<M>(arg), &self.shutdown)
             .await
             .unwrap_or(Err(TransportError::ConnectionClosed))
     }

@@ -207,15 +207,17 @@ impl ServiceDispatcher for Journal {
         #[allow(clippy::async_yields_async)]
         Box::pin(async move {
             tokio::task::yield_now().await;
-            if let DeskRequest::Note(text) = &req {
+            if let DeskRequest::Note(text, _) = &req {
                 self.admitted.lock().unwrap().push(text.to_string());
             }
             let reply: Reply<'a, DeskRequest<'a>> = Box::pin(async move {
                 tokio::task::yield_now().await;
                 match req {
-                    DeskRequest::Shout(word) => DeskResponse::Shout(format!("{word}!")),
-                    DeskRequest::Note(_) => DeskResponse::Note(()),
-                    _ => DeskResponse::Place(Err("closed".into())),
+                    DeskRequest::Shout(word, reply) => reply.send(Ok(format!("{word}!"))),
+                    DeskRequest::Note(_, reply) => reply.send(Ok(())),
+                    DeskRequest::Place(_, reply) => reply.send(Err("closed".into())),
+                    DeskRequest::Value(_, reply) => reply.send(Ok(0)),
+                    DeskRequest::Notes(reply) => reply.send(Ok(Vec::new())),
                 }
             });
             reply

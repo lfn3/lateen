@@ -5,7 +5,7 @@ use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use rpc::{
-    CallError, Carry, CarryRequest, DirectTransport, Format, InMemoryTransport, Postcard, Server,
+    CallError, Carry, CarryMethod, DirectTransport, Format, InMemoryTransport, Postcard, Server,
     Shutdown, TcpTransport, Transport, TransportError, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
@@ -78,9 +78,8 @@ fn frame(id: Option<u64>, service: &str, method: u32, body: Vec<u8>) -> Vec<u8> 
 }
 
 /// The frame a client sends for `req`.
-fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
-    let method = req.method_index();
-    frame(id, R::SERVICE, method, req.write_request().unwrap())
+fn request<'a, M: CarryMethod<Postcard>>(id: Option<u64>, arg: M::Arg<'a>) -> Vec<u8> {
+    frame(id, M::SERVICE, M::INDEX, M::write_arg(arg).unwrap())
 }
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
@@ -180,8 +179,8 @@ async fn gets_no_response_over_tcp() {
 
     let note = Postcard::encode(String::from("hi")).unwrap();
     for frame in [
-        request(None, NotesRequest::Note("hi".into())),
-        request(None, NotesRequest::Ping),
+        request::<notes::Note>(None, "hi".into()),
+        request::<notes::Ping>(None, ()),
         // Ones the server cannot route are dropped too: an unknown service,
         // an unknown method, and arguments that don't decode.
         frame(None, "Nowhere", 0, note),
@@ -190,7 +189,7 @@ async fn gets_no_response_over_tcp() {
     ] {
         write_frame(&mut stream, &frame).await.unwrap();
     }
-    let ping = request(Some(3), NotesRequest::Ping);
+    let ping = request::<notes::Ping>(Some(3), ());
     write_frame(&mut stream, &ping).await.unwrap();
 
     assert_eq!(read_reply(&mut stream).await.call.number, 3);
@@ -208,7 +207,7 @@ async fn gets_no_response_over_tcp() {
 async fn unroutable_is_dropped_in_memory() {
     let transport = InMemoryTransport::<Postcard>::builder().build();
     transport
-        .fire_and_forget(NotesRequest::Note("lost".into()))
+        .fire_and_forget::<notes::Note>("lost".into())
         .await
         .unwrap();
 }
@@ -266,9 +265,9 @@ async fn runs_when_read_after_shutdown_starts() {
     shutdown.trigger();
     read_going_away(&mut stream).await;
 
-    let note = request(None, NotesRequest::Note("late".into()));
+    let note = request::<notes::Note>(None, "late".into());
     write_frame(&mut stream, &note).await.unwrap();
-    let ping = request(Some(5), NotesRequest::Ping);
+    let ping = request::<notes::Ping>(Some(5), ());
     write_frame(&mut stream, &ping).await.unwrap();
 
     let refusal = read_reply(&mut stream).await;
@@ -374,7 +373,7 @@ pub trait Inbox {
 /// they were sent. The queue is bounded, so admitting waits while it is full.
 /// Written by hand for the `Inbox` trait's messages.
 mod mailbox {
-    use super::{InboxRequest, InboxResponse};
+    use super::InboxRequest;
     use rpc::{BoxFuture, Reply, ServiceDispatcher};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, oneshot};
@@ -410,13 +409,11 @@ mod mailbox {
         #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
         fn dispatch<'a>(&'a self, req: InboxRequest) -> BoxFuture<'a, Reply<'a, InboxRequest>> {
             Box::pin(async move {
-                let InboxRequest::Push(n) = req;
+                let InboxRequest::Push(n, reply) = req;
                 let (tx, rx) = oneshot::channel();
                 let _ = self.0.send((n, tx)).await;
                 let reply: Reply<'_, InboxRequest> =
-                    Box::pin(
-                        async move { InboxResponse::Push(rx.await.expect("the worker stopped")) },
-                    );
+                    Box::pin(async move { reply.send(Ok(rx.await.expect("the worker stopped"))) });
                 reply
             })
         }
@@ -536,10 +533,10 @@ impl rpc::ServiceDispatcher for Gated {
     ) -> rpc::BoxFuture<'a, rpc::Reply<'a, InboxRequest>> {
         Box::pin(async move {
             let _ = self.gate.clone().wait_for(|&open| open).await;
-            let InboxRequest::Push(n) = req;
+            let InboxRequest::Push(n, reply) = req;
             let _ = self.admitted.send(n);
             let reply: rpc::Reply<'_, InboxRequest> =
-                Box::pin(std::future::ready(InboxResponse::Push(n)));
+                Box::pin(std::future::ready(reply.send(Ok(n))));
             reply
         })
     }

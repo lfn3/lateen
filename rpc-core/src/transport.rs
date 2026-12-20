@@ -1,11 +1,13 @@
 use crate::{
-    BoxFuture, CallError, CancelOn, Format, Shutdown, WireResponse, codec,
+    BoxFuture, CallError, CancelOn, Carry, CarryFrom, Format, Shutdown, WireResponse, codec,
     dispatch::CatchUnwind,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
 };
 use std::{
+    convert::Infallible,
     future::Future,
+    marker::PhantomData,
     panic,
     sync::{
         Arc,
@@ -14,12 +16,209 @@ use std::{
     task::Poll,
 };
 
-/// A call to one of a service's methods: usually an enum with one variant per
-/// method, holding that method's argument.
+/// One method of a service: where it is sent, what it takes and what it
+/// returns. Each method has a type of its own that implements this and is
+/// never made: `#[rpc]` generates them in a module named after the trait,
+/// such as `greeter::Greet` for the `greet` method of `Greeter`.
 ///
-/// `#[rpc]` generates one, `XxxRequest`, with its reply type `XxxResponse`,
-/// and implements [`CarryRequest`] for it, which says how its argument and
-/// reply are written in each format.
+/// A [`Call`](crate::Call), and a [`Transport`] call, is to one method, so
+/// its argument and reply are that method's. On the server, a request carries
+/// a [`ReplyTo`] for its method, the only way to make its reply.
+pub trait Method: 'static {
+    /// The name of the method's service on the wire.
+    const SERVICE: &'static str;
+
+    /// The method's name, for messages and logs.
+    const NAME: &'static str;
+
+    /// The method's index in its service's
+    /// [`METHODS`](ServiceRequest::METHODS): what is sent to call it.
+    const INDEX: u32;
+
+    /// The argument, which may borrow for `'a`. A method without one takes
+    /// `()`.
+    type Arg<'a>: Send;
+
+    /// What the handler returns: [`CanFail`] or [`CannotFail`].
+    type Returns: Returns;
+
+    /// The replies of the method's service, which its dispatcher returns.
+    type Response;
+
+    /// The reply to this method, as one of its service's replies.
+    fn wrap(reply: Outcome<Self>) -> Self::Response;
+}
+
+/// What a method's handler returns: `Ok` on success, `Err` on failure.
+///
+/// Implemented by [`CanFail`] and [`CannotFail`], which say whether the
+/// handler's error is sent.
+pub trait Returns {
+    /// The handler's value on success.
+    type Ok;
+    /// The handler's error: `!` for a method that cannot fail.
+    type Err;
+}
+
+/// [`Method::Returns`] for a method whose handler returns `Result<T, E>`.
+/// The reply is `T` or `E`.
+pub struct CanFail<T, E>(Infallible, PhantomData<fn() -> (T, E)>);
+
+/// [`Method::Returns`] for a method whose handler cannot fail. The reply is
+/// always `T`, and an error in its place is a protocol error.
+pub struct CannotFail<T>(Infallible, PhantomData<fn() -> T>);
+
+impl<T, E> Returns for CanFail<T, E> {
+    type Ok = T;
+    type Err = E;
+}
+
+impl<T> Returns for CannotFail<T> {
+    type Ok = T;
+    type Err = !;
+}
+
+/// The value of method `M`'s handler: its `Ok` or its `Err`.
+pub type Outcome<M> = Result<OkOf<M>, ErrOf<M>>;
+
+/// What a successful call to method `M` returns.
+pub type OkOf<M> = <<M as Method>::Returns as Returns>::Ok;
+
+/// The error of method `M`'s handler, which a call returns as
+/// [`CallError::Service`]: `!` if it cannot fail.
+pub type ErrOf<M> = <<M as Method>::Returns as Returns>::Err;
+
+/// How format `F` writes and reads a reply of shape `Self`.
+///
+/// A frame carries one value: `Ok` holds the handler's `Ok` value, and `Err`
+/// its error.
+pub trait CarryReturns<F: Format>: Returns {
+    /// Writes `reply` as a reply body.
+    #[allow(clippy::type_complexity)]
+    fn write(reply: Result<Self::Ok, Self::Err>) -> Result<Result<F::Body, F::Body>, F::Error>;
+
+    /// Reads a reply body, as [`write`](Self::write) wrote it.
+    #[allow(clippy::type_complexity)]
+    fn read(
+        reply: Result<F::Body, F::Body>,
+    ) -> Result<Result<Self::Ok, Self::Err>, CarryError<F::Error>>;
+}
+
+impl<F: Format, T: Carry<F>, E: Carry<F>> CarryReturns<F> for CanFail<T, E> {
+    fn write(reply: Result<T, E>) -> Result<Result<F::Body, F::Body>, F::Error> {
+        match reply {
+            Ok(value) => F::encode(value).map(Ok),
+            Err(error) => F::encode(error).map(Err),
+        }
+    }
+
+    fn read(reply: Result<F::Body, F::Body>) -> Result<Result<T, E>, CarryError<F::Error>> {
+        match reply {
+            Ok(body) => F::decode(body).map(Ok),
+            Err(body) => F::decode(body).map(Err),
+        }
+        .map_err(CarryError::Format)
+    }
+}
+
+impl<F: Format, T: Carry<F>> CarryReturns<F> for CannotFail<T> {
+    fn write(reply: Result<T, !>) -> Result<Result<F::Body, F::Body>, F::Error> {
+        let Ok(value) = reply;
+        F::encode(value).map(Ok)
+    }
+
+    fn read(reply: Result<F::Body, F::Body>) -> Result<Result<T, !>, CarryError<F::Error>> {
+        match reply {
+            Ok(body) => F::decode(body).map(Ok).map_err(CarryError::Format),
+            Err(_) => Err(CarryError::WrongReply),
+        }
+    }
+}
+
+/// A method whose replies format `F` carries: every [`Method`] whose
+/// [`Returns`] is [`CarryReturns<F>`](CarryReturns).
+pub trait CarryReply<F: Format>: Method {
+    /// Writes the handler's value as a reply body.
+    #[allow(clippy::type_complexity)]
+    fn write_reply(reply: Outcome<Self>) -> Result<Result<F::Body, F::Body>, F::Error>;
+
+    /// Reads a reply body, as [`write_reply`](Self::write_reply) wrote it.
+    fn read_reply(reply: Result<F::Body, F::Body>) -> Result<Outcome<Self>, CarryError<F::Error>>;
+}
+
+impl<F: Format, M: Method<Returns: CarryReturns<F>>> CarryReply<F> for M {
+    fn write_reply(reply: Outcome<Self>) -> Result<Result<F::Body, F::Body>, F::Error> {
+        <M::Returns as CarryReturns<F>>::write(reply)
+    }
+
+    fn read_reply(reply: Result<F::Body, F::Body>) -> Result<Outcome<Self>, CarryError<F::Error>> {
+        <M::Returns as CarryReturns<F>>::read(reply)
+    }
+}
+
+/// A method whose arguments and replies format `F` carries: what a client
+/// needs to call it. Every [`CarryReply<F>`] whose argument is
+/// [`CarryFrom<'a, F>`](CarryFrom) for every `'a` is one.
+// Not generic over the argument's lifetime: futures holding a bound on one
+// trip rust-lang/rust#100013 when checked for `Send`.
+pub trait CarryMethod<F: Format>: CarryReply<F> {
+    /// Writes the argument as a request body.
+    fn write_arg(arg: Self::Arg<'_>) -> Result<F::Body, F::Error>;
+}
+
+impl<F: Format, M: CarryReply<F>> CarryMethod<F> for M
+where
+    for<'a> M::Arg<'a>: CarryFrom<'a, F>,
+{
+    fn write_arg(arg: Self::Arg<'_>) -> Result<F::Body, F::Error> {
+        F::encode(arg)
+    }
+}
+
+/// The right to reply to one request to method `M`. A request read on the
+/// server carries one, and [`send`](Self::send) is the only way to make a
+/// [`Replied`], so a dispatcher cannot answer with another method's reply.
+///
+/// [`codec::read_call`] makes one, with the request's argument.
+#[must_use = "a request is answered by sending its reply"]
+pub struct ReplyTo<M>(PhantomData<fn() -> M>);
+
+impl<M: Method> ReplyTo<M> {
+    // Crate-private: only reading a request to `M` makes one.
+    pub(crate) fn new() -> Self {
+        Self(PhantomData)
+    }
+
+    /// The reply holding the handler's value.
+    pub fn send(self, reply: Outcome<M>) -> Replied<M::Response> {
+        Replied(M::wrap(reply))
+    }
+}
+
+impl<M> std::fmt::Debug for ReplyTo<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyTo")
+    }
+}
+
+/// A dispatcher's reply to a request: one of its service's replies `Resp`,
+/// made by the request's [`ReplyTo`].
+pub struct Replied<Resp>(Resp);
+
+impl<Resp> Replied<Resp> {
+    /// The reply it holds.
+    pub fn into_inner(self) -> Resp {
+        self.0
+    }
+}
+
+/// The requests a service's server reads: usually an enum with one variant
+/// per method, holding that method's argument and its [`ReplyTo`].
+///
+/// `#[rpc]` generates one, `XxxRequest`, with its reply type `XxxResponse`
+/// and a [`Method`] per method, and implements [`WriteReply`] and
+/// [`ReadRequest`] for it. A client calls one method at a time, with
+/// [`Transport::call`] or a [`Call`](crate::Call), and never makes one.
 ///
 /// # Writing one by hand
 ///
@@ -30,11 +229,7 @@ use std::{
 /// # #[tokio::main]
 /// # async fn main() {
 /// let transport = InMemoryTransport::<Direct>::builder().register(Greeter).build();
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let reply = transport.call::<Greet>("ferris".into()).await.unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -43,20 +238,12 @@ pub trait ServiceRequest: Sized + Send {
     const SERVICE: &'static str;
 
     /// The names of the service's methods. A method is sent as its index in
-    /// this list.
+    /// this list, its [`Method::INDEX`].
     const METHODS: &'static [&'static str];
 
-    /// The service's reply to any of its requests.
+    /// The service's replies: usually an enum with one variant per method,
+    /// holding its [`Outcome`].
     type Response: 'static;
-
-    /// The index in [`METHODS`](Self::METHODS) of the method this request
-    /// calls.
-    fn method_index(&self) -> u32;
-
-    /// The name of the method this request calls, for messages and logs.
-    fn method(&self) -> &'static str {
-        method_name::<Self>(self.method_index())
-    }
 }
 
 /// The name of method `index` of `R`, or `"?"` if it has none.
@@ -68,36 +255,21 @@ pub(crate) fn method_name<R: ServiceRequest>(index: u32) -> &'static str {
         .unwrap_or("?")
 }
 
-/// How a service's requests and replies are written in format `F`.
+/// How a service's replies are written in format `F`.
 ///
-/// A frame carries one value: a request carries its method's argument, with
-/// the method's index in the frame's header, and a reply carries the
-/// handler's `Ok` value or its `Err`. The request and response enums are
-/// never encoded whole.
+/// A frame carries one value: a reply carries the handler's `Ok` value or
+/// its `Err`, as its method's [`CarryReply::write_reply`] writes it. The
+/// response enum is never encoded whole.
 ///
 /// `#[rpc]` implements this for every format that carries the service's
-/// argument, result and error types (see [`CarryFrom`](crate::CarryFrom)),
-/// along with [`ReadRequest`]. See [`ServiceRequest`] for an implementation
-/// written by hand.
-pub trait CarryRequest<F: Format>: ServiceRequest {
-    /// Writes this request's argument. A method without one writes `()`.
-    fn write_request(self) -> Result<F::Body, F::Error>;
-
-    /// Writes the reply to method `method`: `Ok` holds the handler's `Ok`
-    /// value, or the whole value of a method that cannot fail, and `Err`
-    /// holds its error.
+/// argument, result and error types (see [`CarryFrom`]), along with
+/// [`ReadRequest`]. See [`ServiceRequest`] for an implementation written by
+/// hand.
+pub trait WriteReply<F: Format>: ServiceRequest {
+    /// Writes `reply`: `Ok` holds the handler's `Ok` value, and `Err` its
+    /// error.
     #[allow(clippy::type_complexity)]
-    fn write_reply(
-        method: u32,
-        reply: Self::Response,
-    ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>>;
-
-    /// Reads the reply to method `method`, as [`write_reply`](Self::write_reply)
-    /// wrote it.
-    fn read_reply(
-        method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<Self::Response, CarryError<F::Error>>;
+    fn write_reply(reply: Self::Response) -> Result<Result<F::Body, F::Body>, F::Error>;
 }
 
 /// How a service's requests are read from messages in format `F` borrowed
@@ -105,20 +277,20 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
 /// frame it arrived in.
 ///
 /// A request that borrows nothing implements this for every `'a`.
-pub trait ReadRequest<'a, F: Format>: CarryRequest<F> {
-    /// Reads the argument of method `method` from `msg`.
+pub trait ReadRequest<'a, F: Format>: WriteReply<F> {
+    /// Reads the request to method `method` from `msg`, with
+    /// [`codec::read_call`] for that method.
     fn read_request(method: u32, msg: F::Incoming<'a>) -> Result<Self, CarryError<F::Error>>;
 }
 
-/// Why a [`CarryRequest`] or [`ReadRequest`] could not write or read a
-/// message.
+/// Why a reply or request could not be written or read.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CarryError<E> {
     /// The service has no method with that index.
     UnknownMethod,
-    /// The reply is not one the method gives: another method's, or an error
-    /// from a method that cannot fail.
+    /// The reply is not one the method gives: an error from a method that
+    /// cannot fail.
     WrongReply,
     /// The format could not write or read the value.
     Format(E),
@@ -129,25 +301,24 @@ pub enum CarryError<E> {
 /// Implementations are responsible for framing, routing, and (for TCP)
 /// multiplexing concurrent in-flight requests.
 pub trait Transport: Clone + Send + Sync + 'static {
-    /// How this transport writes messages. A service runs over it if its
-    /// requests [`CarryRequest`] this format.
+    /// How this transport writes messages. A method can be called over it if
+    /// it is a [`CarryMethod`] of this format.
     type Format: Format;
 
-    /// Sends `req` to its service and waits for the reply.
-    ///
-    /// The error is never `CallError::Service`: a handler's own error is part
-    /// of the reply.
-    fn call<R: CarryRequest<Self::Format>>(
+    /// Calls method `M` with `arg` and waits for the reply. The handler's
+    /// error is [`CallError::Service`].
+    fn call<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
-    ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send;
+        arg: M::Arg<'a>,
+    ) -> impl Future<Output = Result<OkOf<M>, CallError<ErrOf<M>>>> + Send;
 
-    /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
-    /// means it was queued to be sent, not that it ran: the server drops one
-    /// it cannot route. Waits while the transport's send queue is full.
-    fn fire_and_forget<R: CarryRequest<Self::Format>>(
+    /// Sends a request to method `M` with `arg` as a fire-and-forget request,
+    /// which gets no reply. `Ok` means it was queued to be sent, not that it
+    /// ran: the server drops one it cannot route. Waits while the transport's
+    /// send queue is full.
+    fn fire_and_forget<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
+        arg: M::Arg<'a>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Waits until every request queued before it has been sent, failing if
@@ -171,7 +342,7 @@ pub type Body<F> = <F as Format>::Body;
 /// Sends requests already encoded, each to a named service and method, with
 /// replies still encoded.
 ///
-/// Every `EncodedTransport` is a [`Transport`]: it encodes each request's
+/// Every `EncodedTransport` is a [`Transport`]: it encodes each call's
 /// argument with [`codec::encode_request`] and sends it with
 /// [`call_encoded`](Self::call_encoded) or
 /// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
@@ -218,25 +389,22 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
 impl<T: EncodedTransport> Transport for T {
     type Format = T::Format;
 
-    async fn call<R: CarryRequest<Self::Format>>(
+    async fn call<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
-    ) -> Result<R::Response, CallError<!>> {
-        let method = req.method_index();
-        let body = codec::encode_request(req)?;
-        let wire = self.call_encoded(R::SERVICE, method, body).await?;
-        codec::decode_reply::<T::Format, R>(method, wire)
+        arg: M::Arg<'a>,
+    ) -> Result<OkOf<M>, CallError<ErrOf<M>>> {
+        let body = codec::encode_request::<T::Format, M>(arg)?;
+        let wire = self.call_encoded(M::SERVICE, M::INDEX, body).await?;
+        codec::decode_reply::<T::Format, M>(wire)
     }
 
-    async fn fire_and_forget<R: CarryRequest<Self::Format>>(
+    async fn fire_and_forget<'a, M: CarryMethod<Self::Format>>(
         &self,
-        req: R,
+        arg: M::Arg<'a>,
     ) -> Result<(), TransportError> {
-        let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
-        self.fire_and_forget_encoded(R::SERVICE, method, body).await
+        let body = M::write_arg(arg).map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        self.fire_and_forget_encoded(M::SERVICE, M::INDEX, body)
+            .await
     }
 
     async fn flush(&self) -> Result<(), TransportError> {
@@ -307,7 +475,8 @@ pub trait RpcSource: Send + 'static {
 pub trait ServiceDispatcher: Send + Sync + 'static {
     /// The requests it answers. They may borrow, for `'a`, from the frame
     /// they were read from; one that borrows nothing is the same type for
-    /// every `'a`: `type Request<'a> = GreeterRequest;`.
+    /// every `'a`: `type Request<'a> = GreeterRequest;`. Each carries the
+    /// [`ReplyTo`] that makes its reply.
     type Request<'a>: ServiceRequest;
 
     /// Dispatches a request in two steps. The returned future *admits* it,
@@ -333,9 +502,9 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
 /// The reply type of request `R`.
 pub type Response<R> = <R as ServiceRequest>::Response;
 
-/// Runs request `R` to completion, producing its reply. It may borrow for
-/// `'a`, as the request may.
-pub type Reply<'a, R> = BoxFuture<'a, Response<R>>;
+/// Runs request `R` to completion, producing its reply, which the request's
+/// [`ReplyTo`] made. It may borrow for `'a`, as the request may.
+pub type Reply<'a, R> = BoxFuture<'a, Replied<Response<R>>>;
 
 /// The request of dispatcher `D` that borrows for `'a`.
 pub(crate) type RequestOf<'a, D> = <D as ServiceDispatcher>::Request<'a>;
@@ -435,7 +604,7 @@ where
     // first runs where they run it, not as part of admitting.
     handover().await;
     let resp = caught(reply).await;
-    codec::encode_reply::<F, RequestOf<'_, D>>(method, resp)
+    codec::encode_reply::<F, RequestOf<'_, D>>(resp.into_inner())
 }
 
 /// Returns `Pending` once, then `Ready`.

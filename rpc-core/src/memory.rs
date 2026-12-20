@@ -1,7 +1,7 @@
 use crate::{
     CallError, Dispatchers, Format, Shutdown, TransportError, WireResponse, codec,
     local::Local,
-    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
+    transport::{CarryMethod, ErrOf, OkOf, ReadRequest, ServiceDispatcher, Transport},
 };
 use std::sync::Arc;
 
@@ -122,30 +122,32 @@ impl<F: Format> InMemoryTransport<F> {
 impl<F: Format> Transport for InMemoryTransport<F> {
     type Format = F;
 
-    async fn call<R: CarryRequest<F>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call<'a, M: CarryMethod<F>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<OkOf<M>, CallError<ErrOf<M>>> {
         // Encoding both ways, though both ends are here, keeps tests honest
         // about what would cross the wire. Unguarded, so a handler's panic
         // fails the test that made the call.
-        let method = req.method_index();
-        let body = codec::encode_request(req)?;
+        let body = codec::encode_request::<F, M>(arg)?;
         self.close_if_triggered().await;
-        let wire = match self.local.admit_unguarded(R::SERVICE, method, body).await {
+        let wire = match self.local.admit_unguarded(M::SERVICE, M::INDEX, body).await {
             Ok(reply) => reply.await,
             Err(refusal) => refusal,
         };
-        codec::decode_reply::<F, R>(method, wire)
+        codec::decode_reply::<F, M>(wire)
     }
 
     /// Runs the handler before returning, so fire-and-forget calls from one
     /// task run in order. One the server would drop, to an unknown service or
     /// method, is dropped here too.
-    async fn fire_and_forget<R: CarryRequest<F>>(&self, req: R) -> Result<(), TransportError> {
-        let method = req.method_index();
-        let body = req
-            .write_request()
-            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+    async fn fire_and_forget<'a, M: CarryMethod<F>>(
+        &self,
+        arg: M::Arg<'a>,
+    ) -> Result<(), TransportError> {
+        let body = M::write_arg(arg).map_err(|e| TransportError::Serialization(Box::new(e)))?;
         self.close_if_triggered().await;
-        match self.local.admit_unguarded(R::SERVICE, method, body).await {
+        match self.local.admit_unguarded(M::SERVICE, M::INDEX, body).await {
             Ok(reply) => {
                 reply.await;
             }

@@ -19,10 +19,13 @@ use futures_util::FutureExt;
 use hegel::generators::{self as gs, PrintableGenerator};
 use model::{Expected, Outcome, Raw, Stray, blob_outcome};
 use rpc::{
-    BoxFuture, Carry, CarryError, CarryRequest, EncodedTransport, Format, ReadRequest,
-    ServiceRequest, Transport, TransportError, WireResponse,
+    BoxFuture, Carry, CarryMethod, CarryReply, EncodedTransport, Format, Method, ReadRequest,
+    ServiceRequest, Transport, TransportError, WireResponse, WriteReply,
 };
-use service::{ElsewhereClient, Entry, KitchenSinkClient, KitchenSinkRequest, skew};
+use service::{
+    ElsewhereClient, Entry, KitchenSinkClient, KitchenSinkRequest, KitchenSinkResponse,
+    kitchen_sink, skew,
+};
 use std::{
     convert::Infallible, future::Future, marker::PhantomData, panic::AssertUnwindSafe,
     time::Duration,
@@ -290,10 +293,7 @@ where
             Op::Forget(calls) => {
                 let mut entries = Vec::new();
                 for call in calls {
-                    let got = caught(async {
-                        sent(self.transport.fire_and_forget(call.request()).await)
-                    })
-                    .await;
+                    let got = caught(async { sent(self.forget(call).await) }).await;
                     self.expect(i, "fire-and-forget", &self.model.forget(call), &got);
                     entries.push(model::Model::entry(call));
                     if self.model.caps.fire_and_forget == Delivery::Inline {
@@ -422,6 +422,23 @@ where
         .await
     }
 
+    /// Sends `call` as a fire-and-forget request.
+    async fn forget(&self, call: &Call) -> Result<(), TransportError> {
+        let sink = &self.sink;
+        match call.clone() {
+            Call::Halve(n) => sink.halve(n).fire_and_forget().await,
+            Call::Shout(text) => sink.shout(text).fire_and_forget().await,
+            Call::Negate(n) => sink.negate(n).fire_and_forget().await,
+            Call::Reverse(bytes) => sink.reverse(bytes).fire_and_forget().await,
+            Call::Sum(a, b) => sink.sum((a, b)).fire_and_forget().await,
+            Call::Note(n) => sink.note(n).fire_and_forget().await,
+            Call::Ping => sink.ping().fire_and_forget().await,
+            Call::Count => sink.count().fire_and_forget().await,
+            Call::Blob(len) => sink.blob(len.into()).fire_and_forget().await,
+            Call::Boom(n) => sink.boom(n).fire_and_forget().await,
+        }
+    }
+
     async fn stray(&self, stray: &Stray) -> Outcome {
         caught(async {
             match stray.clone() {
@@ -481,16 +498,24 @@ fn not_text(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// Checks that format `F` carries `call`'s request and `reply` there and
-/// back, as each method's index, and refuses `reply` written as another
-/// method's.
+/// back, each as its method writes and reads it.
 pub fn check_carry<F: Format>(call: &Call, reply: &Reply)
 where
     for<'a> KitchenSinkRequest: ReadRequest<'a, F>,
+    u32: Carry<F>,
+    u64: Carry<F>,
+    i64: Carry<F>,
+    (): Carry<F>,
+    String: Carry<F>,
+    Vec<u8>: Carry<F>,
+    (u16, u16): Carry<F>,
 {
-    let request = call.request();
-    let method = request.method_index();
-    assert_eq!(request.method(), call.method(), "method #{method}");
-    let mut body = CarryRequest::<F>::write_request(request).expect("the request encodes");
+    let (method, mut body) = write_call::<F>(call);
+    assert_eq!(
+        KitchenSinkRequest::METHODS[method as usize],
+        call.method(),
+        "method #{method}"
+    );
     let scratch = F::Scratch::default();
     let read = <KitchenSinkRequest as ReadRequest<'_, F>>::read_request(
         method,
@@ -499,16 +524,68 @@ where
     .expect("the request decodes");
     assert_eq!(Call::from_request(read), *call);
 
-    let method = reply.method_index();
-    let written = <KitchenSinkRequest as CarryRequest<F>>::write_reply(method, reply.response())
+    let written = <KitchenSinkRequest as WriteReply<F>>::write_reply(reply.response())
         .expect("the reply encodes");
-    let read = <KitchenSinkRequest as CarryRequest<F>>::read_reply(method, written)
-        .expect("the reply decodes");
+    let read = read_reply::<F>(reply.method_index(), written);
     assert_eq!(Reply::from_response(read), *reply);
+}
 
-    let other = (method + 1) % KitchenSinkRequest::METHODS.len() as u32;
-    assert!(matches!(
-        <KitchenSinkRequest as CarryRequest<F>>::write_reply(other, reply.response()),
-        Err(CarryError::WrongReply)
-    ));
+/// The index of `call`'s method, and its argument written as its method
+/// writes it.
+fn write_call<F: Format>(call: &Call) -> (u32, F::Body)
+where
+    u32: Carry<F>,
+    u64: Carry<F>,
+    i64: Carry<F>,
+    (): Carry<F>,
+    String: Carry<F>,
+    Vec<u8>: Carry<F>,
+    (u16, u16): Carry<F>,
+{
+    fn write<F: Format, M: CarryMethod<F>>(arg: M::Arg<'_>) -> (u32, F::Body) {
+        (M::INDEX, M::write_arg(arg).expect("the request encodes"))
+    }
+    use kitchen_sink as m;
+    match call.clone() {
+        Call::Halve(n) => write::<F, m::Halve>(n),
+        Call::Shout(text) => write::<F, m::Shout>(text),
+        Call::Negate(n) => write::<F, m::Negate>(n),
+        Call::Reverse(bytes) => write::<F, m::Reverse>(bytes),
+        Call::Sum(a, b) => write::<F, m::Sum>((a, b)),
+        Call::Note(n) => write::<F, m::Note>(n),
+        Call::Ping => write::<F, m::Ping>(()),
+        Call::Count => write::<F, m::Count>(()),
+        Call::Blob(len) => write::<F, m::Blob>(len.into()),
+        Call::Boom(n) => write::<F, m::Boom>(n),
+    }
+}
+
+/// Reads the reply to method `method`, as its method reads it.
+fn read_reply<F: Format>(method: u32, written: Result<F::Body, F::Body>) -> KitchenSinkResponse
+where
+    u32: Carry<F>,
+    u64: Carry<F>,
+    i64: Carry<F>,
+    (): Carry<F>,
+    String: Carry<F>,
+    Vec<u8>: Carry<F>,
+{
+    fn read<F: Format, M: CarryReply<F>>(written: Result<F::Body, F::Body>) -> rpc::Outcome<M> {
+        M::read_reply(written).expect("the reply decodes")
+    }
+    use KitchenSinkResponse as R;
+    use kitchen_sink as m;
+    match method {
+        m::Halve::INDEX => R::Halve(read::<F, m::Halve>(written)),
+        m::Shout::INDEX => R::Shout(read::<F, m::Shout>(written)),
+        m::Negate::INDEX => R::Negate(read::<F, m::Negate>(written)),
+        m::Reverse::INDEX => R::Reverse(read::<F, m::Reverse>(written)),
+        m::Sum::INDEX => R::Sum(read::<F, m::Sum>(written)),
+        m::Note::INDEX => R::Note(read::<F, m::Note>(written)),
+        m::Ping::INDEX => R::Ping(read::<F, m::Ping>(written)),
+        m::Count::INDEX => R::Count(read::<F, m::Count>(written)),
+        m::Blob::INDEX => R::Blob(read::<F, m::Blob>(written)),
+        m::Boom::INDEX => R::Boom(read::<F, m::Boom>(written)),
+        _ => panic!("the kitchen sink has no method #{method}"),
+    }
 }

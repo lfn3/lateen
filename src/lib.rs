@@ -48,9 +48,12 @@
 //! into `rpc-core`, which has neither serde nor networking in it, `rpc-serde`
 //! and `rpc-tcp`; `rpc` re-exports all three, so depend only on `rpc`.
 //!
-//! A service's calls are a request enum with one variant per method, and its
-//! replies a matching response enum. `#[rpc]` generates both, with a client
-//! and dispatcher around them. To write them by hand instead, see the
+//! Each of a service's methods is a type of its own, implementing `Method`,
+//! so a call is to one method and gets that method's reply. On the server,
+//! its requests are an enum with one variant per method, each holding the
+//! argument and the `ReplyTo` that alone can answer it, and its replies a
+//! matching response enum. `#[rpc]` generates all of these, with a client and
+//! dispatcher around them. To write them by hand instead, see the
 //! `ServiceRequest` docs.
 //!
 //! For complete programs to copy from, see the
@@ -89,15 +92,16 @@
 #![doc = include_str!("../docs/kv.rs")]
 //! ```
 //!
-//! `#[rpc]` keeps the trait and generates four more types next to it:
+//! `#[rpc]` keeps the trait and generates more types next to it:
 //!
 //! | Generated type | Used on | What it does |
 //! | --- | --- | --- |
 //! | `KvStore` (the trait itself) | server | Implement it to handle calls. |
 //! | `KvStoreDispatcher<H>` | server | Routes incoming calls to your implementation `H`. |
 //! | `KvStoreClient<T>` | client | Has one method per trait method, returning a `Call` to await, sent over transport `T`. |
-//! | `KvStoreRequest` | both | A call: one variant per method, such as `Put(Put)` or `Count`. |
-//! | `KvStoreResponse` | both | The reply to a call, in the variant of the same name. |
+//! | `kv_store::Put`, `kv_store::Count`, ... | both | One type per method, implementing `Method`: its index, argument and reply. |
+//! | `KvStoreRequest` | server | A request: one variant per method, such as `Put(Put, ReplyTo<kv_store::Put>)` or `Count(ReplyTo<kv_store::Count>)`. |
+//! | `KvStoreResponse` | server | The reply to a request, in the variant of the same name. |
 //!
 //! The client and dispatcher are all most code needs. The two enums are what
 //! the dispatcher handles; on the wire, each frame carries just one value, the
@@ -435,7 +439,7 @@
 //! | --- | --- |
 //! | `Service(E)` | The handler returned `Err(E)`. |
 //! | `Transport(TransportError)` | The connection failed, closed or went silent (`Unresponsive`), the server is shutting down (`ShuttingDown`, and the call did not run), or the batch holding the reply would not decode (`UndecodableResponse`; other calls carry on). |
-//! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives, which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
+//! | `Protocol(String)` | The server could not handle the call: it does not know the service or the method, could not decode the request, or could not encode its reply, or the reply was not one the method gives (an error from a method that cannot fail), which usually means client and server were built from different versions of the trait; or (over TCP) the handler, or decoding the request, panicked. In memory, such a panic reaches the caller instead. |
 //! | `Serialization(BoxError)` | The transport's format could not write the request or read the reply. With `Postcard`, the error is a `PostcardError`. |
 //!
 //! If a TCP connection drops, every call waiting on it fails with
@@ -663,7 +667,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{CallError, CarryRequest, Transport, TransportError};
+//! use rpc::{CallError, CarryMethod, ErrOf, OkOf, Transport, TransportError};
 //! use std::time::Instant;
 //!
 //! #[derive(Clone)]
@@ -672,22 +676,21 @@
 //! impl<T: Transport> Transport for Timed<T> {
 //!     type Format = T::Format;
 //!
-//!     async fn call<R>(&self, req: R) -> Result<R::Response, CallError<!>>
+//!     async fn call<M>(&self, arg: M::Arg<'_>) -> Result<OkOf<M>, CallError<ErrOf<M>>>
 //!     where
-//!         R: CarryRequest<Self::Format>,
+//!         M: CarryMethod<Self::Format>,
 //!     {
-//!         let method = req.method();
 //!         let start = Instant::now();
-//!         let result = self.0.call(req).await;
-//!         println!("{}.{method} took {:?}", R::SERVICE, start.elapsed());
+//!         let result = self.0.call::<M>(arg).await;
+//!         println!("{}.{} took {:?}", M::SERVICE, M::NAME, start.elapsed());
 //!         result
 //!     }
 //!
-//!     async fn fire_and_forget<R>(&self, req: R) -> Result<(), TransportError>
+//!     async fn fire_and_forget<M>(&self, arg: M::Arg<'_>) -> Result<(), TransportError>
 //!     where
-//!         R: CarryRequest<Self::Format>,
+//!         M: CarryMethod<Self::Format>,
 //!     {
-//!         self.0.fire_and_forget(req).await
+//!         self.0.fire_and_forget::<M>(arg).await
 //!     }
 //!
 //!     async fn flush(&self) -> Result<(), TransportError> {
@@ -703,7 +706,7 @@
 //! # }
 //! ```
 //!
-//! `Transport` takes each request by value, so a wrapper like this can send it
+//! `Transport` takes each argument by value, so a wrapper like this can send it
 //! only once. To send a request more than once, wrap an `EncodedTransport`
 //! instead: it takes the service name, the method's index and its argument
 //! already encoded in the transport's format, and returns a call's reply still

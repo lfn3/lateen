@@ -1,60 +1,49 @@
 use rpc_core::{
-    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, Reply,
-    ServiceDispatcher, ServiceRequest,
+    BoxFuture, CannotFail, Carry, CarryError, CarryReply, Format, Method, Outcome, ReadRequest,
+    Reply, ReplyTo, ServiceDispatcher, ServiceRequest, WriteReply,
 };
 
-enum GreeterRequest {
-    Greet(String),
+/// The service's one method, `greet`: it takes a name and cannot fail.
+struct Greet;
+
+impl Method for Greet {
+    const SERVICE: &'static str = "Greeter";
+    const NAME: &'static str = "greet";
+    // Its index in `GreeterRequest::METHODS`.
+    const INDEX: u32 = 0;
+    type Arg<'a> = String;
+    type Returns = CannotFail<String>;
+    type Response = GreeterResponse;
+
+    fn wrap(reply: Outcome<Self>) -> GreeterResponse {
+        GreeterResponse::Greet(reply)
+    }
 }
 
+/// A request, with the right to answer it.
+enum GreeterRequest {
+    Greet(String, ReplyTo<Greet>),
+}
+
+/// A reply, whichever method it answers.
 enum GreeterResponse {
-    Greet(String),
+    Greet(Outcome<Greet>),
 }
 
 impl ServiceRequest for GreeterRequest {
     const SERVICE: &'static str = "Greeter";
     const METHODS: &'static [&'static str] = &["greet"];
     type Response = GreeterResponse;
-
-    fn method_index(&self) -> u32 {
-        match self {
-            Self::Greet(_) => 0,
-        }
-    }
 }
 
 // Every format that carries a `String` carries this service.
-impl<F: Format> CarryRequest<F> for GreeterRequest
+impl<F: Format> WriteReply<F> for GreeterRequest
 where
     String: Carry<F>,
 {
-    fn write_request(self) -> Result<F::Body, F::Error> {
-        match self {
-            Self::Greet(name) => F::encode(name),
-        }
-    }
-
-    fn write_reply(
-        method: u32,
-        reply: GreeterResponse,
-    ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>> {
-        match (method, reply) {
-            (0, GreeterResponse::Greet(s)) => F::encode(s).map(Ok).map_err(CarryError::Format),
-            _ => Err(CarryError::WrongReply),
-        }
-    }
-
-    fn read_reply(
-        method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<GreeterResponse, CarryError<F::Error>> {
-        match (method, reply) {
-            (0, Ok(body)) => F::decode(body)
-                .map(GreeterResponse::Greet)
-                .map_err(CarryError::Format),
-            // `greet` cannot fail.
-            (0, Err(_)) => Err(CarryError::WrongReply),
-            _ => Err(CarryError::UnknownMethod),
+    fn write_reply(reply: GreeterResponse) -> Result<Result<F::Body, F::Body>, F::Error> {
+        match reply {
+            GreeterResponse::Greet(reply) => <Greet as CarryReply<F>>::write_reply(reply),
         }
     }
 }
@@ -67,8 +56,8 @@ where
 {
     fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
         match method {
-            0 => CarryFrom::read(msg)
-                .map(Self::Greet)
+            Greet::INDEX => rpc_core::codec::read_call::<F, Greet>(msg)
+                .map(|(name, reply)| Self::Greet(name, reply))
                 .map_err(CarryError::Format),
             _ => Err(CarryError::UnknownMethod),
         }
@@ -83,7 +72,8 @@ impl ServiceDispatcher for Greeter {
     fn dispatch<'a>(&'a self, req: GreeterRequest) -> BoxFuture<'a, Reply<'a, GreeterRequest>> {
         let reply: Reply<'a, GreeterRequest> = Box::pin(async move {
             match req {
-                GreeterRequest::Greet(name) => GreeterResponse::Greet(format!("hello, {name}")),
+                // Only `greet`'s reply can answer `greet`.
+                GreeterRequest::Greet(name, reply) => reply.send(Ok(format!("hello, {name}"))),
             }
         });
         // Nothing to wait for before it runs.

@@ -200,23 +200,18 @@ impl Ret {
         }
     }
 
-    fn fallible(self) -> bool {
-        matches!(self, Self::Fallible | Self::QualifiedFallible)
-    }
-
-    /// What the response variant should hold.
-    fn reply(self) -> TokenStream2 {
+    /// The method's `Returns`: whether it can fail, and its `Ok` type.
+    fn returns(self) -> TokenStream2 {
         match self {
-            Self::Default | Self::Unit | Self::PathInfallible => quote! { () },
-            Self::Plain | Self::Never | Self::ParenNever | Self::Infallible => quote! { u32 },
-            Self::Fallible => quote! { ::std::result::Result<u32, Fail> },
-            Self::QualifiedFallible => quote! { ::std::result::Result<String, Fail> },
+            Self::Default | Self::Unit | Self::PathInfallible => {
+                quote! { ::rpc::CannotFail<()> }
+            }
+            Self::Plain | Self::Never | Self::ParenNever | Self::Infallible => {
+                quote! { ::rpc::CannotFail<u32> }
+            }
+            Self::Fallible => quote! { ::rpc::CanFail<u32, Fail> },
+            Self::QualifiedFallible => quote! { ::rpc::CanFail<String, Fail> },
         }
-    }
-
-    /// The `E` of the client's `CallError<E>`.
-    fn error(self) -> &'static str {
-        if self.fallible() { "Fail" } else { "!" }
     }
 }
 
@@ -262,7 +257,7 @@ fn draw_specs(tc: &TestCase, kind: Kind) -> Vec<Spec> {
 }
 
 #[hegel::test(test_cases = 300)]
-fn expansions_agree_on_every_method_index(tc: TestCase) {
+fn expansions_agree_on_every_method(tc: TestCase) {
     let kind = if tc.draw(gs::booleans()) {
         Kind::Portable
     } else {
@@ -285,12 +280,11 @@ fn expansions_agree_on_every_method_index(tc: TestCase) {
     };
 
     e.check_methods_list();
+    e.check_markers();
+    e.check_method_impls();
     e.check_enums();
-    e.check_method_index();
-    e.check_write_request();
     e.check_read_request();
     e.check_write_reply();
-    e.check_read_reply();
     e.check_dispatch();
     e.check_client();
     e.check_handler_trait();
@@ -303,16 +297,6 @@ struct Expansion<'a> {
 }
 
 impl Expansion<'_> {
-    /// The index of the method whose variant is `variant`.
-    fn index_of(&self, variant: &str) -> u32 {
-        let i = self
-            .specs
-            .iter()
-            .position(|s| s.variant == variant)
-            .unwrap_or_else(|| panic!("no method has variant `{variant}`"));
-        u32::try_from(i).unwrap()
-    }
-
     fn spec(&self, index: u32) -> &Spec {
         &self.specs[usize::try_from(index).unwrap()]
     }
@@ -385,47 +369,111 @@ impl Expansion<'_> {
             .zip(&request.variants)
             .zip(&response.variants)
         {
+            let method = format!("shop::{}", spec.variant);
             assert_eq!(req.ident, spec.variant);
             assert_eq!(
                 req.fields.len(),
-                usize::from(spec.arg != Arg::None),
+                usize::from(spec.arg != Arg::None) + 1,
                 "{spec:?}"
+            );
+            let reply_to = &req.fields.iter().next_back().unwrap().ty;
+            assert_eq!(
+                squash(reply_to),
+                format!("::rpc::ReplyTo<{method}>"),
+                "{spec:?} is answered by another method's `ReplyTo`"
             );
             assert_eq!(resp.ident, spec.variant);
             let held = resp.fields.iter().map(|f| &f.ty);
             assert_eq!(
                 squash(quote! { #(#held),* }),
-                squash(spec.ret.reply()),
+                format!("::rpc::Outcome<{method}>"),
                 "{spec:?} replies with the wrong type"
             );
         }
     }
 
-    fn check_method_index(&self) {
-        let arms = match_arms(impl_fn(self.trait_impl("ServiceRequest"), "method_index"));
-        assert_eq!(arms.len(), self.specs.len());
-        let mut seen = Vec::new();
-        for arm in arms {
-            let variant = single(paths_after(&pat_tokens(arm), "Self"));
-            let index =
-                index_literal(&body_tokens(arm)).expect("`method_index` arm gives no index");
-            assert_eq!(
-                index,
-                self.index_of(&variant),
-                "`method_index` of `{variant}`"
-            );
-            assert_eq!(has_fields(&arm.pat), self.spec(index).arg != Arg::None);
-            seen.push(index);
-        }
-        assert_eq!(seen, (0..).take(self.specs.len()).collect::<Vec<u32>>());
+    /// The module of method types holds one per method, in order.
+    fn check_markers(&self) {
+        let module = self
+            .file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(m) if m.ident == "shop" => Some(m),
+                _ => None,
+            })
+            .expect("no `shop` module");
+        let (_, items) = module.content.as_ref().expect("the module is inline");
+        let markers: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                Item::Enum(e) => {
+                    assert!(e.variants.is_empty(), "`{}` can be made", e.ident);
+                    e.ident.to_string()
+                }
+                other => panic!("unexpected item `{}`", squash(other)),
+            })
+            .collect();
+        let want: Vec<&str> = self.specs.iter().map(|s| s.variant.as_str()).collect();
+        assert_eq!(markers, want);
     }
 
-    fn check_write_request(&self) {
-        let arms = match_arms(impl_fn(self.trait_impl("CarryRequest"), "write_request"));
-        assert_eq!(arms.len(), self.specs.len());
-        for (arm, spec) in arms.iter().zip(self.specs) {
-            assert_eq!(single(paths_after(&pat_tokens(arm), "Self")), spec.variant);
-            assert_eq!(has_fields(&arm.pat), spec.arg != Arg::None);
+    fn check_method_impls(&self) {
+        for (spec, index) in self.specs.iter().zip(0u32..) {
+            let imp = self
+                .file
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Impl(i)
+                        if i.trait_
+                            .as_ref()
+                            .is_some_and(|(path, _)| last_ident(path) == "Method")
+                            && squash(&i.self_ty) == format!("shop::{}", spec.variant) =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no `Method` impl for {spec:?}"));
+            let ImplItem::Const(index_const) = item_named(imp, "INDEX") else {
+                panic!("`INDEX` is not a const");
+            };
+            let expr = &index_const.expr;
+            assert_eq!(
+                index_literal(&flatten(quote! { #expr })),
+                Some(index),
+                "`INDEX` of {spec:?}"
+            );
+            let ImplItem::Const(name) = item_named(imp, "NAME") else {
+                panic!("`NAME` is not a const");
+            };
+            let name = &name.expr;
+            assert_eq!(
+                squash(name),
+                format!("\"{}\"", spec.name.unraw()),
+                "{spec:?}"
+            );
+            let ImplItem::Type(arg) = item_named(imp, "Arg") else {
+                panic!("`Arg` is not a type");
+            };
+            assert_eq!(
+                squash(&arg.ty) == "()",
+                spec.arg == Arg::None,
+                "{spec:?} takes `{}`",
+                squash(&arg.ty)
+            );
+            let ImplItem::Type(returns) = item_named(imp, "Returns") else {
+                panic!("`Returns` is not a type");
+            };
+            assert_eq!(squash(&returns.ty), squash(spec.ret.returns()), "{spec:?}");
+            let wrap = impl_fn(imp, "wrap");
+            let block = &wrap.block;
+            assert_eq!(
+                paths_after(&flatten(quote! { #block }), "ShopResponse"),
+                [spec.variant.as_str()],
+                "{spec:?} wraps its reply as another method's"
+            );
         }
     }
 
@@ -437,66 +485,22 @@ impl Expansion<'_> {
         assert_eq!(arms.len(), self.specs.len());
         for (arm, i) in arms.iter().zip(0u32..) {
             assert_eq!(index_literal(&pat_tokens(arm)), Some(i));
-            assert_eq!(
-                single(paths_after(&body_tokens(arm), "Self")),
-                self.spec(i).variant
-            );
+            let body = body_tokens(arm);
+            let variant = &self.spec(i).variant;
+            assert_eq!(&single(paths_after(&body, "Self")), variant);
+            assert_eq!(&single(paths_after(&body, "shop")), variant);
         }
     }
 
     fn check_write_reply(&self) {
-        let arms = numbered(match_arms(impl_fn(
-            self.trait_impl("CarryRequest"),
-            "write_reply",
-        )));
-        let mut found = vec![(0, 0); self.specs.len()];
-        for arm in arms {
-            let pat = pat_tokens(arm);
-            let index = index_literal(&pat).expect("`write_reply` arm has no index");
-            let spec = self.spec(index);
-            assert_eq!(single(paths_after(&pat, "ShopResponse")), spec.variant);
-            let slot = &mut found[usize::try_from(index).unwrap()];
-            match (spec.ret.fallible(), result_ctor(&pat).as_deref()) {
-                (true, Some("Ok")) | (false, None) => slot.0 += 1,
-                (true, Some("Err")) => slot.1 += 1,
-                _ => panic!("`write_reply` arm `{pat:?}` does not fit {spec:?}"),
-            }
-        }
-        for (spec, found) in self.specs.iter().zip(found) {
-            let want = if spec.ret.fallible() { (1, 1) } else { (1, 0) };
-            assert_eq!(found, want, "`write_reply` arms for {spec:?}");
-        }
-    }
-
-    fn check_read_reply(&self) {
-        let arms = match_arms(impl_fn(self.trait_impl("CarryRequest"), "read_reply"));
-        let fallback = body_tokens(arms.last().unwrap());
-        assert_eq!(paths_after(&fallback, "CarryError"), ["UnknownMethod"]);
-        let mut found = vec![(0, 0); self.specs.len()];
-        for arm in numbered(arms) {
-            let (pat, body) = (pat_tokens(arm), body_tokens(arm));
-            let index = index_literal(&pat).expect("`read_reply` arm has no index");
-            let spec = self.spec(index);
-            let slot = &mut found[usize::try_from(index).unwrap()];
-            let variants = paths_after(&body, "ShopResponse");
-            if result_ctor(&pat).as_deref() == Some("Ok") {
-                assert_eq!(single(variants), spec.variant);
-                slot.0 += 1;
-            } else {
-                assert_eq!(result_ctor(&pat).as_deref(), Some("Err"));
-                if spec.ret.fallible() {
-                    assert_eq!(single(variants), spec.variant);
-                    assert_eq!(result_ctor(&body).as_deref(), Some("Err"));
-                } else {
-                    assert!(variants.is_empty(), "{spec:?} reads an error reply");
-                    let wrong = paths_after(&body, "CarryError");
-                    assert_eq!(wrong, ["WrongReply"], "{spec:?} has no `WrongReply` arm");
-                }
-                slot.1 += 1;
-            }
-        }
-        for (spec, found) in self.specs.iter().zip(found) {
-            assert_eq!(found, (1, 1), "`read_reply` arms for {spec:?}");
+        let arms = match_arms(impl_fn(self.trait_impl("WriteReply"), "write_reply"));
+        assert_eq!(arms.len(), self.specs.len());
+        for (arm, spec) in arms.iter().zip(self.specs) {
+            assert_eq!(
+                single(paths_after(&pat_tokens(arm), "ShopResponse")),
+                spec.variant
+            );
+            assert_eq!(single(paths_after(&body_tokens(arm), "shop")), spec.variant);
         }
     }
 
@@ -509,7 +513,11 @@ impl Expansion<'_> {
                 single(paths_after(&pat_tokens(arm), "ShopRequest")),
                 spec.variant
             );
-            assert_eq!(single(paths_after(&body, "ShopResponse")), spec.variant);
+            assert!(
+                paths_after(&body, "ShopResponse").is_empty(),
+                "{spec:?} replies without its `ReplyTo`"
+            );
+            assert!(has_ident(&body, "send"), "{spec:?} sends no reply");
             assert_eq!(
                 handler_calls(&body),
                 [spec.name.to_string()],
@@ -548,16 +556,6 @@ impl Expansion<'_> {
 
         for spec in self.specs {
             let f = impl_fn(client, &spec.name.to_string());
-            let block = &f.block;
-            let body = flatten(quote! { #block });
-            assert_eq!(
-                dedup(paths_after(&body, "ShopRequest")),
-                [spec.variant.as_str()]
-            );
-            assert_eq!(
-                dedup(paths_after(&body, "ShopResponse")),
-                [spec.variant.as_str()]
-            );
             let ReturnType::Type(_, call) = &f.sig.output else {
                 panic!("client method returns nothing")
             };
@@ -568,8 +566,12 @@ impl Expansion<'_> {
             else {
                 panic!("`Call` has no arguments");
             };
-            let error = args.args.last().unwrap();
-            assert_eq!(squash(error), spec.ret.error(), "{spec:?}");
+            let method = args.args.last().unwrap();
+            assert_eq!(
+                squash(method),
+                format!("shop::{}", spec.variant),
+                "{spec:?} calls another method"
+            );
         }
     }
 
@@ -657,14 +659,6 @@ fn numbered(arms: &[Arm]) -> Vec<&Arm> {
         .collect()
 }
 
-fn has_fields(pat: &Pat) -> bool {
-    match pat {
-        Pat::TupleStruct(_) => true,
-        Pat::Path(_) => false,
-        _ => panic!("unexpected pattern `{}`", squash(pat)),
-    }
-}
-
 fn pat_tokens(arm: &Arm) -> Vec<TokenTree> {
     let pat = &arm.pat;
     flatten(quote! { #pat })
@@ -712,13 +706,6 @@ fn paths_after(tokens: &[TokenTree], prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// `Ok` or `Err`, if `tokens` name `Result::Ok` or `Result::Err`.
-fn result_ctor(tokens: &[TokenTree]) -> Option<String> {
-    let found = paths_after(tokens, "Result");
-    assert!(found.len() <= 1, "several results: {found:?}");
-    found.into_iter().next()
-}
-
 /// The handler methods called as `<H as Shop>::method`.
 fn handler_calls(tokens: &[TokenTree]) -> Vec<String> {
     tokens
@@ -750,11 +737,6 @@ fn index_literal(tokens: &[TokenTree]) -> Option<u32> {
 fn single(mut found: Vec<String>) -> String {
     assert_eq!(found.len(), 1, "want one variant, found {found:?}");
     found.remove(0)
-}
-
-fn dedup(mut found: Vec<String>) -> Vec<String> {
-    found.dedup();
-    found
 }
 
 /// `tokens` printed without whitespace, to compare types however they were
