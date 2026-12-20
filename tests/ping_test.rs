@@ -40,8 +40,8 @@ macro_rules! carry_whole_request {
             fn read_request(
                 _: u32,
                 msg: F::Incoming<'_>,
-            ) -> Result<Self, rpc::CarryError<F::Error>> {
-                rpc::CarryFrom::read(msg).map_err(rpc::CarryError::Format)
+            ) -> Result<Self, rpc::ReadRequestError<F::Error>> {
+                rpc::CarryFrom::read(msg).map_err(rpc::ReadRequestError::Format)
             }
         }
     };

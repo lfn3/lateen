@@ -20,7 +20,8 @@
 
 use rpc::{
     BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
-    ReadRequest, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    ReadRequest, ReadRequestError, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport,
+    Transport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -148,13 +149,13 @@ where
     CounterError: Carry<F>,
     (): Carry<F>,
 {
-    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, ReadRequestError<F::Error>> {
         let read = match method {
             0 => CarryFrom::read(msg).map(Self::Add),
             1 => CarryFrom::read(msg).map(|()| Self::Total),
-            _ => return Err(CarryError::UnknownMethod),
+            _ => return Err(ReadRequestError::UnknownMethod),
         };
-        read.map_err(CarryError::Format)
+        read.map_err(ReadRequestError::Format)
     }
 }
 

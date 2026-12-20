@@ -46,6 +46,46 @@ pub enum TransportError {
     LockPoisoned,
 }
 
+/// Why an [`RpcSource`](crate::RpcSource) could not deliver a batch.
+///
+/// [`MultiplexedTransport`](crate::MultiplexedTransport) gives the calls it
+/// fails the [`TransportError`] each variant names.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SourceError {
+    /// A batch holding the replies to `calls` arrived but would not decode.
+    /// Only those calls fail, with [`TransportError::UndecodableResponse`];
+    /// the connection carries on.
+    #[error("undecodable response")]
+    UndecodableResponse {
+        calls: Vec<CallId>,
+        #[source]
+        source: BoxError,
+    },
+    /// Nothing arrived for too long, so the connection is given up. The calls
+    /// waiting fail with [`TransportError::Unresponsive`].
+    #[error("connection unresponsive")]
+    Unresponsive,
+    /// The peer's [hello](crate::hello) did not match this side's. The calls
+    /// waiting fail with [`TransportError::Incompatible`].
+    #[error("incompatible peer")]
+    Incompatible(#[from] crate::hello::Incompatible),
+    /// The peer closed the connection. The calls waiting fail with
+    /// [`TransportError::ConnectionClosed`].
+    #[error("connection closed")]
+    Closed,
+    /// The connection failed, or sent something that is not a batch. The
+    /// calls waiting fail with [`TransportError::ConnectionClosed`].
+    #[error("connection failed")]
+    Failed(#[source] BoxError),
+}
+
+impl From<std::io::Error> for SourceError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Failed(Box::new(e))
+    }
+}
+
 /// Error returned by generated client methods.
 ///
 /// `E` is the service-specific error type declared in the `#[rpc]` trait.

@@ -10,7 +10,9 @@
 
 use crate::{
     CallError, Format, TransportError, WireResponse,
-    transport::{CarryError, CarryRequest, ReadRequest, ServiceRequest, method_name},
+    transport::{
+        CarryError, CarryRequest, ReadRequest, ReadRequestError, ServiceRequest, method_name,
+    },
 };
 
 /// Encodes a request's argument as the body of a
@@ -58,12 +60,12 @@ pub(crate) fn decode_request<'a, F: Format, R: ReadRequest<'a, F>>(
 ) -> Result<R, WireResponse<F::Body>> {
     R::read_request(method, msg).map_err(|e| {
         WireResponse::ProtocolError(match e {
-            CarryError::Format(e) => format!(
+            ReadRequestError::Format(e) => format!(
                 "could not decode the arguments of {} method #{method} ({}): {e}",
                 R::SERVICE,
                 method_name::<R>(method),
             ),
-            CarryError::UnknownMethod | CarryError::WrongReply => unknown_method::<R>(method),
+            ReadRequestError::UnknownMethod => unknown_method::<R>(method),
         })
     })
 }
@@ -189,13 +191,16 @@ mod tests {
         String: Carry<F>,
         (): Carry<F>,
     {
-        fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+        fn read_request(
+            method: u32,
+            msg: F::Incoming<'_>,
+        ) -> Result<Self, ReadRequestError<F::Error>> {
             match method {
                 0 => CarryFrom::read(msg).map(Self::Div),
                 1 => CarryFrom::read(msg).map(|()| Self::Ping),
-                _ => return Err(CarryError::UnknownMethod),
+                _ => return Err(ReadRequestError::UnknownMethod),
             }
-            .map_err(CarryError::Format)
+            .map_err(ReadRequestError::Format)
         }
     }
 

@@ -10,8 +10,8 @@ use super::{
 use crate::test_format::Bytes;
 use hegel::{TestCase, generators as gs};
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, Dispatchers, ReadRequest, Reply, ServiceDispatcher,
-    ServiceRequest, Shutdown,
+    BoxFuture, CarryError, CarryRequest, Dispatchers, ReadRequest, ReadRequestError, Reply,
+    ServiceDispatcher, ServiceRequest, Shutdown,
     frame::{Batch, CallId, OutputItem, RequestItem},
     hello::Hello,
 };
@@ -77,8 +77,8 @@ impl<const S: usize> CarryRequest<Bytes> for GatedRequest<S> {
 }
 
 impl<const S: usize> ReadRequest<'_, Bytes> for GatedRequest<S> {
-    fn read_request(_method: u32, body: &[u8]) -> Result<Self, CarryError<io::Error>> {
-        let invalid = || CarryError::Format(io::ErrorKind::InvalidData.into());
+    fn read_request(_method: u32, body: &[u8]) -> Result<Self, ReadRequestError<io::Error>> {
+        let invalid = || ReadRequestError::Format(io::ErrorKind::InvalidData.into());
         let (id, gates) = body.split_first_chunk::<8>().ok_or_else(invalid)?;
         let &[admit, run] = gates else {
             return Err(invalid());

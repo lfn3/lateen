@@ -78,7 +78,7 @@ impl RpcSink for ModelSink {
 /// Batches the test has queued for the driver, read only when it is polled.
 #[derive(Default)]
 struct SourceState {
-    queue: VecDeque<Result<Outputs, TransportError>>,
+    queue: VecDeque<Result<Outputs, SourceError>>,
     /// Once the queue drains, `recv` fails.
     closed: bool,
 }
@@ -88,12 +88,12 @@ struct ModelSource(Arc<Mutex<SourceState>>);
 impl RpcSource for ModelSource {
     type Format = Bytes;
 
-    async fn recv(&mut self) -> Result<Outputs, TransportError> {
+    async fn recv(&mut self) -> Result<Outputs, SourceError> {
         poll_fn(|_| {
             let mut source = self.0.lock().unwrap();
             match source.queue.pop_front() {
                 Some(next) => Poll::Ready(next),
-                None if source.closed => Poll::Ready(Err(TransportError::ConnectionClosed)),
+                None if source.closed => Poll::Ready(Err(SourceError::Closed)),
                 None => Poll::Pending,
             }
         })
@@ -508,7 +508,7 @@ impl Mux {
             .lock()
             .unwrap()
             .queue
-            .push_back(Err(TransportError::UndecodableResponse {
+            .push_back(Err(SourceError::UndecodableResponse {
                 calls: calls.clone(),
                 source: "garbled".into(),
             }));
@@ -521,7 +521,7 @@ impl Mux {
     #[rule(weight = 0.3)]
     fn close_source(&mut self, tc: TestCase) {
         if tc.draw(gs::booleans()) {
-            let err = TransportError::Io(std::io::Error::other("reset"));
+            let err = SourceError::from(std::io::Error::other("reset"));
             self.source.lock().unwrap().queue.push_back(Err(err));
             self.inbound
                 .push_back(Inbound::Fail(Outcome::ConnectionClosed));
@@ -535,7 +535,7 @@ impl Mux {
     /// The source gives up on a silent connection.
     #[rule(weight = 0.3)]
     fn unresponsive(&mut self, _: TestCase) {
-        let err = TransportError::Unresponsive;
+        let err = SourceError::Unresponsive;
         self.source.lock().unwrap().queue.push_back(Err(err));
         self.inbound.push_back(Inbound::Fail(Outcome::Unresponsive));
         self.step();

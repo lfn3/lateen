@@ -8,7 +8,7 @@ use crate::{
 use futures_util::future::Either;
 use rpc_core::{
     Format, InFlight, Shutdown, WireResponse,
-    error::TransportError,
+    error::{SourceError, TransportError},
     frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
     hello::Hello,
     mux::MultiplexedTransport,
@@ -176,16 +176,22 @@ where
 {
     type Format = F;
 
-    async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, SourceError> {
         if let Some((ours, greeted)) = self.greeted.take() {
-            read_hello(&mut self.read_half, &ours).await?;
+            read_hello(&mut self.read_half, &ours)
+                .await
+                .map_err(|e| match e {
+                    TransportError::Incompatible(why) => SourceError::Incompatible(why),
+                    TransportError::ConnectionClosed => SourceError::Closed,
+                    e => SourceError::Failed(Box::new(e)),
+                })?;
             let _ = greeted.send(());
         }
         decode_outputs(read_frame(&mut self.read_half).await?)
     }
 }
 
-/// Fails with [`TransportError::Unresponsive`] once `source` has delivered
+/// Fails with [`SourceError::Unresponsive`] once `source` has delivered
 /// nothing for `timeout`.
 struct Liveness<S> {
     source: S,
@@ -195,7 +201,7 @@ struct Liveness<S> {
 impl<S: RpcSource> RpcSource for Liveness<S> {
     type Format = S::Format;
 
-    async fn recv(&mut self) -> Result<Batch<OutputItem<Body<S::Format>>>, TransportError> {
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Body<S::Format>>>, SourceError> {
         let Some(timeout) = self.timeout else {
             return self.source.recv().await;
         };
@@ -203,16 +209,16 @@ impl<S: RpcSource> RpcSource for Liveness<S> {
         // connection is given up.
         tokio::time::timeout(timeout, self.source.recv())
             .await
-            .unwrap_or(Err(TransportError::Unresponsive))
+            .unwrap_or(Err(SourceError::Unresponsive))
     }
 }
 
-pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, SourceError> {
     Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
         if e.calls().is_empty() {
-            TransportError::Serialization(Box::new(e))
+            SourceError::Failed(Box::new(e))
         } else {
-            TransportError::UndecodableResponse {
+            SourceError::UndecodableResponse {
                 calls: e.calls().to_vec(),
                 source: Box::new(e),
             }
@@ -630,7 +636,7 @@ mod tests {
     impl RpcSource for ChannelSource {
         type Format = Bytes;
 
-        async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+        async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, SourceError> {
             match self.0.recv().await {
                 Some(batch) => Ok(batch),
                 None => std::future::pending().await,
@@ -660,7 +666,7 @@ mod tests {
         }
         let heard = tokio::time::Instant::now();
         let err = source.recv().await.unwrap_err();
-        assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
+        assert!(matches!(err, SourceError::Unresponsive), "got {err:?}");
         assert_eq!(heard.elapsed(), timeout);
     }
 
@@ -846,18 +852,15 @@ mod tests {
         };
         let err = decode_outputs(garbled_reply(call)).unwrap_err();
         assert!(
-            matches!(err, TransportError::UndecodableResponse { ref calls, .. } if calls == &[call]),
+            matches!(err, SourceError::UndecodableResponse { ref calls, .. } if calls == &[call]),
             "got {err:?}"
         );
     }
 
     #[test]
-    fn decode_without_a_readable_id_is_a_serialization_error() {
+    fn decode_without_a_readable_id_fails_the_connection() {
         let err = decode_outputs(vec![0xFF; 3]).unwrap_err();
-        assert!(
-            matches!(err, TransportError::Serialization(_)),
-            "got {err:?}"
-        );
+        assert!(matches!(err, SourceError::Failed(_)), "got {err:?}");
     }
 
     #[tokio::test]

@@ -682,12 +682,12 @@ fn gen_carry_request(
         fn read_request(
             method: u32,
             msg: #f::Incoming<#lt>,
-        ) -> ::std::result::Result<Self, ::rpc::CarryError<#error>> {
+        ) -> ::std::result::Result<Self, ::rpc::ReadRequestError<#error>> {
             let read: ::std::result::Result<Self, #error> = match method {
                 #(#read_request,)*
-                _ => return #err(::rpc::CarryError::UnknownMethod),
+                _ => return #err(::rpc::ReadRequestError::UnknownMethod),
             };
-            read.map_err(::rpc::CarryError::Format)
+            read.map_err(::rpc::ReadRequestError::Format)
         }
     };
     (carry, read)
