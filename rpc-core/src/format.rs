@@ -3,6 +3,7 @@
 //! Each transport uses one [`Format`], and a service runs over it if its
 //! message types [`Carry`] that format. Messages themselves name no format.
 
+use crate::hello::FormatId;
 use std::{any::Any, convert::Infallible, fmt, marker::PhantomData};
 
 /// A way of writing messages into frame bodies and reading them back.
@@ -10,6 +11,10 @@ use std::{any::Any, convert::Infallible, fmt, marker::PhantomData};
 /// A transport and the server it talks to use the same format. Implement
 /// [`Encodes`] for each type the format can carry.
 pub trait Format: Sized + Send + Sync + 'static {
+    /// What the format is on the wire. Peers check that theirs match when
+    /// they connect (see [`hello`](crate::hello)).
+    const ID: FormatId;
+
     /// A received message, as the format reads it.
     // A GAT, so a later format can borrow it from the transport's buffer.
     type Incoming<'a>;
@@ -97,6 +102,7 @@ impl fmt::Display for WrongType {
 impl std::error::Error for WrongType {}
 
 impl Format for Direct {
+    const ID: FormatId = FormatId::native("direct");
     type Incoming<'a> = Box<dyn Any + Send>;
     type Outgoing<'a> = &'a mut Box<dyn Any + Send>;
     type Error = WrongType;
@@ -135,9 +141,11 @@ impl<T: Send + 'static> Encodes<T> for Direct {
 /// For now, messages are read into owned values, so they can't borrow
 /// fields from the frame.
 ///
-/// Values are in the machine's byte order and alignment, and transports
-/// don't yet check that peers agree on them: use it only between peers built
-/// for the same target architecture.
+/// Values are in the machine's byte order and alignment. Peers check when
+/// they connect that they use this format and the same byte order, but not
+/// that they agree on alignment, the size of enum tags or the layout of each
+/// message: use it only between peers built for the same target
+/// architecture, from the same message definitions.
 ///
 /// Reading refuses messages past the [read limits](crate::flat::ReadLimits)
 /// of `L`, the [defaults](crate::flat::DefaultLimits) unless given another
@@ -148,7 +156,9 @@ pub struct Flat<L = crate::flat::DefaultLimits>(Infallible, PhantomData<fn() -> 
 /// and a size known at compile time. Use it in place of [`Flat`] to require
 /// that every message is fixed-size; a message's bytes are the same in both.
 ///
-/// Like [`Flat`], use it only between peers built for the same target
+/// It is the same format as [`Flat`] to the [peer check](crate::hello), so
+/// a `Fixed` client can call a `Flat` server, and the reverse, and the same
+/// caveat holds: use it only between peers built for the same target
 /// architecture. It has no [read limits](crate::flat::ReadLimits): a
 /// fixed-size message holds no lists or boxes.
 pub enum Fixed {}
@@ -156,6 +166,9 @@ pub enum Fixed {}
 macro_rules! flat_format {
     ($format:ty $(, $l:ident)?) => {
         impl$(<$l: crate::flat::Limits>)? Format for $format {
+            // Shared by `Flat`, whatever its limits, and `Fixed`: their bytes
+            // are the same.
+            const ID: FormatId = FormatId::native("flat");
             type Incoming<'a> = &'a [u8];
             type Outgoing<'a> = &'a mut Vec<u8>;
             type Error = crate::flat::FlatError;
@@ -206,6 +219,7 @@ pub(crate) enum Bytes {}
 
 #[cfg(test)]
 impl Format for Bytes {
+    const ID: FormatId = FormatId::portable("test-bytes");
     type Incoming<'a> = &'a [u8];
     type Outgoing<'a> = &'a mut Vec<u8>;
     type Error = std::io::Error;

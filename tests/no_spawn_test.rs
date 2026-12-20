@@ -45,7 +45,7 @@ async fn server_and_client_run_on_one_task() {
 
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
-        server.serve_connection(stream).await;
+        server.serve_connection(stream).await.unwrap();
     };
 
     let (transport, driver) =
@@ -80,7 +80,10 @@ async fn serve_connection_flushes_a_buffered_stream() {
 
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
-        server.serve_connection(BufStream::new(stream)).await;
+        server
+            .serve_connection(BufStream::new(stream))
+            .await
+            .unwrap();
     };
 
     let (transport, driver) =

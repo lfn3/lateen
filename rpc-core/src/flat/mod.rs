@@ -27,10 +27,11 @@
 //! to start at an address aligned for it.
 //!
 //! Byte order, alignment and the size of `repr(C)` enum tags all depend on
-//! the target, and nothing yet checks that two peers agree on them, so a
-//! message read on another kind of machine than wrote it can be misread
-//! without an error. Use the flat layout only between peers built for the
-//! same target architecture.
+//! the target. Peers check that they agree on byte order when they connect
+//! (see [`hello`](crate::hello)), but nothing checks alignment, enum tags or
+//! the fields of each message, so a message read on another kind of machine
+//! than wrote it can still be misread without an error. Use the flat layout
+//! only between peers built for the same target architecture.
 //!
 //! Reading refuses values nested deeper than a limit (lists and boxes within
 //! one another), and lists of items that take no bytes, such as `()`, longer

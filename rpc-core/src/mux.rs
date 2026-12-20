@@ -2,6 +2,7 @@ use crate::{
     WireResponse,
     error::TransportError,
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
+    hello::Incompatible,
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
 use futures_channel::oneshot;
@@ -99,8 +100,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     /// Once the driver completes or is dropped, every call still waiting
     /// fails with [`TransportError::ConnectionClosed`], and so does every
     /// later call. A source that gives up on a silent connection returns
-    /// [`TransportError::Unresponsive`], and the calls waiting fail with that
-    /// instead.
+    /// [`TransportError::Unresponsive`], and one that refuses its peer
+    /// returns [`TransportError::Incompatible`]: the calls waiting fail with
+    /// that instead.
     ///
     /// When the server says it is shutting down, calls already sent still get
     /// their answers, but later calls fail with
@@ -122,11 +124,10 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
         let sink = Arc::downgrade(&inner);
         let mut close = CloseOnDrop {
             pending,
-            unresponsive: false,
+            ended: Ended::Closed,
         };
         let driver = async move {
-            let ended = read_responses(source, session, &close.pending, &sink).await;
-            close.unresponsive = ended == Ended::Unresponsive;
+            close.ended = read_responses(source, session, &close.pending, &sink).await;
             drop(close);
         };
         (Self { inner }, driver)
@@ -282,11 +283,12 @@ impl<Si: RpcSink> Drop for Sending<'_, Si> {
     }
 }
 
-#[derive(PartialEq, Eq)]
 enum Ended {
     Closed,
     /// The source gave up on a silent connection.
     Unresponsive,
+    /// The source refused its peer.
+    Incompatible(Incompatible),
 }
 
 /// Hands each reply from `source` to the call waiting for it, until the
@@ -317,6 +319,7 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                 continue;
             }
             Err(TransportError::Unresponsive) => return Ended::Unresponsive,
+            Err(TransportError::Incompatible(why)) => return Ended::Incompatible(why),
             Err(_) => return Ended::Closed,
         };
         // A poisoned lock stops the driver; `CloseOnDrop` reports it.
@@ -371,9 +374,8 @@ impl Error for SharedError {
 /// not it was ever polled: no response can arrive after that.
 struct CloseOnDrop<B> {
     pending: PendingMap<B>,
-    /// Set if the driver gave up on a silent connection, which the calls
-    /// waiting are told.
-    unresponsive: bool,
+    /// Why the driver stopped, which the calls waiting are told.
+    ended: Ended,
 }
 
 impl<B> Drop for CloseOnDrop<B> {
@@ -393,12 +395,11 @@ impl<B> Drop for CloseOnDrop<B> {
             }
         };
         for tx in waiters {
-            let err = if poisoned {
-                TransportError::LockPoisoned
-            } else if self.unresponsive {
-                TransportError::Unresponsive
-            } else {
-                TransportError::ConnectionClosed
+            let err = match &self.ended {
+                _ if poisoned => TransportError::LockPoisoned,
+                Ended::Unresponsive => TransportError::Unresponsive,
+                Ended::Incompatible(why) => TransportError::Incompatible(why.clone()),
+                Ended::Closed => TransportError::ConnectionClosed,
             };
             let _ = tx.send(Err(err));
         }

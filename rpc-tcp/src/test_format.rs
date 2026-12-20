@@ -1,9 +1,11 @@
-use rpc_core::{Carry, Encodes, Format};
+use rpc_core::{Carry, Encodes, Format, FormatId};
 
 /// A format for tests whose bodies are bytes, written as they are.
 pub enum Bytes {}
 
+// Native, so the tests can check that byte orders are compared.
 impl Format for Bytes {
+    const ID: FormatId = FormatId::native("test-bytes");
     type Incoming<'a> = &'a [u8];
     type Outgoing<'a> = &'a mut Vec<u8>;
     type Error = std::io::Error;

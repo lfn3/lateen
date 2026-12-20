@@ -86,7 +86,7 @@ async fn connect() -> Connection {
         Server::<Postcard>::new().register(JobDispatcher::new(GatedJob(Arc::clone(&state))));
     let serve = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        server.serve_connection(stream).await;
+        server.serve_connection(stream).await.unwrap();
     });
 
     let (transport, driver) =
@@ -106,6 +106,12 @@ async fn start_run(c: &Connection) -> JoinHandle<Result<u32, CallError<!>>> {
     let started = c.state.started.load(SeqCst) + 1;
     until(|| c.state.started.load(SeqCst) == started).await;
     call
+}
+
+/// Makes the peer check on a raw connection, as a client of this crate does.
+async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
+    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
@@ -346,6 +352,7 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
         Batch::of(request).to_bytes().unwrap()
     };
     let mut stream = TcpStream::connect(addr).await.unwrap();
+    hello(&mut stream).await;
     write_frame(&mut stream, &request(1, JobRequest::Run))
         .await
         .unwrap();

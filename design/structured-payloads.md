@@ -229,7 +229,12 @@ order; peers can disappear mid-call.
   `fire_and_forget`.
 - **Peer check.** When connecting, transports check only what can never be
   compatible: the format and endianness. Whether two versions of a message
-  are compatible is for versioning (below), not a layout comparison.
+  are compatible is for versioning (below), not a layout comparison. Each
+  side sends a hello (`rpc_core::hello`): a magic value, the protocol
+  version, the format's name and, for formats whose bytes depend on it, the
+  byte order. `Flat` and `Fixed` share a name, since their bytes are the
+  same: a server has one format, but a `Fixed` client may call a `Flat`
+  server.
 
 ### iceoryx2
 
@@ -296,11 +301,12 @@ completes.
    Existing tests and examples move to `TcpTransport::<Postcard>` and
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
 2. **Flat and Fixed.** Done: the derives and layout, the `Flat` and
-   `Fixed` formats for owned messages over TCP and in memory, and the direct
-   transport (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)). To
-   do: borrowed message types in handlers, `Received` for replies, lent
-   buffers, and the peer check (until then, flat messages go only between
-   peers of the same target architecture).
+   `Fixed` formats for owned messages over TCP and in memory, the direct
+   transport (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)), and
+   the peer check over TCP, of format and byte order. Alignment and enum tag
+   sizes are not checked, so flat messages still go only between peers of
+   the same target architecture. To do: borrowed message types in handlers,
+   `Received` for replies, and lent buffers.
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 
