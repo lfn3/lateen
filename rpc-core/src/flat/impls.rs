@@ -55,15 +55,7 @@ impl<'a, T: Flat<'a>> Flat<'a> for Vec<T> {
 
     fn read(r: &mut Reader<'a>) -> Result<Self, FlatError> {
         let len = r.take_len()?;
-        r.nested(|r| {
-            let mut items = Vec::with_capacity(r.capacity::<T>(len));
-            for _ in 0..len {
-                let start = r.pos;
-                items.push(T::read(r)?);
-                r.check_item(len, start)?;
-            }
-            Ok(items)
-        })
+        r.read_vec(len)
     }
 }
 
