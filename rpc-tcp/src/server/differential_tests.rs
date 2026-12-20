@@ -10,8 +10,8 @@ use super::{
 use crate::test_format::Bytes;
 use hegel::{TestCase, generators as gs};
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, Dispatchers, ReadRequest, ReadRequestError, Reply,
-    ServiceDispatcher, ServiceRequest, Shutdown,
+    BoxFuture, CarryError, CarryRequest, Dispatchers, InFlight, ReadRequest, ReadRequestError,
+    Reply, ServiceDispatcher, ServiceRequest, Shutdown,
     frame::{Batch, CallId, OutputItem, RequestItem},
     hello::Hello,
 };
@@ -205,7 +205,8 @@ struct Script {
     // may happen at the instant the connection is given up: the two paths
     // poll in different orders, so such a tie may go either way on each. So
     // a grace period ends half a tick off the steps, or is zero and `play`
-    // gives the trigger an instant of its own.
+    // gives the trigger an instant of its own. `None` is `Continue`, and zero
+    // `Cancel` (see `in_flight`).
     grace: Option<Duration>,
     queue_bytes: usize,
     steps: Vec<Step>,
@@ -251,6 +252,16 @@ fn draw_script(tc: &TestCase) -> Script {
             DEFAULT_ADMISSION_QUEUE_BYTES,
         ])),
         steps: tc.draw(gs::vecs(step).max_size(20)),
+    }
+}
+
+impl Script {
+    fn in_flight(&self) -> InFlight {
+        match self.grace {
+            None => InFlight::Continue,
+            Some(Duration::ZERO) => InFlight::Cancel,
+            Some(grace) => InFlight::grace(move || sleep(grace)),
+        }
     }
 }
 
@@ -367,25 +378,23 @@ fn serve(script: &Script, path: Path) -> Outcome {
         let serving = async {
             match path {
                 Path::Connection => {
-                    let mut server = Server::from(dispatchers)
-                        .with_graceful_shutdown(&shutdown)
+                    Server::from(dispatchers)
+                        .shutdown(shutdown.clone(), script.in_flight())
                         .admission_queue_bytes(script.queue_bytes)
                         .heartbeat_interval(None)
-                        .liveness_timeout(None);
-                    if let Some(grace) = script.grace {
-                        server = server.grace_period(grace);
-                    }
-                    server.serve_connection(io).await.unwrap();
+                        .liveness_timeout(None)
+                        .serve_connection(io)
+                        .await
+                        .unwrap();
                 }
                 Path::Spawning => {
                     let dispatchers = Arc::new(dispatchers);
-                    let (grace, queue_bytes) = (script.grace, script.queue_bytes);
                     serve_spawning(
                         io,
                         dispatchers,
                         shutdown.clone(),
-                        grace,
-                        queue_bytes,
+                        script.in_flight(),
+                        script.queue_bytes,
                         None,
                         None,
                     )

@@ -15,7 +15,7 @@ use crate::{
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc_core::{
-    BoxFuture, CarryError, CarryRequest, EncodedTransport, Flat, Format, ReadRequest,
+    BoxFuture, CarryError, CarryRequest, EncodedTransport, Flat, Format, InFlight, ReadRequest,
     ReadRequestError, Reply, ServiceDispatcher, ServiceRequest, Shutdown, TransportError,
     WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
@@ -270,7 +270,7 @@ impl Harness {
                 };
                 Server::<Bytes>::new()
                     .register(Echo(Arc::clone(&harness.log)))
-                    .with_graceful_shutdown(&harness.shutdown)
+                    .shutdown(harness.shutdown.clone(), InFlight::Continue)
                     .heartbeat_interval(Some(harness.timing.heartbeat))
                     .liveness_timeout(Some(harness.timing.liveness))
                     .serve_listener(listener)
