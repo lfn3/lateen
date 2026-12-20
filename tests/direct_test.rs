@@ -192,15 +192,15 @@ pub trait Rally {
 struct Mailbox(mpsc::Sender<(u32, oneshot::Sender<()>)>);
 
 impl ServiceDispatcher for Mailbox {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let RallyRequest::Hit(n) = req;
             let (handled, handled_rx) = oneshot::channel();
             let _ = self.0.send((n, handled)).await;
-            let reply: Reply<RallyRequest> = Box::pin(async move {
+            let reply: Reply<'_, RallyRequest> = Box::pin(async move {
                 let _ = handled_rx.await;
                 RallyResponse::Hit(())
             });
@@ -288,10 +288,10 @@ struct Overlap {
 }
 
 impl ServiceDispatcher for Overlap {
-    type Request = RallyRequest;
+    type Request<'a> = RallyRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
-    fn dispatch(&self, req: RallyRequest) -> BoxFuture<'_, Reply<RallyRequest>> {
+    fn dispatch<'a>(&'a self, req: RallyRequest) -> BoxFuture<'a, Reply<'a, RallyRequest>> {
         Box::pin(async move {
             let now = self.admitting.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
@@ -302,7 +302,8 @@ impl ServiceDispatcher for Overlap {
             let RallyRequest::Hit(n) = req;
             self.order.lock().unwrap().push(n);
             self.admitting.fetch_sub(1, Ordering::SeqCst);
-            let reply: Reply<RallyRequest> = Box::pin(std::future::ready(RallyResponse::Hit(())));
+            let reply: Reply<'_, RallyRequest> =
+                Box::pin(std::future::ready(RallyResponse::Hit(())));
             reply
         })
     }

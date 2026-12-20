@@ -1,12 +1,16 @@
 use crate::{
     BoxFuture, Format, WireResponse,
-    transport::{CarryRequest, Decoded, ErasedDispatcher, ServiceDispatcher, ServiceRequest},
+    transport::{
+        Dispatch, ErasedDispatcher, Progress, ReadRequest, RequestOf, ServiceDispatcher,
+        ServiceRequest,
+    },
 };
 use std::{
     any::Any,
     collections::HashMap,
     panic::{self, AssertUnwindSafe},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -42,7 +46,8 @@ use std::{
 /// # }
 /// ```
 pub struct Dispatchers<F: Format> {
-    by_service: HashMap<String, Box<dyn ErasedDispatcher<F>>>,
+    // Shared, so a request being run can hold its dispatcher.
+    by_service: HashMap<String, Arc<dyn ErasedDispatcher<F>>>,
 }
 
 impl<F: Format> Default for Dispatchers<F> {
@@ -61,10 +66,12 @@ impl<F: Format> Dispatchers<F> {
     /// Adds `dispatcher`, replacing any already registered for its service.
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
-        D::Request: CarryRequest<F>,
+        for<'a> D::Request<'a>: ReadRequest<'a, F>,
     {
-        self.by_service
-            .insert(D::Request::SERVICE.to_string(), Box::new(dispatcher));
+        self.by_service.insert(
+            RequestOf::<'static, D>::SERVICE.to_string(),
+            Arc::new(dispatcher),
+        );
         self
     }
 
@@ -110,14 +117,14 @@ impl<F: Format> Dispatchers<F> {
         self.by_service.keys().map(String::as_str)
     }
 
-    pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher<F>> {
-        self.by_service.get(service).map(|d| &**d)
+    pub(crate) fn get(&self, service: &str) -> Option<&Arc<dyn ErasedDispatcher<F>>> {
+        self.by_service.get(service)
     }
 
     /// Routes one request to its service's dispatcher and admits it, turning
-    /// a panic in the dispatcher or its admission into a protocol error.
-    /// Returns the method, if the request decoded, and the future that runs
-    /// it.
+    /// a panic in reading the request, the dispatcher or its admission into a
+    /// protocol error. Returns the method, if the request was read, and the
+    /// future that runs it.
     async fn admit_catching(
         &self,
         service: &str,
@@ -139,14 +146,57 @@ impl<F: Format> Dispatchers<F> {
         // an `.await` in this function: if it were awaited here, a panic in its
         // `poll` would drop it while unwinding, and a second panic from its
         // destructor would abort the process.
+        let dispatcher = Arc::clone(dispatcher);
         match panic::catch_unwind(AssertUnwindSafe(|| dispatcher.dispatch(method, body))) {
-            Ok(Ok(Decoded { method, admit })) => match CatchUnwind(Some(admit)).await {
+            Ok(Ok(Dispatch {
+                method,
+                progress,
+                run,
+            })) => match CatchUnwind(Some(Admit::new(run, Arc::clone(&progress)))).await {
                 Ok(reply) => (Some(method), reply),
+                // Reading the argument panicked: no handler has run.
+                Err(_panic) if !progress.read() => (None, now(panicked(service, None))),
                 Err(_panic) => (Some(method), now(panicked(service, Some(method)))),
             },
             Ok(Err(refusal)) => (None, now(refusal)),
-            // Decoding the argument panicked: no handler has run.
             Err(_panic) => (None, now(panicked(service, None))),
+        }
+    }
+}
+
+/// Runs a [`Dispatch`] until its request has been admitted, yielding the
+/// future that runs the rest of it.
+pub(crate) struct Admit<B> {
+    run: Option<BoxFuture<'static, WireResponse<B>>>,
+    progress: Arc<Progress>,
+}
+
+impl<B> Admit<B> {
+    pub(crate) fn new(run: BoxFuture<'static, WireResponse<B>>, progress: Arc<Progress>) -> Self {
+        Self {
+            run: Some(run),
+            progress,
+        }
+    }
+}
+
+impl<B: Send + 'static> Future for Admit<B> {
+    type Output = BoxFuture<'static, WireResponse<B>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(run) = &mut this.run else {
+            panic!("Admit polled after completion");
+        };
+        match run.as_mut().poll(cx) {
+            Poll::Ready(reply) => Poll::Ready(Box::pin(std::future::ready(reply))),
+            // What is left holds this task's waker until whoever runs it polls
+            // it, which they do as soon as they take it.
+            Poll::Pending if this.progress.admitted() => match this.run.take() {
+                Some(rest) => Poll::Ready(rest),
+                None => Poll::Pending,
+            },
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -169,7 +219,13 @@ fn panicked<B>(service: &str, method: Option<&str>) -> WireResponse<B> {
 /// The future is not polled again after it panics. Whatever state the panic
 /// left behind (a handler's half-updated data, say) is not repaired, which is
 /// what `AssertUnwindSafe` accepts.
-struct CatchUnwind<F>(Option<F>);
+pub(crate) struct CatchUnwind<F>(Option<F>);
+
+impl<F> CatchUnwind<F> {
+    pub(crate) fn new(future: F) -> Self {
+        Self(Some(future))
+    }
+}
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;

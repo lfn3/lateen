@@ -1,7 +1,7 @@
 use crate::{
     BoxFuture, CallError, Direct, Dispatchers, TransportError, codec,
     local::Local,
-    transport::{CarryRequest, ServiceDispatcher, Transport},
+    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
 };
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -71,7 +71,7 @@ impl DirectBuilder {
     /// Adds `dispatcher`, replacing any already registered for its service.
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
-        D::Request: CarryRequest<Direct>,
+        for<'a> D::Request<'a>: ReadRequest<'a, Direct>,
     {
         self.dispatchers = self.dispatchers.register(dispatcher);
         self

@@ -19,8 +19,8 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Carry, CarryError, CarryRequest, Format, Postcard, Reply, Server,
-    ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
+    ReadRequest, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -79,15 +79,6 @@ where
             // A method without an argument sends `()`.
             Self::Total => F::encode(()),
         }
-    }
-
-    fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>> {
-        let read = match method {
-            0 => F::decode(body).map(Self::Add),
-            1 => F::decode(body).map(|()| Self::Total),
-            _ => return Err(CarryError::UnknownMethod),
-        };
-        read.map_err(CarryError::Format)
     }
 
     /// A reply is the handler's `Ok` value or its `Err`, never the `Result`.
@@ -149,6 +140,24 @@ impl CounterHandler {
     }
 }
 
+/// How a request is read on the server. Its argument borrows nothing from
+/// the frame, so this holds for a frame borrowed for any lifetime.
+impl<F: Format> ReadRequest<'_, F> for CounterRequest
+where
+    u64: Carry<F>,
+    CounterError: Carry<F>,
+    (): Carry<F>,
+{
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+        let read = match method {
+            0 => CarryFrom::read(msg).map(Self::Add),
+            1 => CarryFrom::read(msg).map(|()| Self::Total),
+            _ => return Err(CarryError::UnknownMethod),
+        };
+        read.map_err(CarryError::Format)
+    }
+}
+
 /// Routes each incoming call to the handler. A `Server` or `InMemoryTransport`
 /// takes any `ServiceDispatcher`, generated or not.
 pub struct CounterDispatcher {
@@ -156,13 +165,12 @@ pub struct CounterDispatcher {
 }
 
 impl ServiceDispatcher for CounterDispatcher {
-    type Request = CounterRequest;
+    type Request<'a> = CounterRequest;
 
     /// Admits each call at once, so calls on a connection run concurrently.
-    fn dispatch(&self, req: CounterRequest) -> BoxFuture<'_, Reply<CounterRequest>> {
-        // The `Reply` outlives `self`, so it needs its own handle.
-        let handler = Arc::clone(&self.handler);
-        let reply: Reply<CounterRequest> = Box::pin(async move {
+    fn dispatch<'a>(&'a self, req: CounterRequest) -> BoxFuture<'a, Reply<'a, CounterRequest>> {
+        let handler = &self.handler;
+        let reply: Reply<'a, CounterRequest> = Box::pin(async move {
             match req {
                 CounterRequest::Add(amount) => CounterResponse::Add(handler.add(amount).await),
                 CounterRequest::Total => CounterResponse::Total(handler.total().await),

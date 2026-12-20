@@ -3,11 +3,13 @@
 //! `DeserializeOwned`. Depend on `rpc` rather than on this crate: it
 //! re-exports `Postcard` behind its default `serde` feature.
 
-use rpc_core::{Carry, Encodes, Format};
-use serde::{Serialize, de::DeserializeOwned};
+use rpc_core::{CarryFrom, Encodes, Format};
+use serde::{Deserialize, Serialize};
 
 /// Messages encoded with [postcard](https://docs.rs/postcard): compact, and
-/// carrying any serde type. Every message is copied in and out of its frame.
+/// carrying any serde type. Every message is copied in and out of its frame,
+/// except fields that serde borrows (`&'a str`, or `#[serde(borrow)]`),
+/// which point into it.
 ///
 /// Postcard isn't self-describing, so client and server must agree on each
 /// message's type. A body with bytes left over after its value is refused,
@@ -30,25 +32,26 @@ impl Format for Postcard {
     type Outgoing<'a> = &'a mut Vec<u8>;
     type Error = PostcardError;
     type Body = Vec<u8>;
+    type Scratch = ();
 
-    fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, PostcardError> {
+    fn encode<'a, T: CarryFrom<'a, Self>>(value: T) -> Result<Vec<u8>, PostcardError> {
         let mut body = Vec::new();
         T::write(value, &mut body)?;
         Ok(body)
     }
 
-    fn decode<T: Carry<Self>>(body: Vec<u8>) -> Result<T, PostcardError> {
-        T::read(&body)
+    fn incoming<'a>(body: &'a mut Vec<u8>, (): &'a ()) -> &'a [u8] {
+        body
     }
 }
 
-impl<T: Serialize + DeserializeOwned> Encodes<T> for Postcard {
+impl<'a, T: Serialize + Deserialize<'a>> Encodes<'a, T> for Postcard {
     fn write(value: T, out: &mut Vec<u8>) -> Result<(), PostcardError> {
         *out = postcard::to_extend(&value, std::mem::take(out))?;
         Ok(())
     }
 
-    fn read(msg: &[u8]) -> Result<T, PostcardError> {
+    fn read(msg: &'a [u8]) -> Result<T, PostcardError> {
         let (value, rest) = postcard::take_from_bytes(msg)?;
         match rest.len() {
             0 => Ok(value),

@@ -10,8 +10,8 @@ use std::{any::Any, convert::Infallible, fmt, marker::PhantomData};
 /// A transport and the server it talks to use the same format. Implement
 /// [`Encodes`] for each type the format can carry.
 pub trait Format: Sized + Send + Sync + 'static {
-    /// A received message, as the format reads it.
-    // A GAT, so a later format can borrow it from the transport's buffer.
+    /// A received message, as the format reads it. Values read from it may
+    /// borrow from it for `'a`.
     type Incoming<'a>;
 
     /// Where an outgoing message is written.
@@ -24,58 +24,94 @@ pub trait Format: Sized + Send + Sync + 'static {
     /// One encoded message, owned: the body of a frame.
     type Body: Send + 'static;
 
-    /// Writes `value` into a new body.
-    fn encode<T: Carry<Self>>(value: T) -> Result<Self::Body, Self::Error>;
+    /// Memory that values read from a body may borrow besides the body
+    /// itself, kept as long as they are.
+    type Scratch: Default + Send + 'static;
 
-    /// Reads a `T` from `body`.
-    fn decode<T: Carry<Self>>(body: Self::Body) -> Result<T, Self::Error>;
+    /// Writes `value` into a new body.
+    fn encode<'a, T: CarryFrom<'a, Self>>(value: T) -> Result<Self::Body, Self::Error>;
+
+    /// The message held in `body`, ready to read, using `scratch` for any
+    /// memory reading it needs.
+    ///
+    /// Read a body once: a format that moves values, such as [`Direct`],
+    /// takes the value out of it.
+    fn incoming<'a>(body: &'a mut Self::Body, scratch: &'a Self::Scratch) -> Self::Incoming<'a>;
+
+    /// Reads a `T` from `body`. It may borrow from `body` and `scratch`.
+    fn read_body<'a, T: CarryFrom<'a, Self>>(
+        body: &'a mut Self::Body,
+        scratch: &'a Self::Scratch,
+    ) -> Result<T, Self::Error> {
+        T::read(Self::incoming(body, scratch))
+    }
+
+    /// Reads an owned `T` from `body`.
+    fn decode<T: Carry<Self>>(mut body: Self::Body) -> Result<T, Self::Error> {
+        let scratch = Self::Scratch::default();
+        Self::read_body(&mut body, &scratch)
+    }
 }
 
-/// A format that can carry values of type `T`.
+/// A format that can carry values of type `T`, read from messages borrowed
+/// for `'a`.
 ///
-/// Implement this, rather than [`Carry`], to teach a format a type: `Carry`
-/// follows from it.
-// `Carry` can't be implemented directly by a format's crate for every `T`
-// (`impl<T> Carry<Postcard> for T` breaks the orphan rule), so formats
-// implement this and `Carry` is blanket-implemented over it.
-pub trait Encodes<T>: Format {
+/// Implement this, rather than [`CarryFrom`], to teach a format a type:
+/// `CarryFrom` follows from it. Implement it for every `'a` when `T`
+/// borrows nothing from the message, and for `T`'s own lifetime when it
+/// does (`Encodes<'a, Order<'a>>`).
+// `CarryFrom` can't be implemented directly by a format's crate for every
+// `T` (`impl<T> CarryFrom<'_, Postcard> for T` breaks the orphan rule), so
+// formats implement this and `CarryFrom` is blanket-implemented over it.
+pub trait Encodes<'a, T>: Format {
     /// Writes `value` to `out`.
     fn write(value: T, out: Self::Outgoing<'_>) -> Result<(), Self::Error>;
 
     /// Reads a value from `msg`.
-    fn read(msg: Self::Incoming<'_>) -> Result<T, Self::Error>;
+    fn read(msg: Self::Incoming<'a>) -> Result<T, Self::Error>;
 }
 
-/// A type that format `F` can carry: a method's argument, its result or its
-/// error.
+/// A type that format `F` can carry, read from a message borrowed for `'a`:
+/// a method's argument, its result or its error.
 ///
-/// Every type `F` [`Encodes`] implements this. A client of a portable
-/// service needs each of its types to carry the transport's format.
-pub trait Carry<F: Format>: Sized {
+/// Every type `F` [`Encodes`] implements this. One that borrows nothing from
+/// the message implements it for every `'a`, which is [`Carry`].
+pub trait CarryFrom<'a, F: Format>: Sized {
     /// Writes `value` to `out`.
     // No `self` receiver: this is implemented for nearly every type, so a
     // method would shadow other `write` methods (`RwLock::write`, say)
-    // wherever `Carry` is in scope.
+    // wherever `CarryFrom` is in scope.
     fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error>;
 
     /// Reads a value from `msg`.
-    fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error>;
+    fn read(msg: F::Incoming<'a>) -> Result<Self, F::Error>;
 }
 
-impl<T, F: Encodes<T>> Carry<F> for T {
+impl<'a, T, F: Encodes<'a, T>> CarryFrom<'a, F> for T {
     fn write(value: Self, out: F::Outgoing<'_>) -> Result<(), F::Error> {
         F::write(value, out)
     }
 
-    fn read(msg: F::Incoming<'_>) -> Result<Self, F::Error> {
+    fn read(msg: F::Incoming<'a>) -> Result<Self, F::Error> {
         F::read(msg)
     }
 }
 
+/// A type that format `F` can carry and that borrows nothing from the
+/// message it is read from: [`CarryFrom`] for every lifetime.
+///
+/// A client of a portable service needs each of its types to carry the
+/// transport's format: arguments with `CarryFrom`, and results and errors,
+/// which are owned, with `Carry`.
+pub trait Carry<F: Format>: for<'a> CarryFrom<'a, F> {}
+
+impl<F: Format, T: for<'a> CarryFrom<'a, F>> Carry<F> for T {}
+
 /// The format of in-process transports, which move values rather than
 /// encode them. It carries any `Send + 'static` type, so it suits local
 /// services (`#[rpc(local)]`) as well as portable ones, but no frame of it
-/// can leave the process.
+/// can leave the process. Values that borrow, such as `Order<'a>`, can't be
+/// moved this way.
 ///
 /// Use it with [`DirectTransport`](crate::DirectTransport), or in tests with
 /// [`InMemoryTransport`](crate::InMemoryTransport):
@@ -101,19 +137,20 @@ impl Format for Direct {
     type Outgoing<'a> = &'a mut Box<dyn Any + Send>;
     type Error = WrongType;
     type Body = Box<dyn Any + Send>;
+    type Scratch = ();
 
-    fn encode<T: Carry<Self>>(value: T) -> Result<Self::Body, WrongType> {
+    fn encode<'a, T: CarryFrom<'a, Self>>(value: T) -> Result<Self::Body, WrongType> {
         let mut body: Self::Body = Box::new(());
         T::write(value, &mut body)?;
         Ok(body)
     }
 
-    fn decode<T: Carry<Self>>(body: Self::Body) -> Result<T, WrongType> {
-        T::read(body)
+    fn incoming<'a>(body: &'a mut Self::Body, (): &'a ()) -> Self::Incoming<'a> {
+        std::mem::replace(body, Box::new(()))
     }
 }
 
-impl<T: Send + 'static> Encodes<T> for Direct {
+impl<T: Send + 'static> Encodes<'_, T> for Direct {
     fn write(value: T, out: &mut Box<dyn Any + Send>) -> Result<(), WrongType> {
         *out = Box::new(value);
         Ok(())
@@ -132,8 +169,9 @@ impl<T: Send + 'static> Encodes<T> for Direct {
 /// numbers, strings, lists and the other types that implement
 /// [`flat::Flat`](crate::flat::Flat).
 ///
-/// For now, messages are read into owned values, so they can't borrow
-/// fields from the frame.
+/// Values read can borrow from the frame they arrived in, as `Order<'a>`
+/// does: strings and lists of fixed-size items point into its bytes, and
+/// lists of other items are built in memory kept with it.
 ///
 /// Values are in the machine's byte order and alignment, and transports
 /// don't yet check that peers agree on them: use it only between peers built
@@ -147,6 +185,8 @@ pub struct Flat<L = crate::flat::DefaultLimits>(Infallible, PhantomData<fn() -> 
 /// Messages that are [`Fixed`](crate::flat::Fixed): no variable-size data,
 /// and a size known at compile time. Use it in place of [`Flat`] to require
 /// that every message is fixed-size; a message's bytes are the same in both.
+/// Values are read as copies; to borrow one in place as `&'a T`, use
+/// [`Flat`].
 ///
 /// Like [`Flat`], use it only between peers built for the same target
 /// architecture. It has no [read limits](crate::flat::ReadLimits): a
@@ -156,19 +196,23 @@ pub enum Fixed {}
 macro_rules! flat_format {
     ($format:ty $(, $l:ident)?) => {
         impl$(<$l: crate::flat::Limits>)? Format for $format {
-            type Incoming<'a> = &'a [u8];
+            type Incoming<'a> = crate::flat::Input<'a>;
             type Outgoing<'a> = &'a mut Vec<u8>;
             type Error = crate::flat::FlatError;
             type Body = Vec<u8>;
+            type Scratch = crate::flat::Scratch;
 
-            fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, Self::Error> {
+            fn encode<'a, T: CarryFrom<'a, Self>>(value: T) -> Result<Vec<u8>, Self::Error> {
                 let mut body = Vec::new();
                 T::write(value, &mut body)?;
                 Ok(body)
             }
 
-            fn decode<T: Carry<Self>>(body: Vec<u8>) -> Result<T, Self::Error> {
-                T::read(&body)
+            fn incoming<'a>(
+                body: &'a mut Vec<u8>,
+                scratch: &'a crate::flat::Scratch,
+            ) -> crate::flat::Input<'a> {
+                crate::flat::Input::new(body, scratch)
             }
         }
     };
@@ -177,26 +221,27 @@ macro_rules! flat_format {
 flat_format!(Flat<L>, L);
 flat_format!(Fixed);
 
-// Owned values only until frames can lend their bytes to a handler.
-impl<L: crate::flat::Limits, T: for<'a> crate::flat::Flat<'a>> Encodes<T> for Flat<L> {
+impl<'a, L: crate::flat::Limits, T: crate::flat::Flat<'a>> Encodes<'a, T> for Flat<L> {
     fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
         *out = crate::flat::to_vec(&value)?;
         Ok(())
     }
 
-    fn read(msg: &[u8]) -> Result<T, crate::flat::FlatError> {
-        crate::flat::read_with(msg, &crate::flat::Scratch::new(), L::LIMITS)
+    fn read(msg: crate::flat::Input<'a>) -> Result<T, crate::flat::FlatError> {
+        msg.read_with(L::LIMITS)
     }
 }
 
-impl<T: crate::flat::Fixed> Encodes<T> for Fixed {
+// Owned values only: also reading `&'a T` would take a second blanket impl,
+// which overlaps this one if a reference is ever `Fixed`.
+impl<T: crate::flat::Fixed> Encodes<'_, T> for Fixed {
     fn write(value: T, out: &mut Vec<u8>) -> Result<(), crate::flat::FlatError> {
         *out = crate::flat::to_vec(&value)?;
         Ok(())
     }
 
-    fn read(msg: &[u8]) -> Result<T, crate::flat::FlatError> {
-        crate::flat::read(msg, &crate::flat::Scratch::new())
+    fn read(msg: crate::flat::Input<'_>) -> Result<T, crate::flat::FlatError> {
+        msg.read_with(crate::flat::ReadLimits::DEFAULT)
     }
 }
 
@@ -210,20 +255,21 @@ impl Format for Bytes {
     type Outgoing<'a> = &'a mut Vec<u8>;
     type Error = std::io::Error;
     type Body = Vec<u8>;
+    type Scratch = ();
 
-    fn encode<T: Carry<Self>>(value: T) -> Result<Vec<u8>, std::io::Error> {
+    fn encode<'a, T: CarryFrom<'a, Self>>(value: T) -> Result<Vec<u8>, std::io::Error> {
         let mut body = Vec::new();
         T::write(value, &mut body)?;
         Ok(body)
     }
 
-    fn decode<T: Carry<Self>>(body: Vec<u8>) -> Result<T, std::io::Error> {
-        T::read(&body)
+    fn incoming<'a>(body: &'a mut Vec<u8>, (): &'a ()) -> &'a [u8] {
+        body
     }
 }
 
 #[cfg(test)]
-impl Encodes<Vec<u8>> for Bytes {
+impl Encodes<'_, Vec<u8>> for Bytes {
     fn write(value: Vec<u8>, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
         out.extend(value);
         Ok(())
@@ -237,6 +283,7 @@ impl Encodes<Vec<u8>> for Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerocopy::IntoBytes as _;
 
     #[test]
     fn direct_moves_values() {
@@ -251,8 +298,8 @@ mod tests {
         assert!(err.to_string().contains("String"), "got {err}");
     }
 
-    /// `Carry` is in scope here (`use super::*`), and other `write` methods
-    /// still resolve to their own.
+    /// `CarryFrom` is in scope here (`use super::*`), and other `write`
+    /// methods still resolve to their own.
     #[test]
     fn carry_shadows_no_write_methods() {
         let lock = std::sync::RwLock::new(1);
@@ -278,5 +325,36 @@ mod tests {
         let tx: std::sync::mpsc::Sender<u8> = Direct::decode(body).unwrap();
         tx.send(1).unwrap();
         assert_eq!(rx.recv().unwrap(), 1);
+    }
+
+    /// A body that starts aligned is read where it is.
+    #[test]
+    fn flat_reads_an_aligned_body_in_place() {
+        type F = Flat<crate::flat::DefaultLimits>;
+        let mut body = F::encode(("name", &[1u64, 2][..])).unwrap();
+        // Vecs come from the global allocator, which aligns them at least
+        // this far on every platform tested.
+        assert_eq!(body.as_ptr().addr() % crate::flat::ALIGN, 0);
+        let range = body.as_ptr_range();
+        let scratch = crate::flat::Scratch::new();
+        let (name, ns): (&str, &[u64]) = F::read_body(&mut body, &scratch).unwrap();
+        assert_eq!((name, ns), ("name", &[1, 2][..]));
+        assert!(range.contains(&name.as_ptr()));
+        assert!(range.contains(&ns.as_ptr().cast()));
+    }
+
+    /// A body that doesn't start aligned is copied once to memory that does,
+    /// so fields that need alignment can still be borrowed.
+    #[test]
+    fn flat_realigns_a_misaligned_body() {
+        let bytes = crate::flat::to_vec(&&[7u64, 8][..]).unwrap();
+        let mut words = vec![0u128; bytes.len().div_ceil(16) + 1];
+        let buf = &mut words.as_mut_bytes()[1..=bytes.len()];
+        buf.copy_from_slice(&bytes);
+        let scratch = crate::flat::Scratch::new();
+        let input = crate::flat::Input::new(buf, &scratch);
+        assert_eq!(input.bytes().as_ptr().addr() % crate::flat::ALIGN, 0);
+        let ns: &[u64] = input.read_with(crate::flat::ReadLimits::DEFAULT).unwrap();
+        assert_eq!(ns, &[7, 8]);
     }
 }

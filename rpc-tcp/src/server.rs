@@ -6,7 +6,7 @@ use futures_util::{
 use rpc_core::{
     Dispatchers, Format, Shutdown, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
-    transport::{CarryRequest, ServiceDispatcher},
+    transport::{ReadRequest, ServiceDispatcher},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -119,7 +119,7 @@ impl<F: Format> Server<F> {
 
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
-        D::Request: CarryRequest<F>,
+        for<'a> D::Request<'a>: ReadRequest<'a, F>,
     {
         self.dispatchers = self.dispatchers.register(dispatcher);
         self

@@ -1,9 +1,9 @@
 //! What the in-process transports share: their dispatchers, and admitting
 //! each service's requests one at a time.
 
-use crate::{BoxFuture, Dispatchers, Format, WireResponse};
+use crate::{BoxFuture, Dispatchers, Format, WireResponse, dispatch::Admit, transport::Dispatch};
 use futures_util::lock::{Mutex, MutexGuard};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// Registered dispatchers, admitting each service's requests one at a time,
 /// as a server does for one connection.
@@ -56,8 +56,8 @@ impl<F: Format> Local<F> {
             )));
         };
         let _turn = self.turn(service).await;
-        let decoded = dispatcher.dispatch(method, body)?;
-        Ok(decoded.admit.await)
+        let Dispatch { run, progress, .. } = Arc::clone(dispatcher).dispatch(method, body)?;
+        Ok(Admit::new(run, progress).await)
     }
 
     /// Waits for `service`'s turn to admit. A service with no lock is not

@@ -100,3 +100,27 @@
 //!     let _ = GreeterClient::new(transport).greet("ferris".into());
 //! }
 //! ```
+//!
+//! A local service's arguments are moved to its handler, so they can't
+//! borrow:
+//!
+//! ```compile_fail
+//! #[rpc::rpc(local)]
+//! pub trait Notes {
+//!     async fn note(&self, text: &str);
+//! }
+//! ```
+//!
+//! and the `Direct` format, which moves values, can't carry a portable
+//! service's borrowed arguments:
+//!
+//! ```compile_fail
+//! #[rpc::rpc]
+//! pub trait Notes {
+//!     async fn note(&self, text: &str);
+//! }
+//!
+//! fn note(transport: rpc::DirectTransport) {
+//!     let _ = NotesClient::new(transport).note("hello");
+//! }
+//! ```

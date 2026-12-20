@@ -43,7 +43,7 @@ impl<T: Transport, R: CarryRequest<T::Format>, Resp, E> Call<'_, T, R, Resp, E> 
     }
 }
 
-impl<'a, T: Transport, R: CarryRequest<T::Format>, Resp: 'a, E: 'a> IntoFuture
+impl<'a, T: Transport, R: CarryRequest<T::Format> + 'a, Resp: 'a, E: 'a> IntoFuture
     for Call<'a, T, R, Resp, E>
 {
     type Output = Result<Resp, CallError<E>>;

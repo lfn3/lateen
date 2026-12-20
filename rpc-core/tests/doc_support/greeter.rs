@@ -1,5 +1,6 @@
 use rpc_core::{
-    BoxFuture, Carry, CarryError, CarryRequest, Format, Reply, ServiceDispatcher, ServiceRequest,
+    BoxFuture, Carry, CarryError, CarryFrom, CarryRequest, Format, ReadRequest, Reply,
+    ServiceDispatcher, ServiceRequest,
 };
 
 enum GreeterRequest {
@@ -33,13 +34,6 @@ where
         }
     }
 
-    fn read_request(method: u32, body: F::Body) -> Result<Self, CarryError<F::Error>> {
-        match method {
-            0 => F::decode(body).map(Self::Greet).map_err(CarryError::Format),
-            _ => Err(CarryError::UnknownMethod),
-        }
-    }
-
     fn write_reply(
         method: u32,
         reply: GreeterResponse,
@@ -65,13 +59,29 @@ where
     }
 }
 
+// The request borrows nothing, so it is read the same way from a message
+// borrowed for any lifetime.
+impl<F: Format> ReadRequest<'_, F> for GreeterRequest
+where
+    String: Carry<F>,
+{
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+        match method {
+            0 => CarryFrom::read(msg)
+                .map(Self::Greet)
+                .map_err(CarryError::Format),
+            _ => Err(CarryError::UnknownMethod),
+        }
+    }
+}
+
 struct Greeter;
 
 impl ServiceDispatcher for Greeter {
-    type Request = GreeterRequest;
+    type Request<'a> = GreeterRequest;
 
-    fn dispatch(&self, req: GreeterRequest) -> BoxFuture<'_, Reply<GreeterRequest>> {
-        let reply: Reply<GreeterRequest> = Box::pin(async move {
+    fn dispatch<'a>(&'a self, req: GreeterRequest) -> BoxFuture<'a, Reply<'a, GreeterRequest>> {
+        let reply: Reply<'a, GreeterRequest> = Box::pin(async move {
             match req {
                 GreeterRequest::Greet(name) => GreeterResponse::Greet(format!("hello, {name}")),
             }

@@ -21,14 +21,14 @@ pub use call::Call;
 pub use direct::{DirectBuilder, DirectTransport};
 pub use dispatch::Dispatchers;
 pub use error::{BoxError, CallError, TransportError};
-pub use format::{Carry, Direct, Encodes, Fixed, Flat, Format};
+pub use format::{Carry, CarryFrom, Direct, Encodes, Fixed, Flat, Format};
 pub use frame::{CallId, WireResponse};
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use shutdown::Shutdown;
 pub use transport::{
-    Body, CarryError, CarryRequest, EncodedTransport, Reply, Response, RpcSink, RpcSource,
-    ServiceDispatcher, ServiceRequest, Transport,
+    Body, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, Response, RpcSink,
+    RpcSource, ServiceDispatcher, ServiceRequest, Transport,
 };
 
 /// Owned boxed future, returned by [`ServiceDispatcher::dispatch`].
