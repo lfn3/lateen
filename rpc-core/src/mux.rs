@@ -4,6 +4,7 @@ use crate::{
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
+use futures_channel::oneshot;
 use std::{
     collections::HashMap,
     error::Error,
@@ -13,9 +14,8 @@ use std::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
-use tokio::sync::oneshot;
 
 type Reply<B> = Result<WireResponse<B>, TransportError>;
 type Waiter<B> = oneshot::Sender<Reply<B>>;
@@ -87,19 +87,6 @@ struct Inner<Si: RpcSink> {
 }
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
-    /// Creates a transport and spawns its driver onto the current tokio
-    /// runtime. See [`with_driver`](Self::with_driver) to run the driver
-    /// yourself.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime.
-    pub fn new<So: RpcSource<Format = Si::Format>>(sink: Si, source: So) -> Self {
-        let (transport, driver) = Self::with_driver(sink, source);
-        tokio::spawn(driver);
-        transport
-    }
-
     /// Creates a transport and the future that drives it, without spawning
     /// anything.
     ///
@@ -111,7 +98,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     ///
     /// Once the driver completes or is dropped, every call still waiting
     /// fails with [`TransportError::ConnectionClosed`], and so does every
-    /// later call.
+    /// later call. A source that gives up on a silent connection returns
+    /// [`TransportError::Unresponsive`], and the calls waiting fail with that
+    /// instead.
     ///
     /// When the server says it is shutting down, calls already sent still get
     /// their answers, but later calls fail with
@@ -120,32 +109,6 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     pub fn with_driver<So: RpcSource<Format = Si::Format>>(
         sink: Si,
         source: So,
-    ) -> (Self, impl Future<Output = ()>) {
-        Self::driven(sink, source, None)
-    }
-
-    /// As [`with_driver`](Self::with_driver), but the driver also completes
-    /// once nothing has arrived from `source` for `timeout`. The calls
-    /// waiting then fail with [`TransportError::Unresponsive`], and later
-    /// calls with [`TransportError::ConnectionClosed`].
-    ///
-    /// A batch counts once it has arrived whole, so make `timeout` longer
-    /// than the server's longest silence, such as its
-    /// [heartbeat interval](crate::Server::heartbeat_interval), plus the time
-    /// the largest batch takes to arrive. The driver must run on a tokio
-    /// runtime with its timer enabled.
-    pub fn with_liveness_timeout<So: RpcSource<Format = Si::Format>>(
-        sink: Si,
-        source: So,
-        timeout: Duration,
-    ) -> (Self, impl Future<Output = ()>) {
-        Self::driven(sink, source, Some(timeout))
-    }
-
-    pub(crate) fn driven<So: RpcSource<Format = Si::Format>>(
-        sink: Si,
-        source: So,
-        liveness: Option<Duration>,
     ) -> (Self, impl Future<Output = ()>) {
         let pending: PendingMap<Body<Si::Format>> = Arc::default();
         let session = new_session();
@@ -162,7 +125,7 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             unresponsive: false,
         };
         let driver = async move {
-            let ended = read_responses(source, session, liveness, &close.pending, &sink).await;
+            let ended = read_responses(source, session, &close.pending, &sink).await;
             close.unresponsive = ended == Ended::Unresponsive;
             drop(close);
         };
@@ -322,32 +285,21 @@ impl<Si: RpcSink> Drop for Sending<'_, Si> {
 #[derive(PartialEq, Eq)]
 enum Ended {
     Closed,
-    /// Nothing arrived for the liveness timeout.
+    /// The source gave up on a silent connection.
     Unresponsive,
 }
 
 /// Hands each reply from `source` to the call waiting for it, until the
-/// source fails or closes, or is silent for `liveness`. Replies for another
-/// session, or for no waiting call, are dropped, and so are events and
-/// heartbeats.
+/// source fails or closes. Replies for another session, or for no waiting
+/// call, are dropped, and so are events and heartbeats.
 async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
     mut source: So,
     session: u64,
-    liveness: Option<Duration>,
     pending: &Mutex<Pending<Body<Si::Format>>>,
     transport: &Weak<Inner<Si>>,
 ) -> Ended {
     loop {
-        let received = match liveness {
-            // Dropping a recv part-way loses data, which no longer matters:
-            // the connection is given up.
-            Some(timeout) => match tokio::time::timeout(timeout, source.recv()).await {
-                Ok(received) => received,
-                Err(_) => return Ended::Unresponsive,
-            },
-            None => source.recv().await,
-        };
-        let batch = match received {
+        let batch = match source.recv().await {
             Ok(batch) => batch,
             Err(TransportError::UndecodableResponse { calls, source }) => {
                 let Ok(mut guard) = lock(pending) else {
@@ -364,6 +316,7 @@ async fn read_responses<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
                 }
                 continue;
             }
+            Err(TransportError::Unresponsive) => return Ended::Unresponsive,
             Err(_) => return Ended::Closed,
         };
         // A poisoned lock stops the driver; `CloseOnDrop` reports it.
@@ -488,6 +441,16 @@ mod tests {
         }
     }
 
+    /// A transport over `sink` and `source`, with its driver spawned.
+    fn spawned<Si: RpcSink, So: RpcSource<Format = Si::Format>>(
+        sink: Si,
+        source: So,
+    ) -> MultiplexedTransport<Si> {
+        let (transport, driver) = MultiplexedTransport::with_driver(sink, source);
+        tokio::spawn(driver);
+        transport
+    }
+
     /// The call id of the only request in `batch`.
     fn call_of(batch: Requests) -> CallId {
         batch.items[0].call.unwrap()
@@ -508,7 +471,7 @@ mod tests {
     ) {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-        let t = MultiplexedTransport::new(ChannelSink(req_tx), ChannelSource(resp_rx));
+        let t = spawned(ChannelSink(req_tx), ChannelSource(resp_rx));
         (t, req_rx, resp_tx)
     }
 
@@ -674,7 +637,7 @@ mod tests {
             gate: gate_rx,
             events: Arc::clone(&events),
         };
-        let t = MultiplexedTransport::new(sink, ChannelSource(resp_rx));
+        let t = spawned(sink, ChannelSource(resp_rx));
         let pending = Arc::clone(&t.inner.pending);
 
         let sending = tokio::spawn({
@@ -718,37 +681,22 @@ mod tests {
         t.inner.pending.lock().unwrap().waiters.len()
     }
 
-    /// With a liveness timeout, heartbeats keep a quiet connection open, but
-    /// once nothing has arrived for the timeout the waiting call fails with
-    /// `Unresponsive`, and later calls with `ConnectionClosed`.
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_connection_is_given_up() {
-        let timeout = Duration::from_secs(30);
+    /// Heartbeats are dropped. A source that gives up on a silent connection
+    /// fails the waiting call with `Unresponsive`, and later calls with
+    /// `ConnectionClosed`.
+    #[tokio::test]
+    async fn an_unresponsive_source_fails_the_waiting_calls() {
         let (req_tx, mut requests) = mpsc::unbounded_channel();
         let (responses, resp_rx) = mpsc::unbounded_channel();
-        let (t, driver) = MultiplexedTransport::with_liveness_timeout(
-            ChannelSink(req_tx),
-            ChannelSource(resp_rx),
-            timeout,
-        );
-        tokio::spawn(driver);
+        let t = spawned(ChannelSink(req_tx), ResultSource(resp_rx));
         let call = spawn_call(&t);
         requests.recv().await.unwrap();
 
-        for _ in 0..3 {
-            tokio::time::sleep(timeout * 2 / 3).await;
-            responses
-                .send(Batch::of(OutputItem::Control(ControlItem::Heartbeat)))
-                .unwrap();
-        }
-        let heard = tokio::time::Instant::now();
+        let heartbeat = Batch::of(OutputItem::Control(ControlItem::Heartbeat));
+        responses.send(Ok(heartbeat)).unwrap();
+        responses.send(Err(TransportError::Unresponsive)).unwrap();
         let err = call.await.unwrap().unwrap_err();
         assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
-        let silence = heard.elapsed();
-        assert!(
-            silence >= timeout && silence < timeout + Duration::from_secs(1),
-            "given up after {silence:?}"
-        );
 
         let err = t.call_encoded("Svc", 0, vec![]).await.unwrap_err();
         assert!(
@@ -777,7 +725,7 @@ mod tests {
             gate: gate_rx,
             events: Arc::default(),
         };
-        let t = MultiplexedTransport::new(sink, ChannelSource(resp_rx));
+        let t = spawned(sink, ChannelSource(resp_rx));
         let call = spawn_call(&t);
         until(|| t.inner.pending.lock().unwrap().sending == 1).await;
 
@@ -855,7 +803,7 @@ mod tests {
     async fn undecodable_response_fails_only_its_call() {
         let (req_tx, mut requests) = mpsc::unbounded_channel();
         let (responses, resp_rx) = mpsc::unbounded_channel();
-        let t = MultiplexedTransport::new(ChannelSink(req_tx), ResultSource(resp_rx));
+        let t = spawned(ChannelSink(req_tx), ResultSource(resp_rx));
         let bad = spawn_call(&t);
         let bad_id = call_of(requests.recv().await.unwrap());
         let good = spawn_call(&t);

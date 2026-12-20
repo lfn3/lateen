@@ -4,7 +4,7 @@
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc::flat::{self, FlatError, ReadLimits, Scratch};
-use rpc::{CallError, Fixed, Flat, InMemoryTransport, Server, TcpTransport, Transport, rpc};
+use rpc::{CallError, Fixed, Flat, InMemoryTransport, Transport, rpc};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -489,13 +489,14 @@ async fn flat_messages_in_memory() {
     exercise_book(BookClient::new(transport)).await;
 }
 
+#[cfg(feature = "tcp")]
 #[tokio::test]
 async fn flat_messages_over_tcp() {
-    let server = Server::<Flat>::new().register(BookDispatcher::new(Ledger::default()));
+    let server = rpc::Server::<Flat>::new().register(BookDispatcher::new(Ledger::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = TcpTransport::<Flat>::connect(addr).await.unwrap();
+    let transport = rpc::TcpTransport::<Flat>::connect(addr).await.unwrap();
     exercise_book(BookClient::new(transport)).await;
 }
 
@@ -560,13 +561,14 @@ async fn fixed_messages_in_memory() {
     exercise_ticker(TickerClient::new(transport)).await;
 }
 
+#[cfg(feature = "tcp")]
 #[tokio::test]
 async fn fixed_messages_over_tcp() {
-    let server = Server::<Fixed>::new().register(TickerDispatcher::new(Totals::default()));
+    let server = rpc::Server::<Fixed>::new().register(TickerDispatcher::new(Totals::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = TcpTransport::<Fixed>::connect(addr).await.unwrap();
+    let transport = rpc::TcpTransport::<Fixed>::connect(addr).await.unwrap();
     exercise_ticker(TickerClient::new(transport)).await;
 }
 

@@ -124,8 +124,8 @@ pub enum ControlItem {
     /// side.
     GoingAway,
     /// The server is still there. It sends one whenever it has sent nothing
-    /// else for its [heartbeat interval](crate::Server::heartbeat_interval),
-    /// so a client can tell a quiet connection from a dead one.
+    /// else for its heartbeat interval, so a client can tell a quiet
+    /// connection from a dead one.
     Heartbeat,
 }
 

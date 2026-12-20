@@ -48,9 +48,10 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-`Postcard` comes from the `serde` feature, which is on by default. The crate
-itself is split into `rpc-core`, which has no serde in it, and `rpc-serde`;
-`rpc` re-exports both, so depend only on `rpc`.
+`Postcard` comes from the `serde` feature, and `TcpTransport` and `Server`
+from the `tcp` feature; both are on by default. The crate itself is split
+into `rpc-core`, which has neither serde nor networking in it, `rpc-serde`
+and `rpc-tcp`; `rpc` re-exports all three, so depend only on `rpc`.
 
 A service's calls are a request enum with one variant per method, and its
 replies a matching response enum. `#[rpc]` generates both, with a client
@@ -759,10 +760,11 @@ call, such as one that reconnects.
 
 To carry calls over something other than TCP, implement `RpcSink` (send
 batches of requests) and `RpcSource` (receive batches of replies) for your channel and
-pass them to `MultiplexedTransport::new`, which handles call IDs and matching
-replies to callers. `MultiplexedTransport::with_driver` does the same without
-spawning, returning the driver for you to run. `TcpTransport<F>` is
-`MultiplexedTransport<TcpSink<F>>`. What a sink sends and a source receives
+pass them to `MultiplexedTransport::with_driver`, which handles call IDs and
+matching replies to callers. It returns the transport and its driver, a
+future that reads replies: spawn it, or poll it alongside the calls.
+`TcpTransport` is built this way, over `TcpSink` and `TcpSource`. What a
+sink sends and a source receives
 is a `Batch` of items (see the `frame` module): requests one way; replies,
 events and control items such as going-away the other. A channel that
 carries bytes can lay batches out with `Batch::to_bytes` and

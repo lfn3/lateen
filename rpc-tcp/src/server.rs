@@ -1,12 +1,12 @@
-use crate::{
-    Dispatchers, Format, WireResponse,
-    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
-    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
-    transport::{CarryRequest, ServiceDispatcher},
-};
+use crate::framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame};
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
+};
+use rpc_core::{
+    Dispatchers, Format, Shutdown, WireResponse,
+    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
+    transport::{CarryRequest, ServiceDispatcher},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -63,7 +63,7 @@ use tokio::{
 /// still runs fire-and-forget requests, whose callers were told they were
 /// sent.
 /// A client of this crate then fails later calls with
-/// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown)
+/// [`TransportError::ShuttingDown`](rpc_core::TransportError::ShuttingDown)
 /// without sending them, and closes its sending side as soon as no call is
 /// part-way through being sent. The server closes the connection once it has
 /// answered every request it read. Every call
@@ -77,7 +77,7 @@ use tokio::{
 /// A client that does not close its side holds its connection open until the
 /// [grace period](Self::grace_period) runs out, if one is set. The connection
 /// is then dropped, which cancels its handlers, and their callers fail with
-/// [`ConnectionClosed`](crate::TransportError::ConnectionClosed).
+/// [`ConnectionClosed`](rpc_core::TransportError::ConnectionClosed).
 ///
 /// # Example
 /// ```rust,ignore
@@ -267,7 +267,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// [`with_graceful_shutdown`](Self::with_graceful_shutdown), cancels the
     /// handlers it is running and closes the connection, so their callers fail
     /// with
-    /// [`TransportError::ConnectionClosed`](crate::TransportError::ConnectionClosed).
+    /// [`TransportError::ConnectionClosed`](rpc_core::TransportError::ConnectionClosed).
     ///
     /// For a TCP connection, set `TCP_NODELAY` on it first, as
     /// [`serve`](Self::serve) does.
@@ -304,57 +304,6 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         // Past the grace period, dropping `connection` drops the handlers it
         // was running, so none is left to wait for.
         within_grace(connection, shutdown.triggered(), self.grace).await;
-    }
-}
-
-/// Starts a graceful shutdown of every server given it with
-/// [`Server::with_graceful_shutdown`]. Clones share one trigger.
-///
-/// To shut down on a signal, trigger it from wherever you wait for the
-/// signal:
-///
-/// ```rust,no_run
-/// # async fn f() -> std::io::Result<()> {
-/// let shutdown = rpc_core::Shutdown::new();
-/// // Give `shutdown` to the server and start it, then:
-/// tokio::signal::ctrl_c().await?;
-/// shutdown.trigger();
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Clone, Debug)]
-pub struct Shutdown(Arc<watch::Sender<bool>>);
-
-impl Default for Shutdown {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Shutdown {
-    pub fn new() -> Self {
-        Self(Arc::new(watch::Sender::new(false)))
-    }
-
-    /// Starts the shutdown. Triggering it again does nothing.
-    pub fn trigger(&self) {
-        self.0.send_replace(true);
-    }
-
-    pub fn is_triggered(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Completes once the shutdown is triggered, at once if it already was.
-    pub fn triggered(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut triggered = self.0.subscribe();
-        async move {
-            // Errs once every handle is dropped, after which nothing can
-            // trigger it.
-            if triggered.wait_for(|&yes| yes).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
     }
 }
 

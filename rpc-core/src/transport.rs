@@ -262,7 +262,9 @@ pub trait RpcSink: Send + Sync + 'static {
 ///
 /// For a batch that arrived whole but would not decode, return
 /// [`TransportError::UndecodableResponse`] with the call ids that can still be
-/// read: only those calls fail. Any other error ends the connection.
+/// read: only those calls fail. Any other error ends the connection. To end
+/// it because nothing has arrived for too long, return
+/// [`TransportError::Unresponsive`], which the calls waiting are given.
 pub trait RpcSource: Send + 'static {
     /// The format of the bodies this source receives.
     type Format: Format;
@@ -275,7 +277,7 @@ pub trait RpcSource: Send + 'static {
 /// Answers the requests of one service.
 ///
 /// `#[rpc]` generates one, `XxxDispatcher<H>`, which calls your handler `H`.
-/// Register it with a [`Server`](crate::Server) or an
+/// Register it with a server, such as the TCP `Server`, or with an
 /// [`InMemoryTransport`](crate::InMemoryTransport). See [`ServiceRequest`] for
 /// one written by hand.
 pub trait ServiceDispatcher: Send + Sync + 'static {

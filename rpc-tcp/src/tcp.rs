@@ -1,10 +1,10 @@
-use crate::{
-    Format,
+use crate::framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame};
+use rpc_core::{
+    Format, WireResponse,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
-    framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame},
     mux::MultiplexedTransport,
-    transport::{RpcSink, RpcSource},
+    transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
 use std::{
     fmt,
@@ -21,9 +21,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 
-/// A [`Transport`](crate::Transport) over one TCP connection, carrying
+/// A [`Transport`](rpc_core::Transport) over one TCP connection, carrying
 /// messages in format `F`: `TcpTransport::<Postcard>::connect(addr)`.
-pub type TcpTransport<F> = MultiplexedTransport<TcpSink<F>>;
+///
+/// Clones share the connection.
+pub struct TcpTransport<F: Format<Body = Vec<u8>>>(MultiplexedTransport<TcpSink<F>>);
 
 /// The default for [`TcpTransportBuilder::send_queue_bytes`].
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 1024 * 1024;
@@ -133,6 +135,28 @@ impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
     }
 }
 
+/// Fails with [`TransportError::Unresponsive`] once `source` has delivered
+/// nothing for `timeout`.
+struct Liveness<S> {
+    source: S,
+    timeout: Option<Duration>,
+}
+
+impl<S: RpcSource> RpcSource for Liveness<S> {
+    type Format = S::Format;
+
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Body<S::Format>>>, TransportError> {
+        let Some(timeout) = self.timeout else {
+            return self.source.recv().await;
+        };
+        // Dropping a recv part-way loses data, which no longer matters: the
+        // connection is given up.
+        tokio::time::timeout(timeout, self.source.recv())
+            .await
+            .unwrap_or(Err(TransportError::Unresponsive))
+    }
+}
+
 pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
     Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
         if e.calls().is_empty() {
@@ -146,7 +170,7 @@ pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>
     })
 }
 
-impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
+impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     /// Settings for a connection other than the defaults.
     pub fn builder() -> TcpTransportBuilder<F> {
         TcpTransportBuilder::default()
@@ -168,13 +192,51 @@ impl<F: Format<Body = Vec<u8>>> MultiplexedTransport<TcpSink<F>> {
     /// [liveness timeout](TcpTransportBuilder::liveness_timeout); dropping
     /// every clone of the transport, or the server shutting down, closes the
     /// sending side, after which the server closes the connection. As with
-    /// [`with_driver`](Self::with_driver), calls fail once the driver has
+    /// [`MultiplexedTransport::with_driver`], calls fail once the driver has
     /// completed or been dropped.
     ///
     /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
     /// does.
     pub fn from_stream(stream: TcpStream) -> (Self, impl Future<Output = ()>) {
         Self::builder().from_stream(stream)
+    }
+
+    /// The session in the [`CallId`](rpc_core::CallId) of every call this
+    /// transport makes.
+    pub fn session(&self) -> u64 {
+        self.0.session()
+    }
+}
+
+impl<F: Format<Body = Vec<u8>>> Clone for TcpTransport<F> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<F: Format<Body = Vec<u8>>> EncodedTransport for TcpTransport<F> {
+    type Format = F;
+
+    fn call_encoded(
+        &self,
+        service: &str,
+        method: u32,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<WireResponse<Vec<u8>>, TransportError>> + Send {
+        self.0.call_encoded(service, method, body)
+    }
+
+    fn fire_and_forget_encoded(
+        &self,
+        service: &str,
+        method: u32,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.0.fire_and_forget_encoded(service, method, body)
+    }
+
+    fn flush_encoded(&self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.0.flush_encoded()
     }
 }
 
@@ -277,7 +339,12 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::new(write_tx, self.send_queue_bytes);
         let wrote_all = Arc::clone(&sink.wrote_all);
-        let (transport, read) = TcpTransport::driven(sink, source, self.liveness_timeout);
+        let source = Liveness {
+            source,
+            timeout: self.liveness_timeout,
+        };
+        let (transport, read) = MultiplexedTransport::with_driver(sink, source);
+        let transport = TcpTransport(transport);
 
         let driver = async move {
             let write = async {
@@ -341,19 +408,55 @@ fn answer(flushes: &mut Vec<oneshot::Sender<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        WireResponse,
-        format::Bytes,
-        frame::{CallId, ReplyItem},
-        transport::EncodedTransport,
-    };
+    use crate::test_format::Bytes;
     use futures_util::FutureExt;
+    use rpc_core::frame::{CallId, ReplyItem};
     use std::{
         io,
         pin::Pin,
         sync::Mutex,
         task::{Context, Poll},
     };
+
+    /// Delivers what is sent on its channel, and never closes.
+    struct ChannelSource(mpsc::UnboundedReceiver<Batch<OutputItem<Vec<u8>>>>);
+
+    impl RpcSource for ChannelSource {
+        type Format = Bytes;
+
+        async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+            match self.0.recv().await {
+                Some(batch) => Ok(batch),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Each batch, heartbeats included, restarts the liveness timeout, and
+    /// once it runs out the source fails with `Unresponsive`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_source_is_unresponsive() {
+        let timeout = Duration::from_secs(30);
+        let (batches, rx) = mpsc::unbounded_channel();
+        let mut source = Liveness {
+            source: ChannelSource(rx),
+            timeout: Some(timeout),
+        };
+        let heartbeat = || Batch::of(OutputItem::Control(rpc_core::frame::ControlItem::Heartbeat));
+
+        for _ in 0..3 {
+            let send = async {
+                tokio::time::sleep(timeout * 2 / 3).await;
+                batches.send(heartbeat()).unwrap();
+            };
+            let (received, ()) = tokio::join!(source.recv(), send);
+            received.unwrap();
+        }
+        let heard = tokio::time::Instant::now();
+        let err = source.recv().await.unwrap_err();
+        assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
+        assert_eq!(heard.elapsed(), timeout);
+    }
 
     /// Records each write it is given.
     #[derive(Clone, Default)]
