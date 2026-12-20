@@ -10,7 +10,7 @@ use futures_util::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use std::{
     future::{Future, poll_fn},
     sync::{Arc, Weak},
-    task::Poll,
+    task::{Context, Poll},
 };
 
 /// The default for [`DirectBuilder::queue_len`].
@@ -240,39 +240,77 @@ fn close(inner: &Weak<Inner>) -> BoxFuture<'static, ()> {
     Box::pin(async move { inner.local.close().await })
 }
 
+/// Where the driver is in shutting down.
+enum Phase {
+    /// No shutdown is set, or it has not been triggered.
+    Running(Option<Closing>),
+    /// Triggered: the running handlers have until the deadline.
+    Draining {
+        // Taking the dispatchers away; `None` once done.
+        local: Option<BoxFuture<'static, ()>>,
+        deadline: BoxFuture<'static, ()>,
+    },
+    /// Past the deadline: handlers, running or taken from the queue, are
+    /// dropped.
+    Cancelled {
+        local: Option<BoxFuture<'static, ()>>,
+    },
+}
+
+impl Phase {
+    /// Moves on as far as the trigger and the deadline allow.
+    fn advance(&mut self, cx: &mut Context<'_>) {
+        if let Self::Running(Some(closing)) = self
+            && closing.triggered.poll_unpin(cx).is_ready()
+        {
+            *self = Self::Draining {
+                local: Some(close(&closing.inner)),
+                deadline: closing.in_flight.until_cancelled(),
+            };
+        }
+        // In the same pass as the trigger, so `InFlight::Cancel` cancels at
+        // once.
+        if let Self::Draining { local, deadline } = self
+            && deadline.poll_unpin(cx).is_ready()
+        {
+            *self = Self::Cancelled {
+                local: local.take(),
+            };
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled { .. })
+    }
+
+    /// Polls the taking away of the dispatchers, and returns whether it is
+    /// still under way.
+    fn poll_local(&mut self, cx: &mut Context<'_>) -> bool {
+        let (Self::Draining { local, .. } | Self::Cancelled { local }) = self else {
+            return false;
+        };
+        if let Some(closing) = local
+            && closing.poll_unpin(cx).is_ready()
+        {
+            *local = None;
+        }
+        local.is_some()
+    }
+}
+
 /// Runs each queued handler to completion, concurrently, until the queue
 /// closes and none is left. Takes at most `batch` from the queue per poll.
 /// Once `closing` is triggered, shuts the transport down.
-async fn drive(
-    mut queued: impl Stream<Item = Run> + Unpin,
-    batch: usize,
-    mut closing: Option<Closing>,
-) {
+async fn drive(queued: impl Stream<Item = Run> + Unpin, batch: usize, closing: Option<Closing>) {
     let mut running = FuturesUnordered::new();
-    let mut open = true;
-    // Taking the dispatchers away, once triggered.
-    let mut closing_local: Option<BoxFuture<'static, ()>> = None;
-    let mut deadline: Option<BoxFuture<'static, ()>> = None;
-    let mut cancelled = false;
+    // `None` once the queue has closed and run dry.
+    let mut queued = Some(queued);
+    let mut phase = Phase::Running(closing);
     poll_fn(|cx| {
         // Before taking from the queue, so senders waiting for room are
         // refused rather than let in.
-        if let Some(Closing { triggered, .. }) = &mut closing
-            && triggered.poll_unpin(cx).is_ready()
-            && let Some(Closing {
-                in_flight, inner, ..
-            }) = closing.take()
-        {
-            closing_local = Some(close(&inner));
-            deadline = Some(in_flight.until_cancelled());
-        }
-        if let Some(until) = &mut deadline
-            && until.poll_unpin(cx).is_ready()
-        {
-            deadline = None;
-            cancelled = true;
-        }
-        if cancelled {
+        phase.advance(cx);
+        if phase.is_cancelled() {
             running.clear();
         }
 
@@ -280,29 +318,27 @@ async fn drive(
         // but no more than `batch`: senders that keep the queue full must
         // not keep the handlers from running.
         let mut taken = 0;
-        while open && taken < batch {
-            match queued.poll_next_unpin(cx) {
+        while taken < batch
+            && let Some(queue) = &mut queued
+        {
+            match queue.poll_next_unpin(cx) {
                 Poll::Ready(Some(run)) => {
-                    if !cancelled {
+                    if !phase.is_cancelled() {
                         running.push(run);
                     }
                     taken += 1;
                 }
-                Poll::Ready(None) => open = false,
+                Poll::Ready(None) => queued = None,
                 Poll::Pending => break,
             }
         }
         while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
-        if let Some(local) = &mut closing_local
-            && local.poll_unpin(cx).is_ready()
-        {
-            closing_local = None;
-        }
+        let closing_local = phase.poll_local(cx);
         if taken == batch {
             // The queue may hold more, and nothing else will wake us for it.
             cx.waker().wake_by_ref();
         }
-        if open || !running.is_empty() || closing_local.is_some() {
+        if queued.is_some() || !running.is_empty() || closing_local {
             Poll::Pending
         } else {
             Poll::Ready(())
