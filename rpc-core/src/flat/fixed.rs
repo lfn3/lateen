@@ -57,9 +57,11 @@ pub fn read_ref<'a, T: Fixed>(r: &mut Reader<'a>) -> Result<&'a T, FlatError> {
 }
 
 pub fn read_slice<'a, T: Fixed>(r: &mut Reader<'a>, n: usize) -> Result<&'a [T], FlatError> {
-    if n > 0 {
-        r.align(align_of::<T>())?;
+    // An empty list has no padding, so where it ends needn't be aligned.
+    if n == 0 {
+        return Ok(&[]);
     }
+    r.align(align_of::<T>())?;
     let len = n.checked_mul(size_of::<T>()).ok_or(FlatError::Truncated)?;
     <[T]>::try_ref_from_bytes_with_elems(r.take(len)?, n).map_err(invalid::<T, _, _, _>)
 }

@@ -9,6 +9,7 @@ use rpc_core::{
     Format, WireResponse,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
+    hello::Hello,
     mux::MultiplexedTransport,
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
@@ -89,9 +90,9 @@ impl<F> TcpSink<F> {
 /// [hello](rpc_core::hello).
 pub struct TcpSource<F, R = OwnedReadHalf> {
     read_half: R,
-    /// Told once the server's hello is read and checked, if it is still to
-    /// be.
-    greeted: Option<oneshot::Sender<()>>,
+    /// This client's hello, to check the server's against, and whom to tell
+    /// once it has been, if it is still to be.
+    greeted: Option<(Hello, oneshot::Sender<()>)>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -146,8 +147,8 @@ where
     type Format = F;
 
     async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
-        if let Some(greeted) = self.greeted.take() {
-            read_hello::<F>(&mut self.read_half).await?;
+        if let Some((ours, greeted)) = self.greeted.take() {
+            read_hello(&mut self.read_half, &ours).await?;
             let _ = greeted.send(());
         }
         decode_outputs(read_frame(&mut self.read_half).await?)
@@ -200,7 +201,8 @@ impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     /// [`from_stream`](Self::from_stream) to run the driver yourself.
     ///
     /// Fails with [`TransportError::Incompatible`] if the server uses another
-    /// format, or the same one in another byte order (see
+    /// format, or the same one in another byte order, or if either side's
+    /// liveness timeout isn't longer than the other's heartbeat interval (see
     /// [`hello`](rpc_core::hello)), and with [`TransportError::Unresponsive`]
     /// if it says nothing for the
     /// [liveness timeout](TcpTransportBuilder::liveness_timeout).
@@ -328,7 +330,8 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// Heartbeats let the server tell a quiet client from a dead one: it stops
     /// reading from a connection once nothing has arrived for its
     /// [liveness timeout](crate::Server::liveness_timeout), which must be
-    /// longer than this.
+    /// longer than this: a server whose timeout isn't refuses the connection,
+    /// with [`Incompatible::TimeoutTooShort`](rpc_core::hello::Incompatible::TimeoutTooShort).
     pub fn heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
         self.heartbeat_interval = interval;
         self
@@ -347,7 +350,9 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// The server sends a heartbeat whenever it has sent nothing for its
     /// [heartbeat interval](crate::Server::heartbeat_interval), so make this
     /// longer than that interval plus a round trip, and than the time the
-    /// largest reply takes to arrive. It also bounds the wait for the
+    /// largest reply takes to arrive. Connecting fails with
+    /// [`Incompatible::HeartbeatTooSlow`](rpc_core::hello::Incompatible::HeartbeatTooSlow)
+    /// if it isn't longer than the interval. It also bounds the wait for the
     /// server's [hello](rpc_core::hello). With a timeout, the driver needs a
     /// tokio runtime with its timer enabled.
     pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -376,6 +381,11 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         self.with_parts(read_half, write_half, false)
     }
 
+    /// What this client says in its [hello](rpc_core::hello).
+    fn hello(&self) -> Hello {
+        Hello::of::<F>().with_liveness(self.heartbeat_interval, self.liveness_timeout)
+    }
+
     /// Makes the peer check on a connection's halves, then wraps them as
     /// [`from_stream`](Self::from_stream) does.
     // This and `with_parts` are the seams for streams other than tokio's,
@@ -389,7 +399,8 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin,
     {
-        let greeting = greet::<F>(&mut read_half, &mut write_half);
+        let hello = self.hello();
+        let greeting = greet(&mut read_half, &mut write_half, &hello);
         match self.liveness_timeout {
             Some(timeout) => tokio::time::timeout(timeout, greeting)
                 .await
@@ -413,9 +424,10 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         W: AsyncWrite + Unpin,
     {
         let (greeted_tx, greeted_rx) = oneshot::channel();
+        let hello = self.hello();
         let source = TcpSource {
             read_half,
-            greeted: (!greeted).then_some(greeted_tx),
+            greeted: (!greeted).then(|| (hello.clone(), greeted_tx)),
             format: PhantomData,
         };
         let (write_tx, write_rx) = mpsc::unbounded_channel();
@@ -435,7 +447,7 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
                 // refuses this client reads none of them. The source drops
                 // `greeted_tx` if the check fails, ending the driver.
                 if !greeted
-                    && (write_hello::<F>(&mut write_half).await.is_err()
+                    && (write_hello(&mut write_half, &hello).await.is_err()
                         || greeted_rx.await.is_err())
                 {
                     return;
@@ -736,7 +748,9 @@ mod tests {
         let accept = async {
             let (mut server, _) = listener.accept().await.unwrap();
             let (mut read, mut write) = server.split();
-            greet::<Bytes>(&mut read, &mut write).await.unwrap();
+            greet(&mut read, &mut write, &Hello::of::<Bytes>())
+                .await
+                .unwrap();
             server
         };
         let (t, mut server) = tokio::join!(

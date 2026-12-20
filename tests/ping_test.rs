@@ -348,8 +348,12 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
-    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
+    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
+    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
 }
 
 /// The request a client sends to ping with `text`, as call `id`.

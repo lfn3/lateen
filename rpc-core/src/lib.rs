@@ -4,6 +4,7 @@
 //! rather than on this crate; it re-exports everything here.
 
 mod call;
+pub mod cancel;
 pub mod codec;
 pub mod direct;
 pub mod dispatch;
@@ -15,10 +16,13 @@ pub mod hello;
 mod local;
 pub mod memory;
 pub mod mux;
+#[cfg(test)]
+mod peak;
 pub mod shutdown;
 pub mod transport;
 
 pub use call::Call;
+pub use cancel::CancelOn;
 pub use direct::{DirectBuilder, DirectTransport, WeakDirectTransport};
 pub use dispatch::Dispatchers;
 pub use error::{BoxError, CallError, TransportError};
@@ -27,7 +31,7 @@ pub use frame::{CallId, WireResponse};
 pub use hello::FormatId;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
-pub use shutdown::Shutdown;
+pub use shutdown::{InFlight, Shutdown};
 pub use transport::{
     Body, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, Response, RpcSink,
     RpcSource, ServiceDispatcher, ServiceRequest, Transport,

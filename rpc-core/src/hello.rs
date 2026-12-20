@@ -1,14 +1,18 @@
 //! The peer check: before any batch, each side of a connection sends a
 //! [`Hello`] naming its protocol version, its format and, for formats whose
-//! bytes depend on it, its byte order. A side whose peer's hello doesn't
-//! match its own refuses the connection.
+//! bytes depend on it, its byte order, with how often it sends a heartbeat
+//! and how long it waits for the other side. A side whose peer's hello
+//! doesn't match its own refuses the connection.
 //!
 //! It checks only what can never be compatible. Whether two versions of a
 //! message agree is not checked: peers with the same format and byte order
-//! connect whatever their messages look like.
+//! connect whatever their messages look like. Nor is the network: a liveness
+//! timeout only just longer than the peer's heartbeat interval passes, but
+//! should also cover a round trip (see [`Hello::check`]).
 
 use crate::Format;
 use std::fmt;
+use std::time::Duration;
 use thiserror::Error;
 
 /// The order of the bytes in a multi-byte value.
@@ -72,21 +76,44 @@ pub struct Hello {
     pub version: u16,
     pub format: String,
     pub byte_order: Option<ByteOrder>,
+    /// How long this side goes without sending before it sends a heartbeat,
+    /// if it sends them. Carried in whole milliseconds, rounded up.
+    pub heartbeat_interval: Option<Duration>,
+    /// How long this side waits for something to arrive before giving the
+    /// connection up, if it ever does. Carried in whole milliseconds, rounded
+    /// down.
+    pub liveness_timeout: Option<Duration>,
 }
 
 /// The first bytes of every hello.
 pub const MAGIC: [u8; 4] = *b"RPC\0";
 
 /// The version of the protocol: the hello and the batches after it.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 impl Hello {
-    /// The hello of a peer using format `F`.
+    /// The hello of a peer using format `F` that sends no heartbeats and
+    /// never gives a connection up.
     pub fn of<F: Format>() -> Self {
         Self {
             version: VERSION,
             format: F::ID.name.to_owned(),
             byte_order: F::ID.byte_order,
+            heartbeat_interval: None,
+            liveness_timeout: None,
+        }
+    }
+
+    /// This hello, with this side's heartbeat interval and liveness timeout.
+    pub fn with_liveness(
+        self,
+        heartbeat_interval: Option<Duration>,
+        liveness_timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            heartbeat_interval,
+            liveness_timeout,
+            ..self
         }
     }
 
@@ -96,22 +123,32 @@ impl Hello {
             Some(ByteOrder::Little) => 1,
             Some(ByteOrder::Big) => 2,
         };
-        let mut bytes = Vec::with_capacity(7 + self.format.len());
+        let mut bytes = Vec::with_capacity(15 + self.format.len());
         bytes.extend_from_slice(&MAGIC);
         bytes.extend_from_slice(&self.version.to_le_bytes());
         bytes.push(order);
+        // Only this version's hello has the durations: a peer of another
+        // version reads the rest as the format's name, then refuses the
+        // version.
+        if self.version == VERSION {
+            bytes.extend_from_slice(&interval_millis(self.heartbeat_interval).to_le_bytes());
+            bytes.extend_from_slice(&timeout_millis(self.liveness_timeout).to_le_bytes());
+        }
         bytes.extend_from_slice(self.format.as_bytes());
         bytes
     }
 
     /// Reads a hello, refusing bytes that aren't one with
     /// [`Incompatible::NoHello`].
+    ///
+    /// A hello of another version is read as far as every version agrees,
+    /// so that checking it names the version.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Incompatible> {
         let (magic, rest) = bytes
             .split_first_chunk::<4>()
             .ok_or(Incompatible::NoHello)?;
         let (version, rest) = rest.split_first_chunk::<2>().ok_or(Incompatible::NoHello)?;
-        let (&[order], name) = rest.split_first_chunk::<1>().ok_or(Incompatible::NoHello)?;
+        let (&[order], mut name) = rest.split_first_chunk::<1>().ok_or(Incompatible::NoHello)?;
         if *magic != MAGIC {
             return Err(Incompatible::NoHello);
         }
@@ -121,16 +158,33 @@ impl Hello {
             2 => Some(ByteOrder::Big),
             _ => return Err(Incompatible::NoHello),
         };
+        let version = u16::from_le_bytes(*version);
+        let (mut heartbeat_interval, mut liveness_timeout) = (None, None);
+        if version == VERSION {
+            let (interval, rest) = name.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
+            let (timeout, rest) = rest.split_first_chunk::<4>().ok_or(Incompatible::NoHello)?;
+            heartbeat_interval = from_millis(*interval);
+            liveness_timeout = from_millis(*timeout);
+            name = rest;
+        }
         let format = std::str::from_utf8(name).map_err(|_| Incompatible::NoHello)?;
         Ok(Self {
-            version: u16::from_le_bytes(*version),
+            version,
             format: format.to_owned(),
             byte_order,
+            heartbeat_interval,
+            liveness_timeout,
         })
     }
 
     /// Checks that a peer whose hello is `theirs` can talk to one whose
     /// hello is this.
+    ///
+    /// Each side's liveness timeout must be longer than the other's
+    /// heartbeat interval, as the hellos carry them, or a quiet connection
+    /// would be given up while both sides are well. Where either is missing
+    /// there is nothing to check. Both sides of a connection come to the same
+    /// verdict.
     pub fn check(&self, theirs: &Self) -> Result<(), Incompatible> {
         if theirs.version != self.version {
             return Err(Incompatible::Version {
@@ -151,12 +205,55 @@ impl Hello {
                 theirs: theirs.byte_order,
             });
         }
+        if let Some((interval, timeout)) =
+            outlasts(theirs.heartbeat_interval, self.liveness_timeout)
+        {
+            return Err(Incompatible::HeartbeatTooSlow { interval, timeout });
+        }
+        if let Some((interval, timeout)) =
+            outlasts(self.heartbeat_interval, theirs.liveness_timeout)
+        {
+            return Err(Incompatible::TimeoutTooShort { interval, timeout });
+        }
         Ok(())
     }
 
     /// Reads the hello in `bytes` and checks it against this one.
     pub fn check_bytes(&self, bytes: &[u8]) -> Result<(), Incompatible> {
         self.check(&Self::from_bytes(bytes)?)
+    }
+}
+
+// Comparing what the wire carries, not the durations themselves, gives both
+// sides the same verdict.
+fn outlasts(interval: Option<Duration>, timeout: Option<Duration>) -> Option<(Duration, Duration)> {
+    let (interval, timeout) = (interval?, timeout?);
+    let (i, t) = (
+        interval_millis(Some(interval)),
+        timeout_millis(Some(timeout)),
+    );
+    (i != 0 && t != 0 && t <= i).then_some((interval, timeout))
+}
+
+// Intervals round up and timeouts down, so a pair that passes on the wire
+// passes unrounded too. 0 is none, which a sub-millisecond timeout or a zero
+// interval also becomes.
+fn interval_millis(interval: Option<Duration>) -> u32 {
+    interval.map_or(0, |d| saturate(d.as_nanos().div_ceil(1_000_000)))
+}
+
+fn timeout_millis(timeout: Option<Duration>) -> u32 {
+    timeout.map_or(0, |d| saturate(d.as_millis()))
+}
+
+fn saturate(millis: u128) -> u32 {
+    u32::try_from(millis).unwrap_or(u32::MAX)
+}
+
+fn from_millis(bytes: [u8; 4]) -> Option<Duration> {
+    match u32::from_le_bytes(bytes) {
+        0 => None,
+        millis => Some(Duration::from_millis(millis.into())),
     }
 }
 
@@ -182,6 +279,24 @@ pub enum Incompatible {
         ours: Option<ByteOrder>,
         theirs: Option<ByteOrder>,
     },
+    /// The peer may go quiet for as long as this side waits before giving
+    /// the connection up.
+    #[error(
+        "the peer's heartbeat interval of {interval:?} isn't shorter than our liveness timeout of {timeout:?}"
+    )]
+    HeartbeatTooSlow {
+        interval: Duration,
+        timeout: Duration,
+    },
+    /// This side may go quiet for as long as the peer waits before giving
+    /// the connection up.
+    #[error(
+        "the peer's liveness timeout of {timeout:?} isn't longer than our heartbeat interval of {interval:?}"
+    )]
+    TimeoutTooShort {
+        interval: Duration,
+        timeout: Duration,
+    },
 }
 
 fn order(order: Option<ByteOrder>) -> String {
@@ -205,28 +320,50 @@ mod tests {
         }
     }
 
+    /// A duration as a hello carries it, in whole milliseconds.
+    fn millis(tc: &TestCase) -> Option<Duration> {
+        tc.draw(gs::optional(gs::integers::<u32>().min_value(1)))
+            .map(|ms| Duration::from_millis(ms.into()))
+    }
+
     #[hegel::test]
     fn hellos_round_trip(tc: TestCase) {
+        let version = tc.draw(gs::integers::<u16>());
+        // Only this version's hello carries the durations.
+        let (heartbeat_interval, liveness_timeout) = if version == VERSION {
+            (millis(&tc), millis(&tc))
+        } else {
+            (None, None)
+        };
         let hello = Hello {
-            version: tc.draw(gs::integers::<u16>()),
+            version,
             format: tc.draw(gs::text()),
             byte_order: tc.draw(gs::sampled_from(vec![
                 None,
                 Some(ByteOrder::Little),
                 Some(ByteOrder::Big),
             ])),
+            heartbeat_interval,
+            liveness_timeout,
         };
         assert_eq!(Hello::from_bytes(&hello.to_bytes()), Ok(hello));
     }
 
     #[test]
     fn the_layout_is_as_documented() {
-        let hello = Hello {
-            version: 1,
-            format: "flat".into(),
-            byte_order: Some(ByteOrder::Big),
+        let hello = Hello::of::<Flat>().with_liveness(
+            Some(Duration::from_millis(10_000)),
+            Some(Duration::from_micros(30_000_900)),
+        );
+        let order = match ByteOrder::NATIVE {
+            ByteOrder::Little => 1,
+            ByteOrder::Big => 2,
         };
-        assert_eq!(hello.to_bytes(), b"RPC\0\x01\x00\x02flat");
+        let mut expected = b"RPC\0\x02\x00".to_vec();
+        expected.push(order);
+        expected.extend_from_slice(b"\x10\x27\0\0\x30\x75\0\0flat");
+        assert_eq!(hello.to_bytes(), expected);
+        assert_eq!(Hello::of::<Flat>().to_bytes()[7..15], [0; 8], "none is 0");
     }
 
     #[hegel::test]
@@ -237,12 +374,28 @@ mod tests {
         }
         for bytes in [
             &b"RPC"[..],
-            b"RPC\0\x01\x00",
+            b"RPC\0\x02\x00",
             b"HTTP/1.1",
-            b"RPC\0\x01\x00\x03flat",
+            b"RPC\0\x02\x00\x03\0\0\0\0\0\0\0\0flat",
+            // Too short for this version's durations.
+            b"RPC\0\x02\x00\x01flat",
         ] {
             assert_eq!(Hello::from_bytes(bytes), Err(Incompatible::NoHello));
         }
+    }
+
+    /// A peer of the version before, which sent no durations, is refused for
+    /// its version.
+    #[test]
+    fn a_hello_of_version_one_names_its_version() {
+        let theirs = Hello::from_bytes(b"RPC\0\x01\x00\x02flat").unwrap();
+        assert_eq!(
+            Hello::of::<Flat>().check(&theirs),
+            Err(Incompatible::Version {
+                ours: VERSION,
+                theirs: 1
+            })
+        );
     }
 
     /// Fixed and Flat messages have the same bytes, so their peers connect.
@@ -259,10 +412,13 @@ mod tests {
         let refused = |theirs: Hello| ours.check(&theirs).unwrap_err();
         assert_eq!(
             refused(Hello {
-                version: 2,
+                version: 3,
                 ..ours.clone()
             }),
-            Incompatible::Version { ours: 1, theirs: 2 }
+            Incompatible::Version {
+                ours: VERSION,
+                theirs: 3
+            }
         );
         assert!(matches!(
             refused(Hello {
@@ -283,6 +439,85 @@ mod tests {
                 other(ByteOrder::NATIVE),
                 ByteOrder::NATIVE
             )
+        );
+    }
+
+    /// Two sides connect exactly when each one's timeout, where it has one,
+    /// is longer than the other's interval, where it has one; and both sides
+    /// agree, each naming the same pair.
+    #[hegel::test]
+    fn timeouts_must_outlast_the_peers_heartbeats(tc: TestCase) {
+        // Durations near each other, unrounded, to reach the edges.
+        let duration = || {
+            let micros = tc.draw(gs::integers::<u64>().min_value(1).max_value(5_000));
+            tc.draw(gs::optional(gs::just(Duration::from_micros(micros))))
+        };
+        let a = Hello::of::<Flat>().with_liveness(duration(), duration());
+        let b = Hello::of::<Flat>().with_liveness(duration(), duration());
+
+        let wire = |hello: &Hello| Hello::from_bytes(&hello.to_bytes()).unwrap();
+        let fits = |interval: Option<Duration>, timeout: Option<Duration>| match (
+            interval_millis(interval),
+            timeout_millis(timeout),
+        ) {
+            (0, _) | (_, 0) => true,
+            (i, t) => t > i,
+        };
+        let expected = fits(b.heartbeat_interval, a.liveness_timeout)
+            && fits(a.heartbeat_interval, b.liveness_timeout);
+        let (at_a, at_b) = (a.check(&wire(&b)), b.check(&wire(&a)));
+        assert_eq!(at_a.is_ok(), expected, "{at_a:?}");
+        assert_eq!(at_b.is_ok(), expected, "{at_b:?}");
+        // Rounding only ever refuses: what connects fits unrounded.
+        if expected {
+            for (interval, timeout) in [
+                (b.heartbeat_interval, a.liveness_timeout),
+                (a.heartbeat_interval, b.liveness_timeout),
+            ] {
+                if let (Some(interval), Some(timeout)) = (interval, timeout) {
+                    assert!(timeout > interval || timeout_millis(Some(timeout)) == 0);
+                }
+            }
+        }
+
+        // Each side names its own setting as it has it.
+        for (side, result) in [(&a, at_a), (&b, at_b)] {
+            match result {
+                Ok(()) => {}
+                Err(Incompatible::HeartbeatTooSlow { timeout, .. }) => {
+                    assert_eq!(Some(timeout), side.liveness_timeout);
+                }
+                Err(Incompatible::TimeoutTooShort { interval, .. }) => {
+                    assert_eq!(Some(interval), side.heartbeat_interval);
+                }
+                Err(other) => panic!("refused for {other}"),
+            }
+        }
+    }
+
+    /// A refusal names whose setting falls short.
+    #[test]
+    fn a_timeout_longer_than_the_interval_connects() {
+        let side = |interval, timeout| {
+            Hello::of::<Flat>().with_liveness(
+                Some(Duration::from_millis(interval)),
+                Some(Duration::from_millis(timeout)),
+            )
+        };
+        side(10, 30).check(&side(10, 30)).unwrap();
+        assert_eq!(
+            side(10, 30).check(&side(30, 60)),
+            Err(Incompatible::HeartbeatTooSlow {
+                interval: Duration::from_millis(30),
+                timeout: Duration::from_millis(30),
+            })
+        );
+        assert_eq!(
+            side(30, 60).check(&side(10, 30)),
+            Err(Incompatible::TimeoutTooShort {
+                interval: Duration::from_millis(30),
+                timeout: Duration::from_millis(30),
+            })
         );
     }
 }
