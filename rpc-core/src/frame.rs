@@ -14,8 +14,10 @@
 //!   Nothing sends events yet; clients skip them.
 //! - A **control** item is about the connection itself, such as
 //!   [`ControlItem::GoingAway`], which the server sends when it starts
-//!   shutting down, and [`ControlItem::Heartbeat`], which it sends while it
-//!   has nothing else to send.
+//!   shutting down, and [`ControlItem::Heartbeat`], which either side sends
+//!   while it has nothing else to send. A client sends its heartbeat as a
+//!   batch of its own, laid out exactly as [`heartbeat_bytes`] lays it out:
+//!   a batch of requests holds no control items.
 //!
 //! A batch's items are sent, and arrive, together. Over TCP every batch has
 //! one item.
@@ -195,6 +197,22 @@ const STATUS_SHUTTING_DOWN: u8 = 3;
 
 const CONTROL_GOING_AWAY: u8 = 0;
 const CONTROL_HEARTBEAT: u8 = 1;
+
+/// A batch holding just a [`ControlItem::Heartbeat`], laid out as bytes.
+/// Either side of a connection may send it.
+pub fn heartbeat_bytes() -> Vec<u8> {
+    HEARTBEAT.to_vec()
+}
+
+/// Whether `bytes` are a heartbeat as [`heartbeat_bytes`] lays it out. A
+/// server checks this before reading a batch of requests, which cannot hold
+/// one.
+pub fn is_heartbeat(bytes: &[u8]) -> bool {
+    bytes == HEARTBEAT
+}
+
+// The header with no origin and a count of one, then the item.
+const HEARTBEAT: [u8; 7] = [0, 1, 0, 0, 0, KIND_CONTROL, CONTROL_HEARTBEAT];
 
 impl Batch<RequestItem<Vec<u8>>> {
     /// The batch laid out as bytes. Fails if a service name is longer than
@@ -926,6 +944,20 @@ mod tests {
 
         let request = Batch::of(request(None, b"")).to_bytes().unwrap();
         assert!(Batch::<OutputItem<Vec<u8>>>::from_bytes(request).is_err());
+    }
+
+    /// A heartbeat reads as one among outputs. Among requests it is
+    /// recognised by its bytes, and is no batch of requests.
+    #[test]
+    fn heartbeats_travel_both_ways() {
+        let read = Batch::<OutputItem<Vec<u8>>>::from_bytes(heartbeat_bytes()).unwrap();
+        assert!(matches!(
+            read.items[..],
+            [OutputItem::Control(ControlItem::Heartbeat)]
+        ));
+
+        assert!(is_heartbeat(&heartbeat_bytes()));
+        assert!(Batch::<RequestItem<Vec<u8>>>::from_bytes(heartbeat_bytes()).is_err());
     }
 
     #[test]
