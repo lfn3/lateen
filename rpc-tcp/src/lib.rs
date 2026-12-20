@@ -8,6 +8,8 @@ pub mod tcp;
 
 #[cfg(test)]
 mod test_format;
+#[cfg(test)]
+mod turmoil_tests;
 
 pub use server::{Listener, Server};
 pub use tcp::{TcpSink, TcpSource, TcpTransport, TcpTransportBuilder};

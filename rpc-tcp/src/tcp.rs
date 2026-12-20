@@ -130,7 +130,7 @@ impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
     }
 }
 
-fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
     Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
         if e.calls().is_empty() {
             TransportError::Serialization(Box::new(e))
@@ -267,13 +267,25 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// As [`TcpTransport::from_stream`], with these settings.
     pub fn from_stream(self, stream: TcpStream) -> (TcpTransport<F>, impl Future<Output = ()>) {
         let (read_half, write_half) = stream.into_split();
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
-        let wrote_all = Arc::clone(&sink.wrote_all);
         let source = TcpSource {
             read_half,
             format: PhantomData,
         };
+        self.with_parts(source, write_half)
+    }
+
+    /// As [`from_stream`](Self::from_stream), reading responses from `source`
+    /// and writing requests to `write_half`.
+    // The seam for streams other than tokio's, such as turmoil's simulated
+    // ones in tests.
+    pub(crate) fn with_parts(
+        self,
+        source: impl RpcSource<Format = F>,
+        write_half: impl AsyncWrite + Unpin,
+    ) -> (TcpTransport<F>, impl Future<Output = ()>) {
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        let sink = TcpSink::new(write_tx, self.send_queue_bytes);
+        let wrote_all = Arc::clone(&sink.wrote_all);
         let (transport, read) = MultiplexedTransport::with_driver(sink, source);
         let transport = TcpTransport(transport);
 

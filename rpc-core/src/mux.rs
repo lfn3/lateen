@@ -379,6 +379,9 @@ impl<B> Drop for CloseOnDrop<B> {
 }
 
 #[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::format::Bytes;
