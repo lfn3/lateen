@@ -1,0 +1,13 @@
+//! The TCP transport and server of the [`rpc`](https://github.com/lfn3/rust-messaging)
+//! crate. Depend on `rpc` rather than on this crate; it re-exports everything
+//! here behind its default `tcp` feature.
+
+pub mod framing;
+pub mod server;
+pub mod tcp;
+
+#[cfg(test)]
+mod test_format;
+
+pub use server::{Listener, Server};
+pub use tcp::{TcpSink, TcpSource, TcpTransport, TcpTransportBuilder};
