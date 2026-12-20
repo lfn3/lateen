@@ -1,0 +1,47 @@
+name: Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+# A newer push supersedes a review still running on the old head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Claude code review
+    # Drafts are not reviewed, and fork PRs get no secrets, so skip both.
+    if: >-
+      !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      # Exchanged for a Claude GitHub App token, which posts the comments.
+      id-token: write
+    steps:
+      # actions/checkout v7.0.1, released 2026-07-20
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+
+      # anthropics/claude-code-action v1.0.298, released 2026-12-12
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          plugin_marketplaces: https://github.com/anthropics/claude-plugins-official.git
+          plugins: code-review@claude-plugins-official
+          prompt: >-
+            /code-review:code-review --comment
+            ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          # This tool is what starts the inline-comment server; without it
+          # nothing is posted.
+          claude_args: >-
+            --allowedTools "mcp__github_inline_comment__create_inline_comment"

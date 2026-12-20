@@ -14,7 +14,10 @@
 //!   Nothing sends events yet; clients skip them.
 //! - A **control** item is about the connection itself, such as
 //!   [`ControlItem::GoingAway`], which the server sends when it starts
-//!   shutting down.
+//!   shutting down, and [`ControlItem::Heartbeat`], which either side sends
+//!   while it has nothing else to send. A client sends its heartbeat as a
+//!   batch of its own, laid out exactly as [`heartbeat_bytes`] lays it out:
+//!   a batch of requests holds no control items.
 //!
 //! A batch's items are sent, and arrive, together. Over TCP every batch has
 //! one item.
@@ -32,7 +35,7 @@
 //! | Call item | `kind: u8` = 1, `session: u64`, `call: u64`, then as a request item |
 //! | Reply item | `kind: u8` = 2, `session: u64`, `call: u64`, `status: u8` (0 `Ok`, 1 `Err`, 2 `ProtocolError`, 3 `ShuttingDown`), the value, the error, the message in UTF-8, or an empty body |
 //! | Event item | `kind: u8` = 3, `method: u32`, the body |
-//! | Control item | `kind: u8` = 4, `code: u8` (0 going away) |
+//! | Control item | `kind: u8` = 4, `code: u8` (0 going away, 1 heartbeat) |
 
 use std::{fmt, ops::Range};
 
@@ -122,6 +125,10 @@ pub enum ControlItem {
     /// on, and closes the connection once the client closes its sending
     /// side.
     GoingAway,
+    /// The server is still there. It sends one whenever it has sent nothing
+    /// else for its heartbeat interval, so a client can tell a quiet
+    /// connection from a dead one.
+    Heartbeat,
 }
 
 /// The result of dispatching a single RPC call, carried inside a
@@ -189,6 +196,23 @@ const STATUS_PROTOCOL_ERROR: u8 = 2;
 const STATUS_SHUTTING_DOWN: u8 = 3;
 
 const CONTROL_GOING_AWAY: u8 = 0;
+const CONTROL_HEARTBEAT: u8 = 1;
+
+/// A batch holding just a [`ControlItem::Heartbeat`], laid out as bytes.
+/// Either side of a connection may send it.
+pub fn heartbeat_bytes() -> Vec<u8> {
+    HEARTBEAT.to_vec()
+}
+
+/// Whether `bytes` are a heartbeat as [`heartbeat_bytes`] lays it out. A
+/// server checks this before reading a batch of requests, which cannot hold
+/// one.
+pub fn is_heartbeat(bytes: &[u8]) -> bool {
+    bytes == HEARTBEAT
+}
+
+// The header with no origin and a count of one, then the item.
+const HEARTBEAT: [u8; 7] = [0, 1, 0, 0, 0, KIND_CONTROL, CONTROL_HEARTBEAT];
 
 impl Batch<RequestItem<Vec<u8>>> {
     /// The batch laid out as bytes. Fails if a service name is longer than
@@ -281,8 +305,12 @@ impl Batch<OutputItem<Vec<u8>>> {
                     out.extend_from_slice(&event.method.to_le_bytes());
                     write_body(&event.body, out)?;
                 }
-                OutputItem::Control(ControlItem::GoingAway) => {
-                    out.extend_from_slice(&[KIND_CONTROL, CONTROL_GOING_AWAY]);
+                OutputItem::Control(control) => {
+                    let code = match control {
+                        ControlItem::GoingAway => CONTROL_GOING_AWAY,
+                        ControlItem::Heartbeat => CONTROL_HEARTBEAT,
+                    };
+                    out.extend_from_slice(&[KIND_CONTROL, code]);
                 }
             }
         }
@@ -469,6 +497,7 @@ fn read_raw(
             },
             (Direction::Outputs, KIND_CONTROL) => match r.u8("a control code")? {
                 CONTROL_GOING_AWAY => Raw::Control(ControlItem::GoingAway),
+                CONTROL_HEARTBEAT => Raw::Control(ControlItem::Heartbeat),
                 other => return Err(format!("unknown control code {other}")),
             },
             (Direction::Requests, KIND_REPLY | KIND_EVENT | KIND_CONTROL) => {
@@ -635,7 +664,7 @@ mod tests {
 
         pub fn outputs() -> impl PrintableGenerator<OutputItem<Vec<u8>>> {
             hegel::compose!(|tc| {
-                match tc.draw(gs::integers::<u8>().max_value(2)) {
+                match tc.draw(gs::integers::<u8>().max_value(3)) {
                     0 => OutputItem::Reply(ReplyItem {
                         call: tc.draw(call_ids()),
                         payload: tc.draw(responses()),
@@ -644,7 +673,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: tc.draw(bodies()),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    2 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             })
         }
@@ -688,6 +718,7 @@ mod tests {
             ShuttingDown(CallId),
             Event(u32, &'a [u8]),
             GoingAway,
+            Heartbeat,
         }
 
         fn output(item: &OutputItem<Vec<u8>>) -> Output<'_> {
@@ -700,6 +731,7 @@ mod tests {
                 },
                 OutputItem::Event(EventItem { method, body }) => Output::Event(*method, body),
                 OutputItem::Control(ControlItem::GoingAway) => Output::GoingAway,
+                OutputItem::Control(ControlItem::Heartbeat) => Output::Heartbeat,
             }
         }
 
@@ -822,6 +854,7 @@ mod tests {
             body: vec![9, 9],
         }));
         items.push(OutputItem::Control(ControlItem::GoingAway));
+        items.push(OutputItem::Control(ControlItem::Heartbeat));
         let batch = Batch {
             origin: None,
             committed: None,
@@ -913,6 +946,20 @@ mod tests {
         assert!(Batch::<OutputItem<Vec<u8>>>::from_bytes(request).is_err());
     }
 
+    /// A heartbeat reads as one among outputs. Among requests it is
+    /// recognised by its bytes, and is no batch of requests.
+    #[test]
+    fn heartbeats_travel_both_ways() {
+        let read = Batch::<OutputItem<Vec<u8>>>::from_bytes(heartbeat_bytes()).unwrap();
+        assert!(matches!(
+            read.items[..],
+            [OutputItem::Control(ControlItem::Heartbeat)]
+        ));
+
+        assert!(is_heartbeat(&heartbeat_bytes()));
+        assert!(Batch::<RequestItem<Vec<u8>>>::from_bytes(heartbeat_bytes()).is_err());
+    }
+
     #[test]
     fn trailing_bytes_are_refused() {
         let mut bytes = Batch::of(request(None, b"")).to_bytes().unwrap();
@@ -979,7 +1026,7 @@ mod tests {
                         payload,
                     })
                 };
-                match tc.draw(gs::integers::<u8>().max_value(5)) {
+                match tc.draw(gs::integers::<u8>().max_value(6)) {
                     0 => reply(WireResponse::Ok(draw_body(tc))),
                     1 => reply(WireResponse::Err(draw_body(tc))),
                     2 => reply(WireResponse::ProtocolError(tc.draw(gs::text().max_size(8)))),
@@ -988,7 +1035,8 @@ mod tests {
                         method: tc.draw(gs::integers()),
                         body: draw_body(tc),
                     }),
-                    _ => OutputItem::Control(ControlItem::GoingAway),
+                    5 => OutputItem::Control(ControlItem::GoingAway),
+                    _ => OutputItem::Control(ControlItem::Heartbeat),
                 }
             }
 

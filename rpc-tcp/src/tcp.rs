@@ -1,10 +1,13 @@
-use crate::framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame};
+use crate::{
+    framing::{DEFAULT_MAX_FRAME_SIZE, encode_len_prefix, read_frame, write_frame},
+    server::DEFAULT_HEARTBEAT_INTERVAL,
+};
 use rpc_core::{
     Format, WireResponse,
     error::TransportError,
-    frame::{Batch, OutputItem, RequestItem},
+    frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
     mux::MultiplexedTransport,
-    transport::{EncodedTransport, RpcSink, RpcSource},
+    transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
 use std::{
     fmt,
@@ -13,6 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufWriter},
@@ -28,6 +32,11 @@ pub struct TcpTransport<F: Format<Body = Vec<u8>>>(MultiplexedTransport<TcpSink<
 
 /// The default for [`TcpTransportBuilder::send_queue_bytes`].
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// The default for [`TcpTransportBuilder::liveness_timeout`] and
+/// [`Server::liveness_timeout`](crate::Server::liveness_timeout): three
+/// [`DEFAULT_HEARTBEAT_INTERVAL`]s.
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many bytes of queued frames the driver gathers into one write.
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
@@ -130,6 +139,28 @@ impl<F: Format<Body = Vec<u8>>> RpcSource for TcpSource<F> {
     }
 }
 
+/// Fails with [`TransportError::Unresponsive`] once `source` has delivered
+/// nothing for `timeout`.
+struct Liveness<S> {
+    source: S,
+    timeout: Option<Duration>,
+}
+
+impl<S: RpcSource> RpcSource for Liveness<S> {
+    type Format = S::Format;
+
+    async fn recv(&mut self) -> Result<Batch<OutputItem<Body<S::Format>>>, TransportError> {
+        let Some(timeout) = self.timeout else {
+            return self.source.recv().await;
+        };
+        // Dropping a recv part-way loses data, which no longer matters: the
+        // connection is given up.
+        tokio::time::timeout(timeout, self.source.recv())
+            .await
+            .unwrap_or(Err(TransportError::Unresponsive))
+    }
+}
+
 pub(crate) fn decode_outputs(bytes: Vec<u8>) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
     Batch::<OutputItem<Vec<u8>>>::from_bytes(bytes).map_err(|e| {
         if e.calls().is_empty() {
@@ -161,10 +192,12 @@ impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     ///
     /// The driver writes requests and reads responses, so calls only make
     /// progress while it is being polled. It completes when the connection
-    /// closes or fails; dropping every clone of the transport, or the server
-    /// shutting down, closes the sending side, after which the server closes
-    /// the connection. As with [`MultiplexedTransport::with_driver`], calls
-    /// fail once the driver has completed or been dropped.
+    /// closes or fails, or once nothing has arrived for the
+    /// [liveness timeout](TcpTransportBuilder::liveness_timeout); dropping
+    /// every clone of the transport, or the server shutting down, closes the
+    /// sending side, after which the server closes the connection. As with
+    /// [`MultiplexedTransport::with_driver`], calls fail once the driver has
+    /// completed or been dropped.
     ///
     /// Set `TCP_NODELAY` on the stream first, as [`connect`](Self::connect)
     /// does.
@@ -214,6 +247,8 @@ impl<F: Format<Body = Vec<u8>>> EncodedTransport for TcpTransport<F> {
 /// Builds a [`TcpTransport`], from [`TcpTransport::builder`].
 pub struct TcpTransportBuilder<F> {
     send_queue_bytes: usize,
+    heartbeat_interval: Option<Duration>,
+    liveness_timeout: Option<Duration>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -221,6 +256,8 @@ impl<F> Clone for TcpTransportBuilder<F> {
     fn clone(&self) -> Self {
         Self {
             send_queue_bytes: self.send_queue_bytes,
+            heartbeat_interval: self.heartbeat_interval,
+            liveness_timeout: self.liveness_timeout,
             format: PhantomData,
         }
     }
@@ -230,6 +267,8 @@ impl<F> fmt::Debug for TcpTransportBuilder<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpTransportBuilder")
             .field("send_queue_bytes", &self.send_queue_bytes)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("liveness_timeout", &self.liveness_timeout)
             .finish()
     }
 }
@@ -238,6 +277,8 @@ impl<F> Default for TcpTransportBuilder<F> {
     fn default() -> Self {
         Self {
             send_queue_bytes: DEFAULT_SEND_QUEUE_BYTES,
+            heartbeat_interval: Some(DEFAULT_HEARTBEAT_INTERVAL),
+            liveness_timeout: Some(DEFAULT_LIVENESS_TIMEOUT),
             format: PhantomData,
         }
     }
@@ -250,6 +291,39 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// each request waits for the one before it to be taken for writing.
     pub fn send_queue_bytes(mut self, bytes: usize) -> Self {
         self.send_queue_bytes = bytes;
+        self
+    }
+
+    /// How long the connection may go without the client sending anything
+    /// before it sends a heartbeat, or `None` to send none. Defaults to
+    /// [`DEFAULT_HEARTBEAT_INTERVAL`].
+    ///
+    /// Heartbeats let the server tell a quiet client from a dead one: it stops
+    /// reading from a connection once nothing has arrived for its
+    /// [liveness timeout](crate::Server::liveness_timeout), which must be
+    /// longer than this.
+    pub fn heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// How long the connection may go without anything arriving before it is
+    /// given up as dead, or `None` to wait forever. Defaults to
+    /// [`DEFAULT_LIVENESS_TIMEOUT`].
+    ///
+    /// Without it, nothing notices a server that vanishes without closing the
+    /// connection, as a network partition or a host losing power makes it.
+    /// Once it runs out, the calls waiting fail with
+    /// [`TransportError::Unresponsive`], and later calls with
+    /// [`TransportError::ConnectionClosed`].
+    ///
+    /// The server sends a heartbeat whenever it has sent nothing for its
+    /// [heartbeat interval](crate::Server::heartbeat_interval), so make this
+    /// longer than that interval plus a round trip, and than the time the
+    /// largest reply takes to arrive. With a timeout, the driver needs a
+    /// tokio runtime with its timer enabled.
+    pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.liveness_timeout = timeout;
         self
     }
 
@@ -286,12 +360,17 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let sink = TcpSink::new(write_tx, self.send_queue_bytes);
         let wrote_all = Arc::clone(&sink.wrote_all);
+        let source = Liveness {
+            source,
+            timeout: self.liveness_timeout,
+        };
         let (transport, read) = MultiplexedTransport::with_driver(sink, source);
         let transport = TcpTransport(transport);
+        let heartbeat = self.heartbeat_interval;
 
         let driver = async move {
             let write = async {
-                write_requests(write_half, write_rx, &wrote_all).await;
+                write_requests(write_half, write_rx, &wrote_all, heartbeat).await;
                 // The write half is closed now. Keep reading until the server
                 // closes its side, so calls already sent still get answers.
                 std::future::pending::<()>().await;
@@ -311,15 +390,29 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
 /// Writes queued frames until every sender is gone, the sink is closed or
 /// writing fails, then drops the write half, which shuts down the sending side
 /// of the stream. Sets `wrote_all` if the sink closed with every frame
-/// written.
+/// written. Writes a heartbeat whenever nothing has been queued for
+/// `heartbeat`.
 async fn write_requests(
     write_half: impl AsyncWrite + Unpin,
     mut queue: mpsc::UnboundedReceiver<Write>,
     wrote_all: &AtomicBool,
+    heartbeat: Option<Duration>,
 ) -> Option<()> {
     let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, write_half);
     let mut flushes = Vec::new();
-    while let Some(first) = queue.recv().await {
+    loop {
+        let first = match heartbeat {
+            Some(interval) => match tokio::time::timeout(interval, queue.recv()).await {
+                Ok(first) => first,
+                Err(_) => {
+                    write_frame(&mut writer, &heartbeat_bytes()).await.ok()?;
+                    writer.flush().await.ok()?;
+                    continue;
+                }
+            },
+            None => queue.recv().await,
+        };
+        let Some(first) = first else { break };
         // Take everything already queued before flushing, so frames sent
         // together share writes, with no timer holding any back.
         let mut next = Some(first);
@@ -361,6 +454,46 @@ mod tests {
         task::{Context, Poll},
     };
 
+    /// Delivers what is sent on its channel, and never closes.
+    struct ChannelSource(mpsc::UnboundedReceiver<Batch<OutputItem<Vec<u8>>>>);
+
+    impl RpcSource for ChannelSource {
+        type Format = Bytes;
+
+        async fn recv(&mut self) -> Result<Batch<OutputItem<Vec<u8>>>, TransportError> {
+            match self.0.recv().await {
+                Some(batch) => Ok(batch),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Each batch, heartbeats included, restarts the liveness timeout, and
+    /// once it runs out the source fails with `Unresponsive`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_source_is_unresponsive() {
+        let timeout = Duration::from_secs(30);
+        let (batches, rx) = mpsc::unbounded_channel();
+        let mut source = Liveness {
+            source: ChannelSource(rx),
+            timeout: Some(timeout),
+        };
+        let heartbeat = || Batch::of(OutputItem::Control(rpc_core::frame::ControlItem::Heartbeat));
+
+        for _ in 0..3 {
+            let send = async {
+                tokio::time::sleep(timeout * 2 / 3).await;
+                batches.send(heartbeat()).unwrap();
+            };
+            let (received, ()) = tokio::join!(source.recv(), send);
+            received.unwrap();
+        }
+        let heard = tokio::time::Instant::now();
+        let err = source.recv().await.unwrap_err();
+        assert!(matches!(err, TransportError::Unresponsive), "got {err:?}");
+        assert_eq!(heard.elapsed(), timeout);
+    }
+
     /// Records each write it is given.
     #[derive(Clone, Default)]
     struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
@@ -382,6 +515,47 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// A heartbeat goes out each time nothing has been queued for the
+    /// interval, and a request restarts the wait.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_clients_send_heartbeats() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        let sink = TcpSink::<Bytes>::new(write_tx, DEFAULT_SEND_QUEUE_BYTES);
+        let writes = Writes::default();
+        let wrote_all = AtomicBool::default();
+        let write = tokio::time::timeout(
+            Duration::from_secs(39),
+            write_requests(
+                writes.clone(),
+                write_rx,
+                &wrote_all,
+                Some(Duration::from_secs(10)),
+            ),
+        );
+        let request = Batch::of(RequestItem {
+            call: None,
+            service: "S".into(),
+            method: 0,
+            body: vec![],
+        });
+        let mut expected_request = Vec::new();
+        write_frame(&mut expected_request, &request.to_bytes().unwrap())
+            .await
+            .unwrap();
+        let send = async {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            sink.send(request).await.unwrap();
+        };
+        let (timed_out, ()) = tokio::join!(write, send);
+        assert!(timed_out.is_err());
+
+        let mut beat = Vec::new();
+        write_frame(&mut beat, &heartbeat_bytes()).await.unwrap();
+        // Beats at 10 s and 20 s, the request at 25 s, a beat at 35 s.
+        let expected = [&beat[..], &beat, &expected_request, &beat].concat();
+        assert_eq!(writes.0.lock().unwrap().concat(), expected);
     }
 
     /// Requests queued while the driver is busy go out together, in order,
@@ -410,7 +584,7 @@ mod tests {
         let writes = Writes::default();
         let wrote_all = AtomicBool::default();
         let (_, flushed) = tokio::join!(
-            write_requests(writes.clone(), write_rx, &wrote_all),
+            write_requests(writes.clone(), write_rx, &wrote_all, None),
             flushed
         );
         flushed.unwrap();
