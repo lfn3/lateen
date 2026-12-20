@@ -2,7 +2,7 @@ use crate::{
     BoxFuture, CallError, Direct, Dispatchers, Shutdown, TransportError, codec,
     local::Local,
     shutdown::InFlight,
-    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
+    transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
 };
 use async_lock::{Semaphore, SemaphoreGuardArc};
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -144,7 +144,7 @@ impl DirectBuilder {
     ///
     /// Calls already admitted run on their callers' tasks, so they are left
     /// to finish or be dropped there. To stop them on shutdown too, use
-    /// [`Transport::cancel_on`].
+    /// [`TransportExt::cancel_on`](crate::TransportExt::cancel_on).
     pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
         self.shutdown = Some((shutdown, in_flight));
         self
@@ -311,10 +311,11 @@ async fn drive(
     .await;
 }
 
-impl Transport for DirectTransport {
-    type Format = Direct;
+impl<R: CarryRequest<Direct>> Transport<R> for DirectTransport {
+    type Response = R::Response;
+    type Error = CallError<!>;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call(&self, req: R) -> Result<R::Response, CallError<!>> {
         // `Direct` moves the value into its body, so this costs no encoding.
         if self.inner.is_shutting_down() {
             return Err(CallError::Transport(TransportError::ShuttingDown));
@@ -326,11 +327,16 @@ impl Transport for DirectTransport {
         };
         codec::decode_reply::<Direct, R>(method, reply.await)
     }
+}
+
+impl<R: CarryRequest<Direct>> Transport<Tell<R>> for DirectTransport {
+    type Response = ();
+    type Error = TransportError;
 
     /// Returns once there is room in the queue and the request is admitted.
     /// One the server would drop, to an unknown service or method, is dropped
     /// here too.
-    async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
+    async fn call(&self, Tell(req): Tell<R>) -> Result<(), TransportError> {
         if self.inner.runs.is_closed() || self.inner.is_shutting_down() {
             return Err(self.inner.refusal());
         }
@@ -361,28 +367,29 @@ impl Transport for DirectTransport {
             .unbounded_send(Queued { run, _room: room })
             .map_err(|_| TransportError::ConnectionClosed)
     }
+}
 
+impl Flush for DirectTransport {
     /// Requests are sent once admitted, so this returns at once.
     async fn flush(&self) -> Result<(), TransportError> {
         Ok(())
     }
 }
 
-impl Transport for WeakDirectTransport {
-    type Format = Direct;
+impl<R: Send> Transport<R> for WeakDirectTransport
+where
+    DirectTransport: Transport<R, Error: From<TransportError>>,
+{
+    type Response = <DirectTransport as Transport<R>>::Response;
+    type Error = <DirectTransport as Transport<R>>::Error;
 
-    async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        let transport = self
-            .upgrade()
-            .ok_or(CallError::Transport(TransportError::ConnectionClosed))?;
+    async fn call(&self, req: R) -> Result<Self::Response, Self::Error> {
+        let transport = self.upgrade().ok_or(TransportError::ConnectionClosed)?;
         transport.call(req).await
     }
+}
 
-    async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
-        let transport = self.upgrade().ok_or(TransportError::ConnectionClosed)?;
-        transport.fire_and_forget(req).await
-    }
-
+impl Flush for WeakDirectTransport {
     async fn flush(&self) -> Result<(), TransportError> {
         Ok(())
     }

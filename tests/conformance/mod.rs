@@ -19,10 +19,12 @@ use futures_util::FutureExt;
 use hegel::generators::{self as gs, PrintableGenerator};
 use model::{Expected, Outcome, Raw, Stray, blob_outcome};
 use rpc::{
-    BoxFuture, Carry, CarryError, CarryRequest, EncodedTransport, Format, ReadRequest,
-    ServiceRequest, Transport, TransportError, WireResponse,
+    BoxFuture, Calls, Carry, CarryError, CarryRequest, EncodedTransport, Format, ReadRequest,
+    ServiceRequest, Tell, TransportError, WireResponse,
 };
-use service::{ElsewhereClient, Entry, KitchenSinkClient, KitchenSinkRequest, skew};
+use service::{
+    ElsewhereClient, ElsewhereRequest, Entry, KitchenSinkClient, KitchenSinkRequest, skew,
+};
 use std::{
     convert::Infallible, future::Future, marker::PhantomData, panic::AssertUnwindSafe,
     time::Duration,
@@ -97,8 +99,20 @@ impl Caps {
     };
 }
 
+/// A transport for every service the suite calls: the kitchen sink, its
+/// skewed copy, and a service no server has.
+pub trait Serves:
+    Calls<KitchenSinkRequest> + Calls<skew::KitchenSinkRequest> + Calls<ElsewhereRequest>
+{
+}
+
+impl<T> Serves for T where
+    T: Calls<KitchenSinkRequest> + Calls<skew::KitchenSinkRequest> + Calls<ElsewhereRequest>
+{
+}
+
 /// A transport ready to call the kitchen sink.
-pub struct Running<T: Transport, E = NotEncoded<<T as Transport>::Format>> {
+pub struct Running<T, E> {
     pub transport: T,
     /// The same transport, if it is an [`EncodedTransport`].
     pub encoded: Option<E>,
@@ -110,9 +124,11 @@ pub struct Running<T: Transport, E = NotEncoded<<T as Transport>::Format>> {
 
 /// Starts one kind of transport for the suite.
 pub trait Harness {
-    type Transport: Transport;
+    /// The format the transport writes messages in.
+    type Format: Format;
+    type Transport: Serves;
     /// [`NotEncoded`] for a transport that isn't an [`EncodedTransport`].
-    type Encoded: EncodedTransport<Format = <Self::Transport as Transport>::Format>;
+    type Encoded: EncodedTransport<Format = Self::Format>;
 
     /// Names the transport in failure messages.
     const NAME: &'static str;
@@ -188,19 +204,14 @@ fn op(tc: &hegel::TestCase) -> Op {
 /// and every request its handler runs, against the model.
 pub async fn check<H: Harness>(harness: &H, ops: &[Op])
 where
-    u32: Carry<Fmt<H>>,
-    u64: Carry<Fmt<H>>,
-    i64: Carry<Fmt<H>>,
-    (): Carry<Fmt<H>>,
-    String: Carry<Fmt<H>>,
-    Vec<u8>: Carry<Fmt<H>>,
-    (u16, u16): Carry<Fmt<H>>,
-    (i64, i64): Carry<Fmt<H>>,
+    u32: Carry<H::Format>,
+    (): Carry<H::Format>,
+    Vec<u8>: Carry<H::Format>,
 {
     let (sink, log) = Sink::new();
     let running = harness.start(KitchenSinkDispatcher::new(sink)).await;
     let mut runner = Runner {
-        name: format!("{} in {}", H::NAME, std::any::type_name::<Fmt<H>>()),
+        name: format!("{} in {}", H::NAME, std::any::type_name::<H::Format>()),
         model: model::Model { caps: H::CAPS },
         sink: KitchenSinkClient::new(running.transport.clone()),
         skew: skew::KitchenSinkClient::new(running.transport.clone()),
@@ -218,8 +229,6 @@ where
     within(runner.op(ops.len(), &Op::Call(Call::Count))).await;
     drop(running.guard);
 }
-
-type Fmt<H> = <<H as Harness>::Transport as Transport>::Format;
 
 /// Awaits `f`, panicking after 10 seconds.
 // So a transport that loses a request fails the test rather than hanging it.
@@ -241,7 +250,7 @@ fn sent(result: Result<(), TransportError>) -> Outcome {
     Outcome::of(result.map_err(rpc::CallError::<!>::Transport))
 }
 
-struct Runner<T: Transport, E> {
+struct Runner<T, E> {
     name: String,
     model: model::Model,
     sink: KitchenSinkClient<T>,
@@ -255,16 +264,12 @@ struct Runner<T: Transport, E> {
     checked: usize,
 }
 
-impl<T: Transport, E: EncodedTransport<Format = T::Format>> Runner<T, E>
+// Only `raw` names the format: it encodes bodies by hand.
+impl<T: Serves, E: EncodedTransport> Runner<T, E>
 where
-    u32: Carry<T::Format>,
-    u64: Carry<T::Format>,
-    i64: Carry<T::Format>,
-    (): Carry<T::Format>,
-    String: Carry<T::Format>,
-    Vec<u8>: Carry<T::Format>,
-    (u16, u16): Carry<T::Format>,
-    (i64, i64): Carry<T::Format>,
+    u32: Carry<E::Format>,
+    (): Carry<E::Format>,
+    Vec<u8>: Carry<E::Format>,
 {
     async fn op(&mut self, i: usize, op: &Op) {
         match op {
@@ -290,10 +295,9 @@ where
             Op::Forget(calls) => {
                 let mut entries = Vec::new();
                 for call in calls {
-                    let got = caught(async {
-                        sent(self.transport.fire_and_forget(call.request()).await)
-                    })
-                    .await;
+                    let got =
+                        caught(async { sent(self.transport.call(Tell(call.request())).await) })
+                            .await;
                     self.expect(i, "fire-and-forget", &self.model.forget(call), &got);
                     entries.push(model::Model::entry(call));
                     if self.model.caps.fire_and_forget == Delivery::Inline {
@@ -450,16 +454,16 @@ where
     async fn raw(&self, raw: &Raw) -> Option<Outcome> {
         let encoded = self.encoded.as_ref()?;
         let (service, method, body) = match raw.clone() {
-            Raw::UnknownService => ("Elsewhere", 0, T::Format::encode(())),
+            Raw::UnknownService => ("Elsewhere", 0, E::Format::encode(())),
             Raw::UnknownMethod(past) => (
                 "KitchenSink",
                 KitchenSinkRequest::METHODS.len() as u32 + u32::from(past),
-                T::Format::encode(0u32),
+                E::Format::encode(0u32),
             ),
             Raw::Undecodable(bytes) => (
                 "KitchenSink",
                 model::SHOUT,
-                T::Format::encode(not_text(bytes)),
+                E::Format::encode(not_text(bytes)),
             ),
         };
         let body = body.expect("the body encodes");

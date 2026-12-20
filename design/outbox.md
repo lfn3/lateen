@@ -300,7 +300,7 @@ and then advances committed positions. It never waits for more work: under
 light load each round is one batch, under heavy load rounds grow on their
 own. This is the adaptive batching the actor layer wants.
 
-`InMemoryTransport::fire_and_forget` runs the receiving handler before it
+Sending a tell on `InMemoryTransport` runs the receiving handler before it
 returns, so a releaser appending to an in-process stream would run
 downstream handlers itself, and recurse for a service that emits to itself.
 In-process streams must queue what is appended. The direct transport

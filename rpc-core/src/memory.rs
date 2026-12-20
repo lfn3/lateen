@@ -1,7 +1,7 @@
 use crate::{
     CallError, Dispatchers, Format, Shutdown, TransportError, WireResponse, codec,
     local::Local,
-    transport::{CarryRequest, ReadRequest, ServiceDispatcher, Transport},
+    transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
 };
 use std::sync::Arc;
 
@@ -14,8 +14,7 @@ use std::sync::Arc;
 /// [`Direct`](crate::Direct), values are moved rather than encoded, which
 /// also serves local services.
 ///
-/// A fire-and-forget request runs its handler before
-/// [`fire_and_forget`](Transport::fire_and_forget) returns, so a handler that
+/// Sending a [`Tell`] runs its handler before it returns, so a handler that
 /// sends to a service waiting on it never returns. Between services of one
 /// process, use [`DirectTransport`](crate::DirectTransport). As on a server's
 /// connection, the requests to one service are admitted one at a time, and
@@ -119,10 +118,11 @@ impl<F: Format> InMemoryTransport<F> {
     }
 }
 
-impl<F: Format> Transport for InMemoryTransport<F> {
-    type Format = F;
+impl<F: Format, R: CarryRequest<F>> Transport<R> for InMemoryTransport<F> {
+    type Response = R::Response;
+    type Error = CallError<!>;
 
-    async fn call<R: CarryRequest<F>>(&self, req: R) -> Result<R::Response, CallError<!>> {
+    async fn call(&self, req: R) -> Result<R::Response, CallError<!>> {
         // Encoding both ways, though both ends are here, keeps tests honest
         // about what would cross the wire. Unguarded, so a handler's panic
         // fails the test that made the call.
@@ -135,11 +135,16 @@ impl<F: Format> Transport for InMemoryTransport<F> {
         };
         codec::decode_reply::<F, R>(method, wire)
     }
+}
+
+impl<F: Format, R: CarryRequest<F>> Transport<Tell<R>> for InMemoryTransport<F> {
+    type Response = ();
+    type Error = TransportError;
 
     /// Runs the handler before returning, so fire-and-forget calls from one
     /// task run in order. One the server would drop, to an unknown service or
     /// method, is dropped here too.
-    async fn fire_and_forget<R: CarryRequest<F>>(&self, req: R) -> Result<(), TransportError> {
+    async fn call(&self, Tell(req): Tell<R>) -> Result<(), TransportError> {
         let method = req.method_index();
         let body = req
             .write_request()
@@ -154,7 +159,9 @@ impl<F: Format> Transport for InMemoryTransport<F> {
         }
         Ok(())
     }
+}
 
+impl<F: Format> Flush for InMemoryTransport<F> {
     /// Nothing is queued, so this returns at once.
     async fn flush(&self) -> Result<(), TransportError> {
         Ok(())

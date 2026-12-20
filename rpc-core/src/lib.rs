@@ -33,8 +33,8 @@ pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use shutdown::{InFlight, Shutdown};
 pub use transport::{
-    Body, CarryError, CarryRequest, EncodedTransport, ReadRequest, Reply, Response, RpcSink,
-    RpcSource, ServiceDispatcher, ServiceRequest, Transport,
+    Body, Calls, CarryError, CarryRequest, EncodedTransport, Flush, ReadRequest, Reply, Request,
+    Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Tell, Transport, TransportExt,
 };
 
 /// Owned boxed future, returned by [`ServiceDispatcher::dispatch`].

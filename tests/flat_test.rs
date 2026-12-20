@@ -4,7 +4,7 @@
 use hegel::TestCase;
 use hegel::generators as gs;
 use rpc::flat::{self, FlatError, ReadLimits, Scratch};
-use rpc::{CallError, Fixed, Flat, InMemoryTransport, Transport, rpc};
+use rpc::{CallError, Calls, Fixed, Flat, InMemoryTransport, rpc};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -446,7 +446,7 @@ impl Book for Ledger {
     }
 }
 
-async fn exercise_book<T: Transport<Format = Flat>>(client: BookClient<T>) {
+async fn exercise_book<T: Calls<BookRequest>>(client: BookClient<T>) {
     let tick = Tick {
         instrument: 7,
         qty: 1,
@@ -523,13 +523,7 @@ impl Ticker for Totals {
     }
 }
 
-async fn exercise_ticker<T: Transport>(client: TickerClient<T>)
-where
-    Tick: rpc::Carry<T::Format>,
-    Side: rpc::Carry<T::Format>,
-    i64: rpc::Carry<T::Format>,
-    (): rpc::Carry<T::Format>,
-{
+async fn exercise_ticker<T: Calls<TickerRequest>>(client: TickerClient<T>) {
     client
         .publish(Tick {
             instrument: 1,

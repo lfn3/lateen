@@ -217,6 +217,26 @@ As built, for borrowed arguments:
 - `Direct` moves values, so it can't carry borrowed arguments; a service with
   one doesn't run over `DirectTransport`.
 
+As built, for sending:
+
+- `Transport` is generic over the request it sends: `Transport<R>`, with a
+  `Response` and an `Error` for each request type. A transport implements it
+  for every request its format carries (`R: CarryRequest<F>`). A
+  fire-and-forget request is `Transport<Tell<R>>`, and `flush` is its own
+  trait, `Flush`. `Transport::Format` is gone; `EncodedTransport` keeps its
+  format and reaches `Transport<R>` through blanket impls.
+- Generated clients bound on `Calls<XxxRequest>`, which stands for
+  `Transport<R>`, `Transport<Tell<R>>` and `Flush`, rather than on what the
+  format carries: `where Arg: Carry<T::Format>` went with
+  `Transport::Format`. A service whose arguments borrow bounds on
+  `for<'__rpc> Calls<XxxRequest<'__rpc>>`.
+- So a sender for one service, such as an actor reference, implements
+  `Transport<S>` for that service alone, and a client for another service
+  does not compile (A1 in the [roadmap](roadmap.md)).
+- A wrapper is written once for every request, calls and tells alike:
+  `impl<T: Transport<R>, R> Transport<R> for W<T>`. One that resends a body
+  stays at the encoded layer, underneath.
+
 ### Crate layout
 
 - `rpc-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
@@ -234,8 +254,8 @@ As built, for borrowed arguments:
 Messages: `Flat`, `Fixed` or serde, with a maximum size per service declared
 up front.
 Handlers: see the request in place, and may hold it across `.await`.
-Operations: `call`, `fire_and_forget`, `flush`, the going-away signal, and
-lending a buffer to fill.
+Operations: calls, fire-and-forget `Tell`s, `flush`, the going-away signal,
+and lending a buffer to fill.
 Guarantees: a call gets one reply or fails with `Transport`; fire-and-forget
 may be lost; requests to one service on one connection are admitted in
 order; peers can disappear mid-call.
@@ -320,8 +340,10 @@ Not in scope yet, but the design keeps room for it: several async handlers run
 concurrently, and each one's downstream messages are released only once it
 completes.
 
-- An `Outbox<T: Transport>` wrapper queues fire-and-forget sends and passes
-  calls straight through (a handler awaiting a reply can't wait for itself).
+- An `Outbox<T>` wrapper queues fire-and-forget sends and passes calls
+  straight through (a handler awaiting a reply can't wait for itself). With
+  `Transport<R>` that is two impls: `Transport<Tell<R>>` queues, and
+  `Transport<R>` forwards.
 - It holds typed values and encodes them on release: holding an Aeron claim
   would stall the publication for everyone. Borrowed messages must be encoded
   when queued, or the outbox requires `'static` ones.

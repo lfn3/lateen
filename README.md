@@ -258,12 +258,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 To pick the transport at the call site, write your code against the
-`Transport` trait, naming the format your messages use:
+`Calls` trait, naming the service it calls:
 
 ```rust
-use rpc::{Postcard, Transport};
+use rpc::Calls;
 
-async fn copy_key<T: Transport<Format = Postcard>>(
+async fn copy_key<T: Calls<KvStoreRequest>>(
     client: &KvStoreClient<T>,
     from: &str,
     to: &str,
@@ -442,7 +442,7 @@ pub trait Clock {
 
 async fn read<T>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>>
 where
-    T: rpc::Transport<Format = rpc::Postcard>,
+    T: rpc::Calls<ClockRequest>,
 {
     client.tick().await?;
     client.now_millis().await
@@ -452,7 +452,7 @@ where
 ```rust
 use rpc::CallError;
 
-async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<T>, key: &str) {
+async fn show<T: rpc::Calls<KvStoreRequest>>(client: &KvStoreClient<T>, key: &str) {
     match client.get(Get { key: key.into() }).await {
         Ok(value) => println!("{key} = {value}"),
         Err(CallError::Service(KvError::NotFound(key))) => {
@@ -503,7 +503,7 @@ others; `Server::serve` also gives each request its own task.
 ```rust
 use tokio::task::JoinSet;
 
-async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
+async fn fill<T: rpc::Calls<KvStoreRequest>>(
     client: &KvStoreClient<T>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut tasks = JoinSet::new();
@@ -539,7 +539,7 @@ pub trait Audit {
 
 async fn login<T>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError>
 where
-    T: rpc::Transport<Format = rpc::Postcard>,
+    T: rpc::Calls<AuditRequest>,
 {
     audit.record("alice logged in".into()).fire_and_forget().await
 }
@@ -549,7 +549,7 @@ where
 request was queued to be sent, not that it ran. Requests queued together
 are written together, and sending waits while the queue is full (see
 `TcpTransport::builder` to size it). Before exiting, or wherever a request
-must have left, call `Transport::flush`, which waits until everything
+must have left, call the transport's `Flush::flush`, which waits until everything
 queued has been written. Its errors are all local: the argument
 could not be encoded, or the connection is closed or its server shutting
 down. The server drops a fire-and-forget request it cannot route or whose
@@ -665,38 +665,34 @@ async fn main() {
 
 ## Wrapping a transport
 
-`Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding
+A transport is a `Transport<R>` for each request `R` it sends, and for
+each request's `Tell<R>`, and it implements `Flush`. A client takes any
+transport with all three for its service (see `Calls`). So adding
 cross-cutting behaviour such as logging or timing is a matter of wrapping
-another transport:
+another transport, once for every kind of request:
 
 ```rust
-use rpc::{CallError, CarryRequest, Transport, TransportError};
+use rpc::{Flush, Request, Transport, TransportError};
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Timed<T>(pub T);
 
-impl<T: Transport> Transport for Timed<T> {
-    type Format = T::Format;
+// Covers calls and `Tell`s alike, to any service `T` sends.
+impl<T: Transport<R>, R: Request + Send> Transport<R> for Timed<T> {
+    type Response = T::Response;
+    type Error = T::Error;
 
-    async fn call<R>(&self, req: R) -> Result<R::Response, CallError<!>>
-    where
-        R: CarryRequest<Self::Format>,
-    {
-        let method = req.method();
+    async fn call(&self, req: R) -> Result<T::Response, T::Error> {
+        let name = format!("{}.{}", req.service_name(), req.method_name());
         let start = Instant::now();
         let result = self.0.call(req).await;
-        println!("{}.{method} took {:?}", R::SERVICE, start.elapsed());
+        println!("{name} took {:?}", start.elapsed());
         result
     }
+}
 
-    async fn fire_and_forget<R>(&self, req: R) -> Result<(), TransportError>
-    where
-        R: CarryRequest<Self::Format>,
-    {
-        self.0.fire_and_forget(req).await
-    }
-
+impl<T: Flush> Flush for Timed<T> {
     async fn flush(&self) -> Result<(), TransportError> {
         self.0.flush().await
     }
@@ -705,13 +701,18 @@ impl<T: Transport> Transport for Timed<T> {
 // let client = KvStoreClient::new(Timed(TcpTransport::<Postcard>::connect(addr).await?));
 ```
 
+A wrapper can also implement `Transport<R>` for one service's requests
+alone, to cache its replies, say.
+
 `Transport` takes each request by value, so a wrapper like this can send it
 only once. To send a request more than once, wrap an `EncodedTransport`
 instead: it takes the service name, the method's index and its argument
 already encoded in the transport's format, and returns a call's reply still
-encoded. Every `EncodedTransport` is a `Transport` too. `TcpTransport` and
-`MultiplexedTransport` are encoded transports; `InMemoryTransport`
-implements only `Transport`.
+encoded. Every `EncodedTransport` is a `Transport` for each request its
+format carries, so wrappers like `Timed` go around it: `Timed<Retry<..>>`.
+A wrapper can't be both, so encoded wrappers go innermost. `TcpTransport`
+and `MultiplexedTransport` are encoded transports; `InMemoryTransport` and
+`DirectTransport` implement only `Transport`.
 
 This wrapper retries calls that did not run because the server was
 shutting down. A call that failed any other way may have run, so it is not
@@ -808,8 +809,8 @@ types, and the compiler checks that it does when you call a method.
 A type is carried by format `F` if it implements `Carry<F>`, or
 `CarryFrom<'a, F>` if it borrows from the message for `'a`; both follow
 from the format implementing `Encodes<'a, T>`. Code generic over the
-transport names the format it needs, as in
-`T: Transport<Format = Postcard>`.
+transport names the service it calls, as in `T: Calls<KvStoreRequest>`, and
+leaves the format to the transport.
 
 `Flat` writes each message as one block of bytes: its fixed-size fields,
 then its strings and lists. `Fixed` carries only messages with no

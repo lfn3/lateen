@@ -17,7 +17,8 @@ use syn::{
 /// The macro also generates:
 /// - `XxxRequest` — an enum with one variant per method, holding its argument
 /// - `XxxResponse` — an enum with one variant per method, holding its reply
-/// - `XxxClient<T: Transport>` — call service methods over any transport
+/// - `XxxClient<T>` — call service methods over any `T` that is
+///   `rpc::Calls<XxxRequest>`: a transport, or a sender for this service alone
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
 ///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
 ///
@@ -409,16 +410,12 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
 
     // What format `format` must carry for every frame of this service: each
     // argument (or `()`), each result and each error. A borrowed argument is
-    // read from a frame borrowed for `'__rpc`, or, with `any_lifetime`, for
-    // every lifetime.
-    let carried = |format: &TokenStream2, any_lifetime: bool| -> Vec<TokenStream2> {
+    // read from a frame borrowed for `'__rpc`.
+    let carried = |format: &TokenStream2| -> Vec<TokenStream2> {
         methods
             .iter()
             .flat_map(|m| {
                 let arg = match (&m.req_enum_type, m.borrows) {
-                    (Some(ty), true) if any_lifetime => {
-                        quote! { for<#lt> #ty: ::rpc::CarryFrom<#lt, #format> }
-                    }
                     (Some(ty), true) => quote! { #ty: ::rpc::CarryFrom<#lt, #format> },
                     (Some(ty), false) => quote! { #ty: ::rpc::Carry<#format> },
                     (None, _) => quote! { (): ::rpc::Carry<#format> },
@@ -437,7 +434,7 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         Kind::Portable => {
             let format = quote! { __RpcFormat };
             let (carry, read) = gen_carry_request(&methods, &names, &format);
-            let bounds = carried(&format, false);
+            let bounds = carried(&format);
             let impl_lt = borrows.then(|| quote! { #lt, });
             quote! {
                 impl<#impl_lt __RpcFormat: ::rpc::Format> ::rpc::CarryRequest<__RpcFormat>
@@ -471,18 +468,17 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             }
         }
     };
-    let client_impl_header = match kind {
-        Kind::Portable => {
-            let bounds = carried(&quote! { <T as ::rpc::Transport>::Format }, true);
-            quote! {
-                impl<T: ::rpc::Transport> #client_ident<T>
-                where
-                    #(#bounds,)*
-            }
-        }
-        Kind::Local => quote! {
-            impl<T: ::rpc::Transport<Format = ::rpc::Direct>> #client_ident<T>
-        },
+    // Which formats carry the service is the transport's business, so one
+    // bound serves portable and local services alike. A borrowing method's
+    // request may borrow for any lifetime.
+    let calls = match borrows {
+        true => quote! { for<#lt> ::rpc::Calls<#request_ident<#lt>> },
+        false => quote! { ::rpc::Calls<#request_ident> },
+    };
+    let client_impl_header = quote! {
+        impl<T> #client_ident<T>
+        where
+            T: #calls,
     };
 
     Ok(quote! {
@@ -520,12 +516,13 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             #(#handler_items)*
         }
 
-        // Generated client — wraps any Transport and exposes typed methods.
-        #vis struct #client_ident<T: ::rpc::Transport> {
+        // Generated client — wraps any transport for this service and exposes
+        // typed methods.
+        #vis struct #client_ident<T> {
             transport: T,
         }
 
-        impl<T: ::rpc::Transport> Clone for #client_ident<T> {
+        impl<T: ::std::clone::Clone> ::std::clone::Clone for #client_ident<T> {
             fn clone(&self) -> Self {
                 Self { transport: self.transport.clone() }
             }

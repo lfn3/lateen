@@ -1,6 +1,6 @@
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
-use rpc::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, Transport, rpc};
+use rpc::{CallError, Calls, InMemoryTransport, Postcard, Server, TcpTransport, rpc};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Between them, these methods cover every kind of call `#[rpc]` accepts:
@@ -72,7 +72,7 @@ fn assert_result(got: Result<u32, CallError<String>>, want: Result<u32, &str>) {
 }
 
 /// Runs `ops` through `client` and checks each reply against a plain `u32`.
-async fn run<T: Transport<Format = Postcard>>(client: CounterClient<T>, ops: Vec<Op>) {
+async fn run<T: Calls<CounterRequest>>(client: CounterClient<T>, ops: Vec<Op>) {
     let mut value = 0u32;
     for op in ops {
         match op {

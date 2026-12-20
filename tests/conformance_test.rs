@@ -5,8 +5,8 @@ mod conformance;
 
 use conformance::service::KitchenSinkRequest;
 use conformance::{
-    AbortOnDrop, Call, Caps, Harness, KitchenSinkDispatcher, NotEncoded, Reply, Running, Sink,
-    check, check_carry, ops,
+    AbortOnDrop, Call, Caps, Harness, KitchenSinkDispatcher, NotEncoded, Reply, Running, Serves,
+    Sink, check, check_carry, ops,
 };
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -22,14 +22,19 @@ struct InMemory<F>(PhantomData<F>);
 
 impl<F: Format> Harness for InMemory<F>
 where
+    InMemoryTransport<F>: Serves,
     for<'a> KitchenSinkRequest: ReadRequest<'a, F>,
 {
+    type Format = F;
     type Transport = InMemoryTransport<F>;
     type Encoded = NotEncoded<F>;
     const NAME: &'static str = "InMemoryTransport";
     const CAPS: Caps = Caps::IN_MEMORY;
 
-    async fn start(&self, dispatcher: KitchenSinkDispatcher<Sink>) -> Running<Self::Transport> {
+    async fn start(
+        &self,
+        dispatcher: KitchenSinkDispatcher<Sink>,
+    ) -> Running<Self::Transport, Self::Encoded> {
         Running {
             transport: InMemoryTransport::builder().register(dispatcher).build(),
             encoded: None,
@@ -43,12 +48,16 @@ where
 struct DirectHarness;
 
 impl Harness for DirectHarness {
+    type Format = Direct;
     type Transport = DirectTransport;
     type Encoded = NotEncoded<Direct>;
     const NAME: &'static str = "DirectTransport";
     const CAPS: Caps = Caps::DIRECT;
 
-    async fn start(&self, dispatcher: KitchenSinkDispatcher<Sink>) -> Running<Self::Transport> {
+    async fn start(
+        &self,
+        dispatcher: KitchenSinkDispatcher<Sink>,
+    ) -> Running<Self::Transport, Self::Encoded> {
         let (transport, driver) = DirectTransport::builder().register(dispatcher).build();
         Running {
             transport,
@@ -65,8 +74,10 @@ struct Tcp<F, const CONNECTION: bool>(PhantomData<F>);
 
 impl<F: Format<Body = Vec<u8>>, const CONNECTION: bool> Harness for Tcp<F, CONNECTION>
 where
+    TcpTransport<F>: Serves,
     for<'a> KitchenSinkRequest: ReadRequest<'a, F>,
 {
+    type Format = F;
     type Transport = TcpTransport<F>;
     type Encoded = TcpTransport<F>;
     const NAME: &'static str = if CONNECTION {

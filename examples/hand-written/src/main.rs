@@ -19,8 +19,8 @@
 //! `cargo run -p example-hand-written`.
 
 use rpc::{
-    BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
-    ReadRequest, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport, Transport,
+    BoxFuture, CallError, Calls, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
+    ReadRequest, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -182,15 +182,14 @@ impl ServiceDispatcher for CounterDispatcher {
 
 // ---- Client side -----------------------------------------------------------
 
+/// Talks to a counter over any `T` that can send its requests: a transport
+/// whose format carries them, or a wrapper around one.
 #[derive(Clone)]
-pub struct CounterClient<T: Transport> {
+pub struct CounterClient<T> {
     transport: T,
 }
 
-impl<T: Transport> CounterClient<T>
-where
-    CounterRequest: CarryRequest<T::Format>,
-{
+impl<T: Calls<CounterRequest>> CounterClient<T> {
     pub fn new(transport: T) -> Self {
         Self { transport }
     }
