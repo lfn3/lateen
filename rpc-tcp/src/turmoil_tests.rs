@@ -76,7 +76,7 @@ fn echo_body(id: u64, delay: Duration) -> Vec<u8> {
 impl ServiceRequest for EchoRequest {
     const SERVICE: &'static str = "Echo";
     const METHODS: &'static [&'static str] = &["echo"];
-    type Response = u64;
+    type Response<'r> = u64;
 
     fn method_index(&self) -> u32 {
         0
@@ -95,10 +95,13 @@ impl CarryRequest<Bytes> for EchoRequest {
         Ok(Ok(reply.to_be_bytes().to_vec()))
     }
 
-    fn read_reply(
+    fn read_reply<'r>(
         _method: u32,
-        reply: Result<Vec<u8>, Vec<u8>>,
-    ) -> Result<u64, CarryError<io::Error>> {
+        reply: Result<&'r [u8], &'r [u8]>,
+    ) -> Result<u64, CarryError<io::Error>>
+    where
+        Self: 'r,
+    {
         let body = reply.map_err(|_| CarryError::WrongReply)?;
         let bytes = body.try_into().map_err(|_| CarryError::WrongReply)?;
         Ok(u64::from_be_bytes(bytes))

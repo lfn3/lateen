@@ -135,6 +135,34 @@ jobs:
             lcov.info
             target/llvm-cov/html
 
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout v7.0.1, released 2026-07-20
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # dtolnay/rust-toolchain has no versioned releases; this is the head of
+      # its `stable` branch as of 2026-12-10. The nightly is pinned to one that
+      # ships Miri, so a nightly without it doesn't fail the build.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: nightly-2026-12-18
+          components: miri, rust-src
+
+      # Swatinem/rust-cache v2.9.3, released 2026-10-20
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      # `Received` is rpc-core's only unsafe code outside its tests; its tests
+      # run under both of Miri's aliasing models.
+      - name: Received under Stacked Borrows
+        run: cargo +nightly-2026-12-18 miri test -p rpc-core --lib --locked received
+
+      - name: Received under Tree Borrows
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: cargo +nightly-2026-12-18 miri test -p rpc-core --lib --locked received
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

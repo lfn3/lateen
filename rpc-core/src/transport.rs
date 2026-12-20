@@ -1,8 +1,9 @@
 use crate::{
-    BoxFuture, CallError, CancelOn, Format, Shutdown, WireResponse, codec,
+    BoxFuture, CallError, CancelOn, EncodedReply, Format, Shutdown, WireResponse, codec,
     dispatch::CatchUnwind,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem},
+    reply::Holds,
 };
 use std::{
     future::Future,
@@ -30,11 +31,11 @@ use std::{
 /// # #[tokio::main]
 /// # async fn main() {
 /// let transport = InMemoryTransport::<Direct>::builder().register(Greeter).build();
-/// let Ok(GreeterResponse::Greet(reply)) =
-///     transport.call(GreeterRequest::Greet("ferris".into())).await
-/// else {
-///     panic!("the call failed");
-/// };
+/// let mut reply = transport
+///     .call(GreeterRequest::Greet("ferris".into()))
+///     .await
+///     .unwrap();
+/// let GreeterResponse::Greet(reply) = reply.read::<GreeterRequest>().unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```
@@ -46,8 +47,11 @@ pub trait ServiceRequest: Sized + Send {
     /// this list.
     const METHODS: &'static [&'static str];
 
-    /// The service's reply to any of its requests.
-    type Response: 'static;
+    /// The service's reply to any of its requests. It may borrow, for `'r`,
+    /// from the frame it is read from, or on the server from the handler and
+    /// the request; one that borrows nothing is the same type for every
+    /// `'r`: `type Response<'r> = GreeterResponse;`.
+    type Response<'r>;
 
     /// The index in [`METHODS`](Self::METHODS) of the method this request
     /// calls.
@@ -89,15 +93,24 @@ pub trait CarryRequest<F: Format>: ServiceRequest {
     #[allow(clippy::type_complexity)]
     fn write_reply(
         method: u32,
-        reply: Self::Response,
+        reply: Self::Response<'_>,
     ) -> Result<Result<F::Body, F::Body>, CarryError<F::Error>>;
 
-    /// Reads the reply to method `method`, as [`write_reply`](Self::write_reply)
-    /// wrote it.
-    fn read_reply(
+    /// Reads the reply to method `method` from `reply`, as
+    /// [`write_reply`](Self::write_reply) wrote it. It may borrow from the
+    /// message for `'r`.
+    ///
+    /// Write the `where` clause in an implementation too: it holds for any
+    /// request that borrows nothing.
+    // The bound makes `'r` early-bound, as it already is in the trait, where
+    // it appears only in projections, so implementations can name it.
+    #[allow(clippy::type_complexity)]
+    fn read_reply<'r>(
         method: u32,
-        reply: Result<F::Body, F::Body>,
-    ) -> Result<Self::Response, CarryError<F::Error>>;
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<Self::Response<'r>, CarryError<F::Error>>
+    where
+        Self: 'r;
 }
 
 /// How a service's requests are read from messages in format `F` borrowed
@@ -133,14 +146,19 @@ pub trait Transport: Clone + Send + Sync + 'static {
     /// requests [`CarryRequest`] this format.
     type Format: Format;
 
-    /// Sends `req` to its service and waits for the reply.
+    /// What holds a reply while it is read: the frame's body,
+    /// [`Body<Self::Format>`], or a buffer the transport lends.
+    type Held: Holds<Self::Format>;
+
+    /// Sends `req` to its service and waits for the reply, which it returns
+    /// still encoded: [`read`](EncodedReply::read) it as `R`'s response.
     ///
     /// The error is never `CallError::Service`: a handler's own error is part
     /// of the reply.
     fn call<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
-    ) -> impl Future<Output = Result<R::Response, CallError<!>>> + Send;
+    ) -> impl Future<Output = Result<EncodedReply<Self::Format, Self::Held>, CallError<!>>> + Send;
 
     /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
     /// means it was queued to be sent, not that it ran: the server drops one
@@ -174,8 +192,8 @@ pub type Body<F> = <F as Format>::Body;
 /// Every `EncodedTransport` is a [`Transport`]: it encodes each request's
 /// argument with [`codec::encode_request`] and sends it with
 /// [`call_encoded`](Self::call_encoded) or
-/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), decoding a
-/// call's reply with [`codec::decode_reply`]. Implement this, rather than
+/// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), returning a
+/// call's reply as an [`EncodedReply`] that holds its body. Implement this, rather than
 /// `Transport`, to wrap a transport whose requests go over the wire, such as
 /// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
 /// send the same body more than once, which it cannot do with a request it
@@ -217,15 +235,16 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
 
 impl<T: EncodedTransport> Transport for T {
     type Format = T::Format;
+    type Held = Body<T::Format>;
 
     async fn call<R: CarryRequest<Self::Format>>(
         &self,
         req: R,
-    ) -> Result<R::Response, CallError<!>> {
+    ) -> Result<EncodedReply<T::Format>, CallError<!>> {
         let method = req.method_index();
         let body = codec::encode_request(req)?;
         let wire = self.call_encoded(R::SERVICE, method, body).await?;
-        codec::decode_reply::<T::Format, R>(method, wire)
+        EncodedReply::from_wire(method, wire)
     }
 
     async fn fire_and_forget<R: CarryRequest<Self::Format>>(
@@ -330,12 +349,12 @@ pub trait ServiceDispatcher: Send + Sync + 'static {
     ) -> BoxFuture<'a, Reply<'a, Self::Request<'a>>>;
 }
 
-/// The reply type of request `R`.
-pub type Response<R> = <R as ServiceRequest>::Response;
+/// The reply type of request `R`, borrowing for `'r`.
+pub type Response<'r, R> = <R as ServiceRequest>::Response<'r>;
 
-/// Runs request `R` to completion, producing its reply. It may borrow for
-/// `'a`, as the request may.
-pub type Reply<'a, R> = BoxFuture<'a, Response<R>>;
+/// Runs request `R` to completion, producing its reply. Both may borrow for
+/// `'a`: the reply may borrow the handler and the request.
+pub type Reply<'a, R> = BoxFuture<'a, Response<'a, R>>;
 
 /// The request of dispatcher `D` that borrows for `'a`.
 pub(crate) type RequestOf<'a, D> = <D as ServiceDispatcher>::Request<'a>;

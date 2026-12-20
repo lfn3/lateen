@@ -1,7 +1,7 @@
 //! The encoding of requests and replies.
 //!
 //! A request's argument is encoded with [`encode_request`], and the service's
-//! [`WireResponse`] decoded with [`decode_reply`]. An
+//! [`WireResponse`] read with [`EncodedReply`](crate::EncodedReply). An
 //! [`EncodedTransport`](crate::EncodedTransport) gets both from its
 //! [`Transport`](crate::Transport) impl, and
 //! [`Dispatchers::admit`](crate::Dispatchers::admit) decodes the request and
@@ -9,8 +9,8 @@
 //! a transport of your own that implements `Transport`.
 
 use crate::{
-    CallError, Format, TransportError, WireResponse,
-    transport::{CarryError, CarryRequest, ReadRequest, ServiceRequest, method_name},
+    CallError, Format, WireResponse,
+    transport::{CarryError, CarryRequest, ReadRequest, Response, ServiceRequest, method_name},
 };
 
 /// Encodes a request's argument as the body of a
@@ -19,35 +19,6 @@ use crate::{
 pub fn encode_request<F: Format, R: CarryRequest<F>>(req: R) -> Result<F::Body, CallError<!>> {
     req.write_request()
         .map_err(|e| CallError::Serialization(Box::new(e)))
-}
-
-/// Decodes the reply to a call of method `method` of `R`'s service.
-///
-/// A reply that is not one the method gives, such as an error from a method
-/// that cannot fail, is a [`CallError::Protocol`]: client and server disagree
-/// on the service.
-pub fn decode_reply<F: Format, R: CarryRequest<F>>(
-    method: u32,
-    wire: WireResponse<F::Body>,
-) -> Result<R::Response, CallError<!>> {
-    let reply = match wire {
-        WireResponse::Ok(body) => Ok(body),
-        WireResponse::Err(body) => Err(body),
-        WireResponse::ProtocolError(msg) => return Err(CallError::Protocol(msg)),
-        WireResponse::ShuttingDown => {
-            return Err(CallError::Transport(TransportError::ShuttingDown));
-        }
-    };
-    R::read_reply(method, reply).map_err(|e| match e {
-        CarryError::Format(e) => CallError::Serialization(Box::new(e)),
-        CarryError::UnknownMethod => CallError::Protocol(unknown_method::<R>(method)),
-        // Only an error can be the wrong reply to a method, when it cannot fail.
-        CarryError::WrongReply => CallError::Protocol(format!(
-            "the server answered `{}`, which cannot fail, with an error, \
-             so client and server disagree on the service",
-            method_name::<R>(method)
-        )),
-    })
 }
 
 /// Decodes the argument of method `method`, or returns the reply saying why
@@ -84,7 +55,7 @@ pub(crate) fn check_method<R: ServiceRequest, B>(
 /// the reply is a [`WireResponse::ProtocolError`] saying so.
 pub(crate) fn encode_reply<F: Format, R: CarryRequest<F>>(
     method: u32,
-    resp: R::Response,
+    resp: Response<'_, R>,
 ) -> WireResponse<F::Body> {
     match R::write_reply(method, resp) {
         Ok(Ok(body)) => WireResponse::Ok(body),
@@ -116,7 +87,15 @@ fn wrong_reply<R: ServiceRequest>(method: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Carry, CarryFrom, Direct, ServiceRequest};
+    use crate::{Carry, CarryFrom, Direct, EncodedReply, ServiceRequest, TransportError};
+
+    /// Reads the reply to method `method` from `wire`, as a client does.
+    fn decode_reply(
+        method: u32,
+        wire: WireResponse<Box<dyn std::any::Any + Send>>,
+    ) -> Result<Resp, CallError<!>> {
+        EncodedReply::<Direct>::from_wire(method, wire)?.read::<Req>()
+    }
 
     /// A service with one method that can fail and one that cannot.
     enum Req {
@@ -132,7 +111,7 @@ mod tests {
     impl ServiceRequest for Req {
         const SERVICE: &'static str = "Calc";
         const METHODS: &'static [&'static str] = &["div", "ping"];
-        type Response = Resp;
+        type Response<'r> = Resp;
 
         fn method_index(&self) -> u32 {
             match self {
@@ -168,14 +147,17 @@ mod tests {
             written.map_err(CarryError::Format)
         }
 
-        fn read_reply(
+        fn read_reply<'r>(
             method: u32,
-            reply: Result<F::Body, F::Body>,
-        ) -> Result<Resp, CarryError<F::Error>> {
+            reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+        ) -> Result<Resp, CarryError<F::Error>>
+        where
+            Self: 'r,
+        {
             let read = match (method, reply) {
-                (0, Ok(body)) => F::decode(body).map(|n| Resp::Div(Ok(n))),
-                (0, Err(body)) => F::decode(body).map(|e| Resp::Div(Err(e))),
-                (1, Ok(body)) => F::decode(body).map(Resp::Ping),
+                (0, Ok(msg)) => CarryFrom::read(msg).map(|n| Resp::Div(Ok(n))),
+                (0, Err(msg)) => CarryFrom::read(msg).map(|e| Resp::Div(Err(e))),
+                (1, Ok(msg)) => CarryFrom::read(msg).map(Resp::Ping),
                 (1, Err(_)) => return Err(CarryError::WrongReply),
                 _ => return Err(CarryError::UnknownMethod),
             };
@@ -211,7 +193,7 @@ mod tests {
     fn replies_round_trip() {
         let wire = encode_reply::<Direct, Req>(0, Resp::Div(Err("by zero".into())));
         assert!(matches!(wire, WireResponse::Err(_)));
-        let Resp::Div(Err(e)) = decode_reply::<Direct, Req>(0, wire).unwrap() else {
+        let Resp::Div(Err(e)) = decode_reply(0, wire).unwrap() else {
             panic!("expected the error back");
         };
         assert_eq!(e, "by zero");
@@ -221,7 +203,7 @@ mod tests {
     fn an_error_from_a_method_that_cannot_fail_is_a_protocol_error() {
         let wire = WireResponse::Err(Direct::encode(()).unwrap());
         assert!(matches!(
-            decode_reply::<Direct, Req>(1, wire),
+            decode_reply(1, wire),
             Err(CallError::Protocol(msg)) if msg.starts_with("the server answered `ping`, which cannot fail")
         ));
     }
@@ -230,7 +212,7 @@ mod tests {
     fn a_reply_of_the_wrong_type_is_a_serialization_error() {
         let wire = WireResponse::Ok(Direct::encode("not a u32").unwrap());
         assert!(matches!(
-            decode_reply::<Direct, Req>(0, wire),
+            decode_reply(0, wire),
             Err(CallError::Serialization(_))
         ));
     }
@@ -248,7 +230,7 @@ mod tests {
     fn protocol_error_reaches_the_client() {
         let wire = WireResponse::ProtocolError("boom".into());
         assert!(matches!(
-            decode_reply::<Direct, Req>(0, wire),
+            decode_reply(0, wire),
             Err(CallError::Protocol(msg)) if msg == "boom"
         ));
     }
@@ -256,7 +238,7 @@ mod tests {
     #[test]
     fn shutting_down_is_a_transport_error() {
         assert!(matches!(
-            decode_reply::<Direct, Req>(0, WireResponse::ShuttingDown),
+            decode_reply(0, WireResponse::ShuttingDown),
             Err(CallError::Transport(TransportError::ShuttingDown))
         ));
     }

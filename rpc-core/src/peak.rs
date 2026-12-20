@@ -1,6 +1,9 @@
 //! The test binary's global allocator, which records the most memory this
 //! thread holds at once between [`start`] and [`stop`].
 
+// An allocator is unsafe to implement; this one only forwards to `System`.
+#![allow(unsafe_code)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

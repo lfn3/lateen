@@ -27,7 +27,7 @@ use std::{
 ///
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
-/// use rpc_core::{Direct, Dispatchers, WireResponse, codec};
+/// use rpc_core::{Direct, Dispatchers, EncodedReply, WireResponse, codec};
 ///
 /// # #[tokio::main]
 /// # async fn main() {
@@ -40,8 +40,8 @@ use std::{
 /// // ...and what it sends back.
 /// let reply: WireResponse<_> = dispatchers.answer("Greeter", method, body).await;
 ///
-/// let GreeterResponse::Greet(reply) =
-///     codec::decode_reply::<Direct, GreeterRequest>(method, reply).unwrap();
+/// let mut reply = EncodedReply::<Direct>::from_wire(method, reply).unwrap();
+/// let GreeterResponse::Greet(reply) = reply.read::<GreeterRequest>().unwrap();
 /// assert_eq!(reply, "hello, ferris");
 /// # }
 /// ```

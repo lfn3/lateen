@@ -1,37 +1,38 @@
 use crate::{
-    BoxFuture, CallError, CarryRequest, Response, ServiceRequest, Transport, TransportError,
+    BoxFuture, CallError, CarryRequest, Received, Transport, TransportError,
+    reply::{Method, OwnedReply},
 };
-use std::future::IntoFuture;
+use std::{future::IntoFuture, marker::PhantomData};
 
 /// A request to one method. Awaiting it calls the method and returns the
-/// reply; [`fire_and_forget`](Self::fire_and_forget) sends it with no reply
-/// wanted instead.
+/// reply; [`in_place`](Self::in_place) calls it and lends the reply where it
+/// arrived instead, and [`fire_and_forget`](Self::fire_and_forget) sends it
+/// with no reply wanted.
 ///
-/// A generated client's methods return one.
+/// A generated client's methods return one. `R` is the request sent, and
+/// `M` the method, which says how its reply is read.
 #[must_use = "a Call does nothing until it is awaited or sent with fire_and_forget"]
-pub struct Call<'a, T, R: ServiceRequest, Resp, E> {
+pub struct Call<'a, T, R, M> {
     transport: &'a T,
     req: R,
-    decode: fn(Response<R>) -> Result<Resp, CallError<E>>,
+    method: PhantomData<fn() -> M>,
 }
 
-impl<'a, T: Transport, R: ServiceRequest, Resp, E> Call<'a, T, R, Resp, E> {
-    /// A call that sends `req` over `transport`. Awaiting it turns the
-    /// service's reply into the method's result with `decode`.
-    pub fn new(
-        transport: &'a T,
-        req: R,
-        decode: fn(Response<R>) -> Result<Resp, CallError<E>>,
-    ) -> Self {
+impl<'a, T: Transport, R, M: Method> Call<'a, T, R, M> {
+    /// A call that sends `req` over `transport`, whose reply is `M`'s.
+    pub fn new(transport: &'a T, req: R) -> Self {
         Self {
             transport,
             req,
-            decode,
+            method: PhantomData,
         }
     }
 }
 
-impl<T: Transport, R: CarryRequest<T::Format>, Resp, E> Call<'_, T, R, Resp, E> {
+impl<T: Transport, R: CarryRequest<T::Format>, M: Method> Call<'_, T, R, M>
+where
+    M::Request: CarryRequest<T::Format>,
+{
     /// Queues the request to be sent and returns, without waiting for the
     /// method to run. The server sends no reply.
     ///
@@ -41,23 +42,41 @@ impl<T: Transport, R: CarryRequest<T::Format>, Resp, E> Call<'_, T, R, Resp, E> 
     pub async fn fire_and_forget(self) -> Result<(), TransportError> {
         self.transport.fire_and_forget(self.req).await
     }
+
+    /// Calls the method and returns its result still in the reply it arrived
+    /// in, which the [`Received`] holds: a result that borrows, such as
+    /// `Order<'_>`, points into the reply rather than being copied out.
+    ///
+    /// Its errors are those of awaiting the call. A method whose result
+    /// borrows can only be called this way.
+    pub async fn in_place(self) -> Result<Received<M, T::Format, T::Held>, CallError<M::Err>> {
+        let reply = self
+            .transport
+            .call(self.req)
+            .await
+            .map_err(CallError::widen)?;
+        Received::new(reply)
+    }
 }
 
-impl<'a, T: Transport, R: CarryRequest<T::Format> + 'a, Resp: 'a, E: 'a> IntoFuture
-    for Call<'a, T, R, Resp, E>
+impl<'a, T: Transport, R: CarryRequest<T::Format> + 'a, M: OwnedReply> IntoFuture
+    for Call<'a, T, R, M>
+where
+    M::Request: CarryRequest<T::Format>,
 {
-    type Output = Result<Resp, CallError<E>>;
+    type Output = Result<M::Owned, CallError<M::Err>>;
     // Boxed: the transport's future has no name to put here on stable Rust.
     type IntoFuture = BoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let reply = self
+            let mut reply = self
                 .transport
                 .call(self.req)
                 .await
                 .map_err(CallError::widen)?;
-            (self.decode)(reply)
+            let response = reply.read::<M::Request>().map_err(CallError::widen)?;
+            M::reply(response).map(M::owned)
         })
     }
 }
