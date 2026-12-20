@@ -4,8 +4,8 @@
 //! it shares with `InMemoryTransport`.
 
 use rpc::{
-    BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InMemoryTransport, Reply,
-    ServiceDispatcher, Transport, TransportError, WeakDirectTransport, rpc,
+    BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InFlight, InMemoryTransport,
+    Reply, ServiceDispatcher, Shutdown, Transport, TransportError, WeakDirectTransport, rpc,
 };
 use std::{
     future::IntoFuture,
@@ -580,4 +580,246 @@ async fn a_weak_handle_fails_once_the_transport_is_gone() {
     ));
     let sent = client.run(1).fire_and_forget().await;
     assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
+}
+
+// ── Shutdown ──────────────────────────────────────────────────────────────────
+
+/// A worker's transport that shuts down on `shutdown`, with its driver
+/// spawned. The gate starts closed.
+fn shut_worker(
+    in_flight: InFlight,
+) -> (
+    DirectTransport,
+    Shutdown,
+    tokio::task::JoinHandle<()>,
+    watch::Sender<bool>,
+    mpsc::UnboundedReceiver<u32>,
+) {
+    let (gate, gate_rx) = watch::channel(false);
+    let (done, done_rx) = mpsc::unbounded_channel();
+    let shutdown = Shutdown::new();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .shutdown(shutdown.clone(), in_flight)
+        .build();
+    let driver = tokio::spawn(driver);
+    (transport, shutdown, driver, gate, done_rx)
+}
+
+/// Whether `driver` is still running after a moment.
+async fn still_running(driver: &mut tokio::task::JoinHandle<()>) -> bool {
+    tokio::time::timeout(Duration::from_millis(20), driver)
+        .await
+        .is_err()
+}
+
+/// A grace period that ends when the returned sender sends or is dropped.
+fn grace_until() -> (oneshot::Sender<()>, InFlight) {
+    let (end, ended) = oneshot::channel::<()>();
+    let in_flight = InFlight::grace(move || async move {
+        let _ = ended.await;
+    });
+    (end, in_flight)
+}
+
+#[tokio::test]
+async fn after_a_shutdown_requests_are_refused_and_the_driver_completes() {
+    let (transport, shutdown, driver, _gate, _done) = shut_worker(InFlight::Continue);
+    let client = WorkClient::new(transport);
+    shutdown.trigger();
+    // Though the client is still held.
+    within(driver).await.unwrap();
+
+    let called = within(client.echo("hi".into())).await;
+    assert!(matches!(
+        called,
+        Err(CallError::Transport(TransportError::ShuttingDown))
+    ));
+    let sent = within(client.run(1).fire_and_forget()).await;
+    assert!(matches!(sent, Err(TransportError::ShuttingDown)));
+}
+
+#[tokio::test]
+async fn continue_lets_running_tells_finish() {
+    let (transport, shutdown, mut driver, gate, mut done) = shut_worker(InFlight::Continue);
+    let client = WorkClient::new(transport);
+    within(client.run(1).fire_and_forget()).await.unwrap();
+    shutdown.trigger();
+    assert!(still_running(&mut driver).await, "a tell was dropped");
+
+    gate.send_replace(true);
+    assert_eq!(within(done.recv()).await, Some(1));
+    within(driver).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_drops_running_tells_and_their_handler() {
+    let (transport, shutdown, driver, _gate, mut done) = shut_worker(InFlight::Cancel);
+    let client = WorkClient::new(transport);
+    for n in 0..3 {
+        within(client.run(n).fire_and_forget()).await.unwrap();
+    }
+    shutdown.trigger();
+    within(driver).await.unwrap();
+    // The handler, and the sender it holds, is gone, though the client is not.
+    assert_eq!(within(done.recv()).await, None);
+}
+
+#[tokio::test]
+async fn grace_drops_running_tells_at_the_deadline() {
+    let (end, in_flight) = grace_until();
+    let (transport, shutdown, mut driver, _gate, mut done) = shut_worker(in_flight);
+    let client = WorkClient::new(transport);
+    within(client.run(1).fire_and_forget()).await.unwrap();
+    shutdown.trigger();
+    assert!(
+        still_running(&mut driver).await,
+        "dropped before the deadline"
+    );
+
+    let _ = end.send(());
+    within(driver).await.unwrap();
+    assert_eq!(within(done.recv()).await, None);
+}
+
+#[tokio::test]
+async fn grace_lets_tells_that_finish_in_time_finish() {
+    let (_end, in_flight) = grace_until();
+    let (transport, shutdown, driver, gate, mut done) = shut_worker(in_flight);
+    let client = WorkClient::new(transport);
+    within(client.run(1).fire_and_forget()).await.unwrap();
+    shutdown.trigger();
+    gate.send_replace(true);
+    assert_eq!(within(done.recv()).await, Some(1));
+    within(driver).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tell_waiting_for_room_is_refused_on_shutdown() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let shutdown = Shutdown::new();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .queue_len(1)
+        .shutdown(shutdown.clone(), InFlight::Cancel)
+        .build();
+    let client = WorkClient::new(transport);
+    within(client.run(0).fire_and_forget()).await.unwrap();
+    let mut waiting = Box::pin(client.run(1).fire_and_forget());
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+    assert!(early.is_err(), "sent with the queue full");
+
+    // Triggered before the driver first runs, so it takes nothing from the
+    // queue before refusing.
+    shutdown.trigger();
+    let driver = tokio::spawn(driver);
+    let sent = within(waiting).await;
+    assert!(matches!(sent, Err(TransportError::ShuttingDown)));
+    within(driver).await.unwrap();
+    assert_eq!(within(done_rx.recv()).await, None, "a queued tell ran");
+}
+
+#[rpc]
+pub trait Holder {
+    async fn ping(&self) -> u32;
+}
+
+/// Holds a strong handle to its own transport.
+struct SelfHolder {
+    me: OnceLock<HolderClient<DirectTransport>>,
+}
+
+impl Holder for SelfHolder {
+    async fn ping(&self) -> u32 {
+        7
+    }
+}
+
+/// A handler holding its own transport keeps it open until it is shut
+/// down, and shutting down frees them both.
+#[tokio::test]
+async fn a_shutdown_frees_a_handler_that_holds_its_own_transport() {
+    let holder = Arc::new(SelfHolder {
+        me: OnceLock::new(),
+    });
+    let shutdown = Shutdown::new();
+    let (transport, driver) = DirectTransport::builder()
+        .register(HolderDispatcher::from_arc(Arc::clone(&holder)))
+        .shutdown(shutdown.clone(), InFlight::Continue)
+        .build();
+    let mut driver = tokio::spawn(driver);
+    let _ = holder.me.set(HolderClient::new(transport));
+    let freed = Arc::downgrade(&holder);
+    drop(holder);
+
+    assert!(still_running(&mut driver).await, "completed while held");
+    shutdown.trigger();
+    within(driver).await.unwrap();
+    assert!(freed.upgrade().is_none(), "the handler was never dropped");
+}
+
+#[tokio::test]
+async fn a_call_in_flight_runs_on_unless_cancelled_on_the_shutdown() {
+    let (transport, shutdown, _driver, gate, mut done) = shut_worker(InFlight::Cancel);
+    let cancelling = WorkClient::new(transport.clone().cancel_on(shutdown.clone()));
+    let client = WorkClient::new(transport);
+
+    let mut kept = Box::pin(client.run(1).into_future());
+    let mut cancelled = Box::pin(cancelling.run(2).into_future());
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut kept).await;
+    assert!(early.is_err(), "the call didn't wait for the gate");
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut cancelled).await;
+    assert!(early.is_err(), "the call didn't wait for the gate");
+    shutdown.trigger();
+    let stopped = within(cancelled).await;
+    assert!(matches!(
+        stopped,
+        Err(CallError::Transport(TransportError::ConnectionClosed))
+    ));
+
+    // Calls belong to their callers, so one left running still finishes.
+    gate.send_replace(true);
+    within(kept).await.unwrap();
+    assert_eq!(within(done.recv()).await, Some(1));
+
+    let refused = within(cancelling.echo("hi".into())).await;
+    assert!(matches!(
+        refused,
+        Err(CallError::Transport(TransportError::ShuttingDown))
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_refuses_requests_after_a_shutdown_and_frees_its_handler() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let shutdown = Shutdown::new();
+    let client = WorkClient::new(
+        InMemoryTransport::<Direct>::builder()
+            .register(WorkDispatcher::new(Worker {
+                gate: gate_rx,
+                done,
+            }))
+            .shutdown(shutdown.clone())
+            .build(),
+    );
+    within(client.run(1).fire_and_forget()).await.unwrap();
+    assert_eq!(within(done_rx.recv()).await, Some(1));
+
+    shutdown.trigger();
+    let called = within(client.echo("hi".into())).await;
+    assert!(matches!(
+        called,
+        Err(CallError::Transport(TransportError::ShuttingDown))
+    ));
+    let sent = within(client.run(2).fire_and_forget()).await;
+    assert!(matches!(sent, Err(TransportError::ShuttingDown)));
+    assert_eq!(within(done_rx.recv()).await, None);
 }

@@ -159,10 +159,11 @@ may have run. Retrying wrappers need no change.
 Core has no timer, so the deadline is a future the caller gives, such as
 `tokio::time::sleep(d)`.
 
-**No cost per request.** Only admission borrows a dispatcher: a `Reply` is
-`'static`, and a generated one holds its own `Arc` to the handler. Every
-admission already holds its service's admission lock, so that lock guards
-the dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
+**No cost per request.** Admission is the only point a request reaches its
+dispatcher through the transport: from then on a request owns its own
+`Arc` to the dispatcher (as it has since borrowed arguments, 2b), taken
+under the admission lock it already holds. So that lock guards the
+dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
 
 - Admitting reads the slot under the lock it already takes, and refuses if
   it is empty.
@@ -200,6 +201,21 @@ caller's task: that is what lets most users skip the wrapper.
    for pending calls.
 3. The README: a section on shutdown across transports, replacing "no
    going-away signal yet".
+
+As built, the first:
+
+- The modes are `InFlight::{Continue, Cancel, Grace}`, given with the
+  `Shutdown` to `DirectBuilder::shutdown`. `InFlight::grace(|| deadline)`
+  makes the deadline when the shutdown is triggered.
+- Emptying a slot drops the transport's reference to the dispatcher; the
+  requests in flight hold theirs until they finish or are dropped, so a
+  cycle breaks once they do. Cancel and Grace's deadline drop the tells at
+  once, and with them their references.
+- `InMemoryTransport` has no driver, and every request runs on its caller's
+  task, so it takes no mode: its first request after the trigger empties
+  the slots and is refused.
+- `Shutdown::is_triggered` reads an atomic, not the trigger's lock, as
+  `InMemoryTransport` and `CancelOn` check it on every request.
 
 **Open:**
 
