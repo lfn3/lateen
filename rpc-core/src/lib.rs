@@ -11,6 +11,7 @@ pub mod error;
 pub mod flat;
 pub mod format;
 pub mod frame;
+mod local;
 pub mod memory;
 pub mod mux;
 pub mod shutdown;

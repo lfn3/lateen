@@ -904,9 +904,9 @@
 //! request returns once admitted, and its handler runs on the transport's
 //! driver, which `build` returns for you to spawn or poll, so a handler can
 //! send to its own service, or to one that sends back to it, without waiting
-//! for itself. A call runs its handler on the caller's task. `InMemoryTransport::<Direct>` also carries
-//! local services, but runs a fire-and-forget request's handler before
-//! returning.
+//! for itself. A call runs its handler on the caller's task.
+//! `InMemoryTransport::<Direct>` also carries local services and admits the
+//! same way, but runs a fire-and-forget request's handler before returning.
 //!
 //! ## Rules for `#[rpc]` traits
 //!

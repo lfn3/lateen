@@ -82,17 +82,20 @@ for in-process streams (see "Group commit" in [outbox](outbox.md)).
 - `InMemoryTransport::<F>` stays as the test transport that encodes and
   decodes, so tests exercise the same encoding as production.
 
-As built, `DirectTransport`:
+As built, `DirectTransport` shares a core with `InMemoryTransport`: their
+dispatchers, routed by service name, and a lock per service that admits its
+requests one at a time across all clones, as a server does for one
+connection. They differ in when a tell runs and what a panic does.
+`DirectTransport`:
 
-- routes each request by its type to the dispatcher registered for it, and
-  never boxes it;
-- admits a service's requests one at a time, in arrival order, across all
-  clones, as a server does for one connection;
+- carries each value in a `Direct` body, a `Box<dyn Any>`: one allocation and
+  a downcast each way, and no encoding. A typed path could avoid them
+  without changing the API, if profiles show the need;
 - runs a tell's handler on a driver that `build` returns, as
   `MultiplexedTransport::with_driver` does, so core spawns nothing; a call's
   runs on the caller's task, so dropping a call cancels it;
-- turns a panic in a call's dispatcher or handler into
-  `CallError::Protocol`, as TCP does;
+- turns a panic in a dispatcher or handler into `CallError::Protocol`, as
+  TCP does, where `InMemoryTransport` lets it reach the test;
 - has no going-away signal yet: the driver completes only once every clone
   is dropped.
 

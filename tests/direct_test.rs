@@ -1,10 +1,11 @@
 //! `DirectTransport`: requests move to their handlers unencoded, and a
 //! fire-and-forget request returns once admitted, so services that send to
-//! themselves or to each other don't wait on themselves.
+//! themselves or to each other don't wait on themselves. Also the admission
+//! it shares with `InMemoryTransport`.
 
 use rpc::{
-    BoxFuture, CallError, DirectBuilder, DirectTransport, Reply, ServiceDispatcher, TransportError,
-    rpc,
+    BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InMemoryTransport, Reply,
+    ServiceDispatcher, Transport, TransportError, rpc,
 };
 use std::{
     future::IntoFuture,
@@ -307,16 +308,15 @@ impl ServiceDispatcher for Overlap {
     }
 }
 
-/// Requests from many tasks sharing one transport are admitted one at a
-/// time, and each task's in the order it sent them, calls and
-/// fire-and-forget requests alike.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn requests_are_admitted_one_at_a_time_in_order() {
+/// Sends requests from many tasks sharing `transport`, and checks they were
+/// admitted one at a time, and each task's in the order it sent them, calls
+/// and fire-and-forget requests alike.
+async fn check_admitted_one_at_a_time<T: Transport<Format = Direct>>(
+    transport: T,
+    overlap: &Overlap,
+) {
     const TASKS: u32 = 8;
     const EACH: u32 = 50;
-    let overlap = Overlap::default();
-    let transport = spawned(DirectTransport::builder().register(overlap.clone()));
-
     let senders: Vec<_> = (0..TASKS)
         .map(|task| {
             let client = RallyClient::new(transport.clone());
@@ -343,4 +343,22 @@ async fn requests_are_admitted_one_at_a_time_in_order() {
         let sent: Vec<u32> = order.iter().copied().filter(|n| n / 1000 == task).collect();
         assert_eq!(sent, (0..EACH).map(|i| task * 1000 + i).collect::<Vec<_>>());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_are_admitted_one_at_a_time_in_order() {
+    let overlap = Overlap::default();
+    let transport = spawned(DirectTransport::builder().register(overlap.clone()));
+    check_admitted_one_at_a_time(transport, &overlap).await;
+}
+
+/// `InMemoryTransport` shares the direct transport's admission, so it keeps
+/// the same promise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_memory_admits_one_at_a_time_too() {
+    let overlap = Overlap::default();
+    let transport = InMemoryTransport::<Direct>::builder()
+        .register(overlap.clone())
+        .build();
+    check_admitted_one_at_a_time(transport, &overlap).await;
 }

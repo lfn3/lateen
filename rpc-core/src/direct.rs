@@ -1,15 +1,12 @@
 use crate::{
-    BoxFuture, CallError, Direct, TransportError,
-    dispatch::CatchUnwind,
-    transport::{CarryRequest, Reply, ServiceDispatcher, ServiceRequest, Transport},
+    BoxFuture, CallError, Direct, Dispatchers, TransportError, codec,
+    local::Local,
+    transport::{CarryRequest, ServiceDispatcher, Transport},
 };
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use futures_util::{StreamExt, lock::Mutex, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-    any::{Any, TypeId},
-    collections::HashMap,
     future::{Future, poll_fn},
-    panic::{self, AssertUnwindSafe},
     sync::Arc,
     task::Poll,
 };
@@ -32,8 +29,8 @@ use std::{
 /// the order it sent them; clones share one queue per service.
 ///
 /// A call runs its handler on the caller's task, and dropping the call
-/// cancels it. If the handler panics, the call fails with
-/// [`CallError::Protocol`], as it would over TCP.
+/// cancels it. Its errors are those a TCP server gives: a panicking handler,
+/// say, fails the call with [`CallError::Protocol`].
 ///
 /// # Example
 /// ```rust
@@ -59,8 +56,7 @@ pub struct DirectTransport {
 }
 
 struct Inner {
-    // Keyed by request type, each a `Service` of that type.
-    services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    local: Local<Direct>,
     // Fire-and-forget requests admitted and waiting to run on the driver.
     runs: UnboundedSender<BoxFuture<'static, ()>>,
 }
@@ -68,22 +64,16 @@ struct Inner {
 /// Builder for [`DirectTransport`].
 #[derive(Default)]
 pub struct DirectBuilder {
-    services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    dispatchers: Dispatchers<Direct>,
 }
 
 impl DirectBuilder {
-    /// Adds `dispatcher`, replacing any already registered for its request
-    /// type.
+    /// Adds `dispatcher`, replacing any already registered for its service.
     pub fn register<D: ServiceDispatcher>(mut self, dispatcher: D) -> Self
     where
         D::Request: CarryRequest<Direct>,
     {
-        let service = Service::<D::Request> {
-            dispatcher: Box::new(dispatcher),
-            admitting: Mutex::new(()),
-        };
-        self.services
-            .insert(TypeId::of::<D::Request>(), Box::new(service));
+        self.dispatchers = self.dispatchers.register(dispatcher);
         self
     }
 
@@ -100,7 +90,7 @@ impl DirectBuilder {
         let (runs, queued) = mpsc::unbounded();
         let transport = DirectTransport {
             inner: Arc::new(Inner {
-                services: self.services,
+                local: self.dispatchers.into(),
                 runs,
             }),
         };
@@ -111,10 +101,6 @@ impl DirectBuilder {
 impl DirectTransport {
     pub fn builder() -> DirectBuilder {
         DirectBuilder::default()
-    }
-
-    fn service<R: ServiceRequest>(&self) -> Option<&Service<R>> {
-        self.inner.services.get(&TypeId::of::<R>())?.downcast_ref()
     }
 }
 
@@ -142,65 +128,34 @@ async fn drive(mut queued: UnboundedReceiver<BoxFuture<'static, ()>>) {
     .await;
 }
 
-/// One registered dispatcher, with the lock that admits its requests in turn.
-struct Service<R: ServiceRequest> {
-    dispatcher: Box<dyn ServiceDispatcher<Request = R>>,
-    admitting: Mutex<()>,
-}
-
-impl<R: ServiceRequest> Service<R> {
-    /// Admits `req` once the requests before it have been, returning the
-    /// future that runs it, or `None` if the dispatcher panicked.
-    async fn admit(&self, req: R) -> Option<Reply<R>> {
-        let _turn = self.admitting.lock().await;
-        let admit = panic::catch_unwind(AssertUnwindSafe(|| self.dispatcher.dispatch(req))).ok()?;
-        CatchUnwind(Some(admit)).await.ok()
-    }
-}
-
-fn panicked<R: ServiceRequest>(method: &str) -> CallError<!> {
-    CallError::Protocol(format!("handler panicked: {}.{method}", R::SERVICE))
-}
-
 impl Transport for DirectTransport {
     type Format = Direct;
 
     async fn call<R: CarryRequest<Direct>>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        // As the TCP server answers one, so callers see the same error.
-        let Some(service) = self.service::<R>() else {
-            return Err(CallError::Protocol(format!(
-                "unknown service: {}",
-                R::SERVICE
-            )));
-        };
-        let method = req.method();
-        let reply = service
-            .admit(req)
-            .await
-            .ok_or_else(|| panicked::<R>(method))?;
-        CatchUnwind(Some(reply))
-            .await
-            .map_err(|_panic| panicked::<R>(method))
+        // `Direct` moves the value into its body, so this costs no encoding.
+        let method = req.method_index();
+        let body = codec::encode_request(req)?;
+        let wire = self.inner.local.admit(R::SERVICE, method, body).await.await;
+        codec::decode_reply::<Direct, R>(method, wire)
     }
 
-    /// Returns once the request is admitted. One to a service that is not
-    /// registered is dropped, as a server drops one it cannot route.
+    /// Returns once the request is admitted. One the server would drop, to an
+    /// unknown service or method, is dropped here too.
     async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
         if self.inner.runs.is_closed() {
             return Err(TransportError::ConnectionClosed);
         }
-        let Some(service) = self.service::<R>() else {
-            return Ok(());
-        };
-        if let Some(reply) = service.admit(req).await {
-            // Caught, so one handler's panic can't stop the driver running
-            // the others. The reply is dropped, so it need not be `Send`.
-            let run = Box::pin(async move {
-                let _ = CatchUnwind(Some(reply)).await;
-            });
-            // Fails only if the driver has just gone, as checked above.
-            let _ = self.inner.runs.unbounded_send(run);
-        }
+        let method = req.method_index();
+        let body = req
+            .write_request()
+            .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        // Admitting catches a handler's panic, so one can't stop the driver
+        // running the others.
+        let reply = self.inner.local.admit(R::SERVICE, method, body).await;
+        // Fails only if the driver has just gone, as checked above.
+        let _ = self.inner.runs.unbounded_send(Box::pin(async move {
+            reply.await;
+        }));
         Ok(())
     }
 

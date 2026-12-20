@@ -105,6 +105,11 @@ impl<F: Format> Dispatchers<F> {
         self.admit(service, method, body).await.await
     }
 
+    /// The names of the registered services.
+    pub(crate) fn services(&self) -> impl Iterator<Item = &str> {
+        self.by_service.keys().map(String::as_str)
+    }
+
     pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher<F>> {
         self.by_service.get(service).map(|d| &**d)
     }
@@ -164,7 +169,7 @@ fn panicked<B>(service: &str, method: Option<&str>) -> WireResponse<B> {
 /// The future is not polled again after it panics. Whatever state the panic
 /// left behind (a handler's half-updated data, say) is not repaired, which is
 /// what `AssertUnwindSafe` accepts.
-pub(crate) struct CatchUnwind<F>(pub(crate) Option<F>);
+struct CatchUnwind<F>(Option<F>);
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;
