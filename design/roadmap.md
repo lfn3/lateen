@@ -97,7 +97,10 @@ connection. They differ in when a tell runs and what a panic does.
 - turns a panic in a dispatcher or handler into `CallError::Protocol`, as
   TCP does, where `InMemoryTransport` lets it reach the test;
 - queues tells for the driver in a bounded queue (`DirectBuilder::queue_len`),
-  so a sender waits for room rather than piling up handlers, and the driver
+  so a sender waits for room rather than piling up handlers. A sender takes
+  its place, a semaphore permit, before admitting, so an admitted tell is
+  queued unless the driver has gone; the driver gives the permit back as it
+  takes the tell. The driver
   takes a bounded batch per poll, so senders that keep it full can't keep
   handlers from running;
 - has no going-away signal yet: the driver completes only once every clone

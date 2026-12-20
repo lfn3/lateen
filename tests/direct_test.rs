@@ -446,7 +446,7 @@ async fn a_tell_waits_while_the_queue_is_full() {
         sent += 1;
         assert!(sent <= 10, "a tell never waited for room");
     };
-    assert!(sent >= 2, "waited with {sent} queued");
+    assert_eq!(sent, 2, "the queue holds as many as its length");
 
     tokio::spawn(driver);
     within(waiting).await.unwrap();
@@ -456,6 +456,32 @@ async fn a_tell_waits_while_the_queue_is_full() {
     }
     ran.sort();
     assert_eq!(ran, (0..=sent).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_tell_waiting_for_room_fails_once_the_driver_is_gone() {
+    let (_gate, gate_rx) = watch::channel(true);
+    let (done, mut done_rx) = mpsc::unbounded_channel();
+    let (transport, driver) = DirectTransport::builder()
+        .register(WorkDispatcher::new(Worker {
+            gate: gate_rx,
+            done,
+        }))
+        .queue_len(1)
+        .build();
+    let client = WorkClient::new(transport);
+    within(client.run(0).fire_and_forget()).await.unwrap();
+
+    let mut waiting = Box::pin(client.run(1).fire_and_forget());
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+    assert!(early.is_err(), "sent with the queue full");
+    drop(driver);
+    let sent = within(waiting).await;
+    assert!(matches!(sent, Err(TransportError::ConnectionClosed)));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "a handler ran without a driver"
+    );
 }
 
 // ── Weak handles ──────────────────────────────────────────────────────────────

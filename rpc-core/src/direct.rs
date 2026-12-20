@@ -3,8 +3,9 @@ use crate::{
     local::Local,
     transport::{CarryRequest, ServiceDispatcher, Transport},
 };
-use futures_channel::mpsc::{self, Sender};
-use futures_util::{Stream, StreamExt, lock::Mutex, stream::FuturesUnordered};
+use async_lock::{Semaphore, SemaphoreGuardArc};
+use futures_channel::mpsc::{self, UnboundedSender};
+use futures_util::{Stream, StreamExt, stream::FuturesUnordered};
 use std::{
     future::{Future, poll_fn},
     sync::{Arc, Weak},
@@ -23,8 +24,8 @@ pub const DEFAULT_QUEUE_LEN: usize = 1024;
 /// process; to test a service with the encoding a server uses, use
 /// [`InMemoryTransport`](crate::InMemoryTransport) instead.
 ///
-/// A fire-and-forget request returns once its service has admitted it and
-/// there is room for it in the transport's queue, and its handler runs on
+/// A fire-and-forget request returns once there is room for it in the
+/// transport's queue and its service has admitted it, and its handler runs on
 /// the transport's driver (see [`DirectBuilder::build`]). So a handler can
 /// send to itself, or to a service that sends back to it, without waiting
 /// for itself. The requests to one service are admitted one at a time (see
@@ -77,11 +78,16 @@ type Run = BoxFuture<'static, ()>;
 
 struct Inner {
     local: Local<Direct>,
+    // One permit per place in the queue. A sender takes one before admitting,
+    // and the driver gives it back as it takes the request off the queue.
+    room: Arc<Semaphore>,
     // Fire-and-forget requests admitted and waiting to run on the driver.
-    // Shared, since every sender of a bounded channel has a slot of its own.
-    runs: Mutex<Sender<Run>>,
-    // Never sent on: says whether the driver has gone without taking `runs`.
-    driver: Sender<Run>,
+    runs: UnboundedSender<Queued>,
+}
+
+struct Queued {
+    run: Run,
+    _room: SemaphoreGuardArc,
 }
 
 /// Builder for [`DirectTransport`].
@@ -109,9 +115,9 @@ impl DirectBuilder {
         self
     }
 
-    /// Sets about how many fire-and-forget requests can wait for the driver
-    /// at once. Once that many are waiting, sending one waits for room.
-    /// Defaults to [`DEFAULT_QUEUE_LEN`].
+    /// Sets how many fire-and-forget requests can wait for the driver at
+    /// once, at least one. Once that many are waiting, sending one waits for
+    /// room. Defaults to [`DEFAULT_QUEUE_LEN`].
     pub fn queue_len(mut self, len: usize) -> Self {
         self.queue_len = len;
         self
@@ -127,15 +133,18 @@ impl DirectBuilder {
     /// dropped, fire-and-forget requests fail with
     /// [`TransportError::ConnectionClosed`]; calls don't need it.
     pub fn build(self) -> (DirectTransport, impl Future<Output = ()> + Send + 'static) {
-        let (runs, queued) = mpsc::channel(self.queue_len);
+        let len = self.queue_len.max(1);
+        let (runs, queued) = mpsc::unbounded();
         let transport = DirectTransport {
             inner: Arc::new(Inner {
                 local: self.dispatchers.into(),
-                driver: runs.clone(),
-                runs: Mutex::new(runs),
+                room: Arc::new(Semaphore::new(len)),
+                runs,
             }),
         };
-        (transport, drive(queued, self.queue_len.max(1)))
+        // Dropping each request's permit as it is taken frees its place.
+        let queued = queued.map(|Queued { run, .. }| run);
+        (transport, drive(queued, len))
     }
 }
 
@@ -204,29 +213,35 @@ impl Transport for DirectTransport {
         codec::decode_reply::<Direct, R>(method, wire)
     }
 
-    /// Returns once the request is admitted and queued for the driver. One
-    /// the server would drop, to an unknown service or method, is dropped
+    /// Returns once there is room in the queue and the request is admitted.
+    /// One the server would drop, to an unknown service or method, is dropped
     /// here too.
     async fn fire_and_forget<R: CarryRequest<Direct>>(&self, req: R) -> Result<(), TransportError> {
-        if self.inner.driver.is_closed() {
+        if self.inner.runs.is_closed() {
             return Err(TransportError::ConnectionClosed);
         }
         let method = req.method_index();
         let body = req
             .write_request()
             .map_err(|e| TransportError::Serialization(Box::new(e)))?;
+        // Room is taken before admitting, so an admitted request is queued
+        // unless the driver has gone.
+        let room = self.inner.room.acquire_arc().await;
+        // A dropped driver frees the queue's places, waking senders that
+        // waited for room.
+        if self.inner.runs.is_closed() {
+            return Err(TransportError::ConnectionClosed);
+        }
         // Admitting catches a handler's panic, so one can't stop the driver
         // running the others.
         let reply = self.inner.local.admit(R::SERVICE, method, body).await;
         let run: Run = Box::pin(async move {
             reply.await;
         });
-        // Fails if the driver went while this was admitted, so the handler
-        // will not run.
-        let mut runs = self.inner.runs.lock().await;
-        poll_fn(|cx| runs.poll_ready(cx))
-            .await
-            .and_then(|()| runs.start_send(run))
+        // Fails only if the driver went while this was admitted.
+        self.inner
+            .runs
+            .unbounded_send(Queued { run, _room: room })
             .map_err(|_| TransportError::ConnectionClosed)
     }
 
