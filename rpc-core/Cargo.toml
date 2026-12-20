@@ -13,6 +13,8 @@ workspace = true
 # Runtime-agnostic channels: core runs on any executor.
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# A runtime-agnostic semaphore, bounding the direct transport's queue.
+async-lock = "3"
 thiserror = "2"
 # Checks fixed-size messages, which derive its traits.
 zerocopy = "0.8"

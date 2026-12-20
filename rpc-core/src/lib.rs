@@ -18,7 +18,7 @@ pub mod shutdown;
 pub mod transport;
 
 pub use call::Call;
-pub use direct::{DirectBuilder, DirectTransport};
+pub use direct::{DirectBuilder, DirectTransport, WeakDirectTransport};
 pub use dispatch::Dispatchers;
 pub use error::{BoxError, CallError, TransportError};
 pub use format::{Carry, CarryFrom, Direct, Encodes, Fixed, Flat, Format};
