@@ -922,6 +922,11 @@ fn encode_reply(call: CallId, payload: WireResponse<Vec<u8>>) -> Option<Vec<u8>>
 }
 
 #[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
+mod scripted;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
