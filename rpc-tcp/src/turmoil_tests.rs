@@ -452,8 +452,33 @@ fn a_partition_fails_calls_within_the_liveness_timeout() {
     sim.run().unwrap();
 }
 
-/// Heartbeats keep a quiet connection open past the liveness timeout,
-/// whether or not a call is waiting.
+/// The server gives up a client cut off by a partition once nothing, not even
+/// a heartbeat, has arrived for the liveness timeout. Until then the
+/// connection holds a graceful shutdown open, as it waits for every
+/// connection to close.
+#[test]
+fn the_server_gives_up_a_partitioned_client_within_the_liveness_timeout() {
+    let mut sim = sim(5, ms(5), ms(5));
+    let harness = Harness::default();
+    harness.add_server(&mut sim);
+    let shutdown = harness.shutdown.clone();
+    let served = Arc::clone(&harness.served);
+    sim.client("client", async move {
+        let client = connect().await?;
+        assert_eq!(echo(client.transport, 1, Duration::ZERO).await?, 1);
+        turmoil::partition("client", SERVER);
+        let cut = Instant::now();
+        shutdown.trigger();
+
+        eventually("the server to stop", || served.load(SeqCst)).await;
+        assert_within_liveness_timeout(cut.elapsed());
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// Heartbeats both ways keep a quiet connection open past the liveness
+/// timeout, whether or not a call is waiting.
 #[test]
 fn quiet_connections_outlast_the_liveness_timeout() {
     let mut sim = sim(4, ms(5), ms(5));

@@ -1,31 +1,39 @@
-use crate::framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame};
+use crate::{
+    framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, write_frame},
+    tcp::DEFAULT_LIVENESS_TIMEOUT,
+};
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
 use rpc_core::{
     Dispatchers, Format, Shutdown, WireResponse,
-    frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
+    frame::{
+        Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
+        is_heartbeat,
+    },
     transport::{CarryRequest, ServiceDispatcher},
 };
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
         watch,
     },
     task::JoinSet,
+    time::Sleep,
 };
 
 /// Dispatches incoming RPC calls to registered [`ServiceDispatcher`]s, with
@@ -94,6 +102,7 @@ pub struct Server<F: Format> {
     grace: Option<Duration>,
     admission_queue_bytes: usize,
     heartbeat: Option<Duration>,
+    liveness: Option<Duration>,
 }
 
 impl<F: Format> Default for Server<F> {
@@ -110,6 +119,7 @@ impl<F: Format> From<Dispatchers<F>> for Server<F> {
             grace: None,
             admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
             heartbeat: Some(DEFAULT_HEARTBEAT_INTERVAL),
+            liveness: Some(DEFAULT_LIVENESS_TIMEOUT),
         }
     }
 }
@@ -173,6 +183,25 @@ impl<F: Format> Server<F> {
         self.heartbeat = interval;
         self
     }
+
+    /// How long a connection may go without anything arriving from the
+    /// client before the server stops reading from it, or `None` to wait
+    /// forever. Defaults to [`DEFAULT_LIVENESS_TIMEOUT`].
+    ///
+    /// Without it, a client that vanishes without closing its connection, as
+    /// a network partition or a host losing power leaves it, holds the
+    /// connection open. Once it runs out, the server treats the client as
+    /// having closed its side: it answers the requests it has read, then
+    /// closes the connection.
+    ///
+    /// A client of this crate sends a heartbeat whenever it has sent nothing
+    /// for its
+    /// [heartbeat interval](crate::TcpTransportBuilder::heartbeat_interval),
+    /// so make this longer than that interval plus a round trip.
+    pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.liveness = timeout;
+        self
+    }
 }
 
 // Byte streams carry only formats whose bodies are bytes.
@@ -207,6 +236,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
             grace,
             admission_queue_bytes,
             heartbeat,
+            liveness,
         } = self;
         // Without a `Shutdown` of the caller's, dropping this future is the
         // trigger.
@@ -230,6 +260,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                 grace,
                 admission_queue_bytes,
                 heartbeat,
+                liveness,
             ));
         };
         loop {
@@ -259,8 +290,10 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// handler that blocks or computes for a long time holds up the other
     /// requests on the connection.
     ///
-    /// Completes when the client closes the connection or reading from it
-    /// fails, once the requests already received have been answered. Once
+    /// Completes when the client closes the connection, reading from it
+    /// fails, or nothing arrives for the
+    /// [liveness timeout](Self::liveness_timeout), once the requests already
+    /// received have been answered. Once
     /// shutdown is triggered, a client of this crate stops sending at once, so
     /// it completes when the calls already received are answered. Dropping it
     /// before it completes, with or without
@@ -278,6 +311,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         // Without a `Shutdown`, one that is never triggered.
         let shutdown = self.shutdown.clone().unwrap_or_default();
         let (reader, writer) = tokio::io::split(io);
+        let reader = Silence::new(reader, self.liveness);
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
         let dispatchers = &self.dispatchers;
@@ -526,10 +560,12 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     grace: Option<Duration>,
     admission_queue_bytes: usize,
     heartbeat: Option<Duration>,
+    liveness: Option<Duration>,
 ) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (reader, writer) = tokio::io::split(io);
+    let reader = Silence::new(reader, liveness);
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
     // Never sent on: request tasks stop when it is dropped.
     let (cancel, cancelled) = watch::channel(());
@@ -576,8 +612,54 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
 /// The default for [`Server::admission_queue_bytes`].
 pub const DEFAULT_ADMISSION_QUEUE_BYTES: usize = 1024 * 1024;
 
-/// The default for [`Server::heartbeat_interval`].
+/// The default for [`Server::heartbeat_interval`] and
+/// [`TcpTransportBuilder::heartbeat_interval`](crate::TcpTransportBuilder::heartbeat_interval).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Fails a read with [`ErrorKind::TimedOut`] once nothing has arrived for
+/// `timeout`, which only a read that brings bytes resets.
+struct Silence<R> {
+    reader: R,
+    timeout: Option<(Duration, Pin<Box<Sleep>>)>,
+}
+
+impl<R> Silence<R> {
+    fn new(reader: R, timeout: Option<Duration>) -> Self {
+        let timeout = timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout))));
+        Self { reader, timeout }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Silence<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let filled = buf.filled().len();
+        // Read first, so bytes that waited while nobody was reading count
+        // before the deadline does.
+        let read = Pin::new(&mut this.reader).poll_read(cx, buf);
+        let Some((timeout, deadline)) = &mut this.timeout else {
+            return read;
+        };
+        match read {
+            Poll::Ready(result) => {
+                if buf.filled().len() > filled {
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + *timeout);
+                }
+                Poll::Ready(result)
+            }
+            Poll::Pending => deadline
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(ErrorKind::TimedOut.into())),
+        }
+    }
+}
 
 type Waiting = HashMap<String, VecDeque<(RequestItem<Vec<u8>>, usize)>>;
 
@@ -637,6 +719,9 @@ async fn read_requests<Admit: Future<Output = ()>>(
                 }
                 raw = frames.next(), if waiting_bytes < queue_bytes.max(1) => {
                     let Some(raw) = raw else { break };
+                    if is_heartbeat(&raw) {
+                        continue;
+                    }
                     let raw_len = raw.len();
                     let batch = match Batch::<RequestItem<Vec<u8>>>::from_bytes(raw) {
                         Ok(batch) => batch,
@@ -741,12 +826,7 @@ async fn write_responses(
     responses: &mut UnboundedReceiver<Vec<u8>>,
     heartbeat: Option<Duration>,
 ) {
-    // A heartbeat always encodes.
-    let beat = heartbeat.zip(
-        Batch::of(OutputItem::<Vec<u8>>::Control(ControlItem::Heartbeat))
-            .to_bytes()
-            .ok(),
-    );
+    let beat = heartbeat.map(|interval| (interval, heartbeat_bytes()));
     let next = async |responses: &mut UnboundedReceiver<Vec<u8>>| match &beat {
         Some((interval, beat)) => tokio::time::timeout(*interval, responses.recv())
             .await
@@ -941,6 +1021,30 @@ mod tests {
         write_frame(&mut expected, b"reply").await.unwrap();
         expected.extend_from_slice(&beats);
         assert_eq!(busy, expected);
+    }
+
+    /// Each read that brings bytes restarts the timeout, and once nothing has
+    /// arrived for it, reading fails with `TimedOut`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_reader_times_out() {
+        use tokio::io::AsyncReadExt;
+
+        let timeout = Duration::from_secs(30);
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = Silence::new(server, Some(timeout));
+        let mut byte = [0];
+        for _ in 0..3 {
+            let send = async {
+                tokio::time::sleep(timeout * 2 / 3).await;
+                client.write_all(b"x").await.unwrap();
+            };
+            let (read, ()) = tokio::join!(reader.read_exact(&mut byte), send);
+            read.unwrap();
+        }
+        let heard = Instant::now();
+        let err = reader.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(heard.elapsed(), timeout);
     }
 
     /// A response that cannot be written still shuts the writer down, so the

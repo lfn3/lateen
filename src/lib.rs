@@ -437,14 +437,19 @@
 //! If a TCP connection drops, every call waiting on it fails with
 //! `CallError::Transport`, and so does every later call on that transport.
 //! So does a connection that goes silent, as one does when the network
-//! partitions or the server's host loses power: the server sends a heartbeat
+//! partitions or the server's host loses power: each side sends a heartbeat
 //! whenever it has sent nothing else for 10 seconds, and the client gives the
 //! connection up once nothing at all has arrived for 30 seconds, failing the
-//! calls waiting with `TransportError::Unresponsive`. Change these with
-//! `Server::heartbeat_interval` and `TcpTransportBuilder::liveness_timeout`,
-//! keeping the timeout well above the interval. Once its server starts
+//! calls waiting with `TransportError::Unresponsive`. Once its server starts
 //! shutting down, calls on it fail the same way. Whatever the cause,
 //! reconnect by calling `TcpTransport::connect` again.
+//!
+//! The server likewise stops reading from a client it has heard nothing
+//! from for 30 seconds, answers what it has read, and closes the connection,
+//! so clients that vanish don't hold connections open. Change these with
+//! `heartbeat_interval` and `liveness_timeout`, on `Server` and on
+//! `TcpTransportBuilder`, keeping each side's timeout well above the other
+//! side's interval.
 //!
 //! None of this limits how long a handler may take. To bound a single call,
 //! wrap it in `tokio::time::timeout`: dropping a call stops it waiting.
