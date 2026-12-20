@@ -96,8 +96,13 @@ connection. They differ in when a tell runs and what a panic does.
   runs on the caller's task, so dropping a call cancels it;
 - turns a panic in a dispatcher or handler into `CallError::Protocol`, as
   TCP does, where `InMemoryTransport` lets it reach the test;
+- queues tells for the driver in a bounded queue (`DirectBuilder::queue_len`),
+  so a sender waits for room rather than piling up handlers, and the driver
+  takes a bounded batch per poll, so senders that keep it full can't keep
+  handlers from running;
 - has no going-away signal yet: the driver completes only once every clone
-  is dropped.
+  is dropped. A handler that sends to its own transport holds a
+  `WeakDirectTransport`, so it doesn't keep the transport alive.
 
 ### 2b. Flat and Fixed
 
