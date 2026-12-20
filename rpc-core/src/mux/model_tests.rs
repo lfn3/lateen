@@ -642,3 +642,5 @@ impl Mux {
 fn multiplexer_follows_its_model(tc: TestCase) {
     hegel::stateful::machine(Mux::new()).steps(100).run(tc);
 }
+
+mod concurrent;
