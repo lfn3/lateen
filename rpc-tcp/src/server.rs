@@ -167,8 +167,10 @@ impl<F: Format> Server<F> {
     /// While a service's admission waits, its later requests queue here and
     /// requests to other services carry on. Once the queue is full, every
     /// service on the connection waits, and so does the client's sending.
-    /// With `0`, nothing waits in the queue: a request to a service that is
-    /// still admitting stops the connection reading until it is admitted.
+    /// The limit is checked between batches: a batch is read whole, so its
+    /// requests can take the queue past the limit. With `0`, the connection
+    /// stops reading as soon as anything waits, until the queue is empty
+    /// again.
     pub fn admission_queue_bytes(mut self, bytes: usize) -> Self {
         self.admission_queue_bytes = bytes;
         self
@@ -693,7 +695,8 @@ type Waiting = HashMap<String, VecDeque<(RequestItem<Vec<u8>>, usize)>>;
 /// were sent. While one is being admitted, requests to other services are
 /// still read and admitted, and later ones to the same service wait, until
 /// `queue_bytes` of them are waiting. Each request counts as its share of its
-/// batch's bytes.
+/// batch's bytes. A batch is read whole, so its requests can take the waiting
+/// bytes past `queue_bytes`.
 ///
 /// A batch that does not decode is skipped, after a protocol error answers
 /// each of its calls whose id could be read, so their callers don't hang.
@@ -920,6 +923,12 @@ fn encode_reply(call: CallId, payload: WireResponse<Vec<u8>>) -> Option<Vec<u8>>
     };
     encode(WireResponse::ProtocolError(refusal)).ok()
 }
+
+#[cfg(test)]
+pub(crate) mod scripted_reader;
+
+#[cfg(test)]
+mod admission_model;
 
 #[cfg(test)]
 mod tests {
