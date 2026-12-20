@@ -295,11 +295,12 @@ completes.
    index; `Format` and `Carry`; `Postcard`; `#[rpc]` and `#[rpc(local)]`.
    Existing tests and examples move to `TcpTransport::<Postcard>` and
    `InMemoryTransport::<Postcard>`. TCP and in-memory behave as today.
-2. **Flat and Fixed.** Done: the derives and layout, and the `Flat` and
-   `Fixed` formats for owned messages over TCP and in memory. To do:
-   borrowed message types in handlers, `Received` for replies, lent buffers,
-   the direct transport, and the peer check (until then, flat messages go
-   only between peers of the same target architecture).
+2. **Flat and Fixed.** Done: the derives and layout, the `Flat` and
+   `Fixed` formats for owned messages over TCP and in memory, and the direct
+   transport (`DirectTransport`, stage 2a in the [roadmap](roadmap.md)). To
+   do: borrowed message types in handlers, `Received` for replies, lent
+   buffers, and the peer check (until then, flat messages go only between
+   peers of the same target architecture).
 3. **Transports.** iceoryx2, then Aeron.
 4. **Later.** The per-handler outbox.
 

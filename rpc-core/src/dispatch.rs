@@ -105,6 +105,11 @@ impl<F: Format> Dispatchers<F> {
         self.admit(service, method, body).await.await
     }
 
+    /// The names of the registered services.
+    pub(crate) fn services(&self) -> impl Iterator<Item = &str> {
+        self.by_service.keys().map(String::as_str)
+    }
+
     pub(crate) fn get(&self, service: &str) -> Option<&dyn ErasedDispatcher<F>> {
         self.by_service.get(service).map(|d| &**d)
     }

@@ -5,8 +5,8 @@ use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use rpc::{
-    CallError, CarryRequest, Format, InMemoryTransport, Postcard, Server, Shutdown, TcpTransport,
-    Transport, TransportError, WireResponse,
+    CallError, Carry, CarryRequest, DirectTransport, Format, InMemoryTransport, Postcard, Server,
+    Shutdown, TcpTransport, Transport, TransportError, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
@@ -420,6 +420,7 @@ enum Op {
 #[derive(Debug, Clone, Copy, DefaultGenerator)]
 enum Via {
     InMemory,
+    Direct,
     Serve,
     ServeConnection,
 }
@@ -427,10 +428,10 @@ enum Via {
 /// Sends `ops` in order from one client, and returns the numbers sent. Each
 /// call also checks that every message sent before it, fire-and-forget ones
 /// included, was handled first.
-async fn run_in_order<T: Transport<Format = Postcard>>(
-    client: InboxClient<T>,
-    ops: &[Op],
-) -> Vec<u32> {
+async fn run_in_order<T: Transport>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32>
+where
+    u32: Carry<T::Format>,
+{
     for (i, op) in ops.iter().enumerate() {
         match *op {
             Op::FireAndForget(n) => client.push(n).fire_and_forget().await.unwrap(),
@@ -455,6 +456,11 @@ async fn check_in_order(via: Via, ops: Vec<Op>) {
                 .register(mailbox)
                 .build();
             run_in_order(InboxClient::new(transport), &ops).await
+        }
+        Via::Direct => {
+            let (transport, driver) = DirectTransport::builder().register(mailbox).build();
+            tokio::spawn(driver);
+            within(run_in_order(InboxClient::new(transport), &ops)).await
         }
         Via::Serve => {
             let addr = serve(Server::<Postcard>::new().register(mailbox)).await;

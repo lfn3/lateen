@@ -77,7 +77,8 @@ impl<T, F: Encodes<T>> Carry<F> for T {
 /// services (`#[rpc(local)]`) as well as portable ones, but no frame of it
 /// can leave the process.
 ///
-/// Use it with [`InMemoryTransport`](crate::InMemoryTransport):
+/// Use it with [`DirectTransport`](crate::DirectTransport), or in tests with
+/// [`InMemoryTransport`](crate::InMemoryTransport):
 /// `InMemoryTransport::<Direct>::builder()`.
 pub enum Direct {}
 

@@ -1,5 +1,6 @@
 use crate::{
     CallError, Dispatchers, Format, TransportError, codec,
+    local::Local,
     transport::{CarryRequest, ServiceDispatcher, Transport},
 };
 use std::sync::Arc;
@@ -13,6 +14,13 @@ use std::sync::Arc;
 /// [`Direct`](crate::Direct), values are moved rather than encoded, which
 /// also serves local services.
 ///
+/// A fire-and-forget request runs its handler before
+/// [`fire_and_forget`](Transport::fire_and_forget) returns, so a handler that
+/// sends to a service waiting on it never returns. Between services of one
+/// process, use [`DirectTransport`](crate::DirectTransport). As on a server's
+/// connection, the requests to one service are admitted one at a time, and
+/// clones share one connection. A handler's panic reaches the caller.
+///
 /// # Example
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
@@ -25,13 +33,13 @@ use std::sync::Arc;
 /// # }
 /// ```
 pub struct InMemoryTransport<F: Format> {
-    dispatchers: Arc<Dispatchers<F>>,
+    local: Arc<Local<F>>,
 }
 
 impl<F: Format> Clone for InMemoryTransport<F> {
     fn clone(&self) -> Self {
         Self {
-            dispatchers: Arc::clone(&self.dispatchers),
+            local: Arc::clone(&self.local),
         }
     }
 }
@@ -66,7 +74,7 @@ impl<F: Format> InMemoryBuilder<F> {
 impl<F: Format> From<Dispatchers<F>> for InMemoryTransport<F> {
     fn from(dispatchers: Dispatchers<F>) -> Self {
         Self {
-            dispatchers: Arc::new(dispatchers),
+            local: Arc::new(dispatchers.into()),
         }
     }
 }
@@ -81,21 +89,13 @@ impl<F: Format> Transport for InMemoryTransport<F> {
     type Format = F;
 
     async fn call<R: CarryRequest<F>>(&self, req: R) -> Result<R::Response, CallError<!>> {
-        // Answer an unknown service the way the TCP server does, so callers see
-        // `CallError::Protocol` on either transport.
-        let Some(dispatcher) = self.dispatchers.get(R::SERVICE) else {
-            return Err(CallError::Protocol(format!(
-                "unknown service: {}",
-                R::SERVICE
-            )));
-        };
         // Encoding both ways, though both ends are here, keeps tests honest
-        // about what would cross the wire. Not `Dispatchers::admit`, so a
-        // handler's panic reaches the caller.
+        // about what would cross the wire. Unguarded, so a handler's panic
+        // fails the test that made the call.
         let method = req.method_index();
         let body = codec::encode_request(req)?;
-        let wire = match dispatcher.dispatch(method, body) {
-            Ok(decoded) => decoded.admit.await.await,
+        let wire = match self.local.admit_unguarded(R::SERVICE, method, body).await {
+            Ok(reply) => reply.await,
             Err(refusal) => refusal,
         };
         codec::decode_reply::<F, R>(method, wire)
@@ -109,12 +109,8 @@ impl<F: Format> Transport for InMemoryTransport<F> {
         let body = req
             .write_request()
             .map_err(|e| TransportError::Serialization(Box::new(e)))?;
-        if let Some(Ok(decoded)) = self
-            .dispatchers
-            .get(R::SERVICE)
-            .map(|dispatcher| dispatcher.dispatch(method, body))
-        {
-            decoded.admit.await.await;
+        if let Ok(reply) = self.local.admit_unguarded(R::SERVICE, method, body).await {
+            reply.await;
         }
         Ok(())
     }

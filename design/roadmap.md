@@ -29,6 +29,8 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | A typed request and response enum per service, routed by method index | #29 |
 | A public encoded-call layer beneath `Transport` | #30 |
 | Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
+| Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
+| Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | pending |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -40,7 +42,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Per-sender order into a mailbox | Two-step dispatch, with each connection's requests admitted in order | now |
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
-| Tells that queue rather than run the receiver inline | The direct transport | stage 2a |
+| Tells that queue rather than run the receiver inline | `DirectTransport` | now |
 | Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
 | Shared-memory and network transports | iceoryx2, Aeron, `Publication`, `Subscription` | stage 3 |
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
@@ -79,6 +81,23 @@ for in-process streams (see "Group commit" in [outbox](outbox.md)).
 - It serves `#[rpc(local)]` and portable services alike, over `Direct`.
 - `InMemoryTransport::<F>` stays as the test transport that encodes and
   decodes, so tests exercise the same encoding as production.
+
+As built, `DirectTransport` shares a core with `InMemoryTransport`: their
+dispatchers, routed by service name, and a lock per service that admits its
+requests one at a time across all clones, as a server does for one
+connection. They differ in when a tell runs and what a panic does.
+`DirectTransport`:
+
+- carries each value in a `Direct` body, a `Box<dyn Any>`: one allocation and
+  a downcast each way, and no encoding. A typed path could avoid them
+  without changing the API, if profiles show the need;
+- runs a tell's handler on a driver that `build` returns, as
+  `MultiplexedTransport::with_driver` does, so core spawns nothing; a call's
+  runs on the caller's task, so dropping a call cancels it;
+- turns a panic in a dispatcher or handler into `CallError::Protocol`, as
+  TCP does, where `InMemoryTransport` lets it reach the test;
+- has no going-away signal yet: the driver completes only once every clone
+  is dropped.
 
 ### 2b. Flat and Fixed
 
