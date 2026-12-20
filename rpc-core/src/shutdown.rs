@@ -90,6 +90,9 @@ impl Shutdown {
 /// What a transport does with the requests it is running when its
 /// [`Shutdown`] is triggered. Requests that arrive later are refused with
 /// [`TransportError::ShuttingDown`](crate::TransportError::ShuttingDown).
+///
+/// Clones share one deadline maker, so one mode can serve many transports.
+#[derive(Clone)]
 pub enum InFlight {
     /// Lets them run to completion.
     Continue,
@@ -97,18 +100,30 @@ pub enum InFlight {
     Cancel,
     /// Lets them run until a deadline, then drops the rest. See
     /// [`grace`](Self::grace).
-    Grace(Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>),
+    Grace(Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>),
 }
 
 impl InFlight {
     /// Lets requests run until the future `deadline` returns completes, then
-    /// drops the rest. `deadline` is called when the shutdown is triggered,
-    /// so `|| tokio::time::sleep(grace)` gives them `grace` from then.
-    pub fn grace<D>(deadline: impl FnOnce() -> D + Send + 'static) -> Self
+    /// drops the rest. Each transport calls `deadline` when its shutdown is
+    /// triggered, so `|| tokio::time::sleep(grace)` gives them `grace` from
+    /// then.
+    pub fn grace<D>(deadline: impl Fn() -> D + Send + Sync + 'static) -> Self
     where
         D: Future<Output = ()> + Send + 'static,
     {
-        Self::Grace(Box::new(move || Box::pin(deadline())))
+        Self::Grace(Arc::new(move || Box::pin(deadline())))
+    }
+
+    /// Settles requests in flight: completes at once for
+    /// [`Cancel`](Self::Cancel), at the deadline for [`Grace`](Self::Grace),
+    /// and never for [`Continue`](Self::Continue).
+    pub(crate) fn until_cancelled(&self) -> BoxFuture<'static, ()> {
+        match self {
+            Self::Continue => Box::pin(std::future::pending()),
+            Self::Cancel => Box::pin(std::future::ready(())),
+            Self::Grace(deadline) => deadline(),
+        }
     }
 }
 

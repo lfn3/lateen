@@ -616,11 +616,15 @@ async fn still_running(driver: &mut tokio::task::JoinHandle<()>) -> bool {
         .is_err()
 }
 
-/// A grace period that ends when the returned sender sends or is dropped.
-fn grace_until() -> (oneshot::Sender<()>, InFlight) {
-    let (end, ended) = oneshot::channel::<()>();
-    let in_flight = InFlight::grace(move || async move {
-        let _ = ended.await;
+/// A grace period that ends when the returned sender sends `true` or is
+/// dropped.
+fn grace_until() -> (watch::Sender<bool>, InFlight) {
+    let (end, ended) = watch::channel(false);
+    let in_flight = InFlight::grace(move || {
+        let mut ended = ended.clone();
+        async move {
+            let _ = ended.wait_for(|&ended| ended).await;
+        }
     });
     (end, in_flight)
 }
@@ -680,7 +684,7 @@ async fn grace_drops_running_tells_at_the_deadline() {
         "dropped before the deadline"
     );
 
-    let _ = end.send(());
+    end.send_replace(true);
     within(driver).await.unwrap();
     assert_eq!(within(done.recv()).await, None);
 }

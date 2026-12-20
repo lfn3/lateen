@@ -5,8 +5,9 @@ use crate::{
     },
     server::DEFAULT_HEARTBEAT_INTERVAL,
 };
+use futures_util::future::Either;
 use rpc_core::{
-    Format, WireResponse,
+    Format, InFlight, Shutdown, WireResponse,
     error::TransportError,
     frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
     hello::Hello,
@@ -278,6 +279,7 @@ pub struct TcpTransportBuilder<F> {
     send_queue_bytes: usize,
     heartbeat_interval: Option<Duration>,
     liveness_timeout: Option<Duration>,
+    shutdown: Option<(Shutdown, InFlight)>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -287,6 +289,7 @@ impl<F> Clone for TcpTransportBuilder<F> {
             send_queue_bytes: self.send_queue_bytes,
             heartbeat_interval: self.heartbeat_interval,
             liveness_timeout: self.liveness_timeout,
+            shutdown: self.shutdown.clone(),
             format: PhantomData,
         }
     }
@@ -298,6 +301,7 @@ impl<F> fmt::Debug for TcpTransportBuilder<F> {
             .field("send_queue_bytes", &self.send_queue_bytes)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("liveness_timeout", &self.liveness_timeout)
+            .field("shutdown", &self.shutdown)
             .finish()
     }
 }
@@ -308,6 +312,7 @@ impl<F> Default for TcpTransportBuilder<F> {
             send_queue_bytes: DEFAULT_SEND_QUEUE_BYTES,
             heartbeat_interval: Some(DEFAULT_HEARTBEAT_INTERVAL),
             liveness_timeout: Some(DEFAULT_LIVENESS_TIMEOUT),
+            shutdown: None,
             format: PhantomData,
         }
     }
@@ -357,6 +362,26 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// tokio runtime with its timer enabled.
     pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.liveness_timeout = timeout;
+        self
+    }
+
+    /// Shuts the connection down when `shutdown` is triggered, whoever still
+    /// holds the transport, settling the calls waiting for replies as
+    /// `in_flight` says. Give the same `Shutdown` to a [`Server`](crate::Server)
+    /// and its clients to stop them together.
+    ///
+    /// Once it is triggered, later calls and fire-and-forget requests fail
+    /// with [`TransportError::ShuttingDown`] without being sent, and the
+    /// client closes its sending side once the requests already queued are
+    /// written. With [`InFlight::Continue`], the calls waiting get their
+    /// replies: the server answers every request it read, then closes the
+    /// connection. [`InFlight::Cancel`] drops the connection at once, failing
+    /// them with [`TransportError::ConnectionClosed`], along with requests
+    /// not yet written, and [`InFlight::Grace`] waits until its deadline
+    /// first. See
+    /// [`MultiplexedTransport::with_shutdown`](rpc_core::mux::MultiplexedTransport::with_shutdown).
+    pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
+        self.shutdown = Some((shutdown, in_flight));
         self
     }
 
@@ -437,7 +462,17 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
             source,
             timeout: self.liveness_timeout,
         };
-        let (transport, read) = MultiplexedTransport::with_driver(sink, source);
+        let (transport, read) = match self.shutdown {
+            None => {
+                let (transport, read) = MultiplexedTransport::with_driver(sink, source);
+                (transport, Either::Left(read))
+            }
+            Some((shutdown, in_flight)) => {
+                let (transport, read) =
+                    MultiplexedTransport::with_shutdown(sink, source, shutdown, in_flight);
+                (transport, Either::Right(read))
+            }
+        };
         let transport = TcpTransport(transport);
         let heartbeat = self.heartbeat_interval;
 
