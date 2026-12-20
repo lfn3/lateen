@@ -200,7 +200,8 @@ impl Contract {
         if let Some(id) = self.flushes.iter().position(|f| !f.done) {
             panic!("flush {id} never answered");
         }
-        if self.closed_at.is_some() {
+        // A failed medium can't be shut down either.
+        if self.closed_at.is_some() && !wire.failed {
             assert!(wire.ended, "close never ended the sending side");
         }
         if !wire.failed {
