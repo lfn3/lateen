@@ -12,6 +12,7 @@ use rpc_core::{
         Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
         is_heartbeat,
     },
+    hello::Hello,
     transport::{ReadRequest, ServiceDispatcher},
 };
 use std::{
@@ -182,7 +183,9 @@ impl<F: Format> Server<F> {
     /// client of this crate gives the connection up once nothing has arrived
     /// for its
     /// [liveness timeout](crate::TcpTransportBuilder::liveness_timeout),
-    /// which must be longer than this.
+    /// which must be longer than this: the server refuses a client whose
+    /// timeout isn't, with
+    /// [`Incompatible::TimeoutTooShort`](rpc_core::hello::Incompatible::TimeoutTooShort).
     pub fn heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
         self.heartbeat = interval;
         self
@@ -201,10 +204,17 @@ impl<F: Format> Server<F> {
     /// A client of this crate sends a heartbeat whenever it has sent nothing
     /// for its
     /// [heartbeat interval](crate::TcpTransportBuilder::heartbeat_interval),
-    /// so make this longer than that interval plus a round trip.
+    /// so make this longer than that interval plus a round trip. The server
+    /// refuses a client whose interval this isn't longer than, with
+    /// [`Incompatible::HeartbeatTooSlow`](rpc_core::hello::Incompatible::HeartbeatTooSlow).
     pub fn liveness_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.liveness = timeout;
         self
+    }
+
+    /// What the server says in its [hello](rpc_core::hello).
+    fn hello(&self) -> Hello {
+        Hello::of::<F>().with_liveness(self.heartbeat, self.liveness)
     }
 }
 
@@ -307,8 +317,9 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// [`TransportError::ConnectionClosed`].
     ///
     /// Fails, having read no request, if the client's
-    /// [hello](rpc_core::hello) doesn't match the server's, with
-    /// [`TransportError::Incompatible`], or can't be read.
+    /// [hello](rpc_core::hello) doesn't match the server's, or names a
+    /// heartbeat interval or liveness timeout the server's settings don't
+    /// fit, with [`TransportError::Incompatible`], or can't be read.
     ///
     /// For a TCP connection, set `TCP_NODELAY` on it first, as
     /// [`serve`](Self::serve) does.
@@ -333,7 +344,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
         };
 
         let connection = async {
-            greet::<F>(&mut reader, &mut writer).await?;
+            greet(&mut reader, &mut writer, &self.hello()).await?;
             tokio::join!(
                 read_requests(
                     reader,
@@ -606,7 +617,8 @@ async fn serve_spawning<IO, F: Format<Body = Vec<u8>>>(
     let connection = async {
         // Nothing reports a refused client here: the client hears why from
         // the server's hello.
-        if greet::<F>(&mut reader, &mut writer).await.is_err() {
+        let hello = Hello::of::<F>().with_liveness(heartbeat, liveness);
+        if greet(&mut reader, &mut writer, &hello).await.is_err() {
             return;
         }
         tokio::join!(

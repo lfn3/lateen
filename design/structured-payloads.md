@@ -265,7 +265,10 @@ order; peers can disappear mid-call.
   version, the format's name and, for formats whose bytes depend on it, the
   byte order. `Flat` and `Fixed` share a name, since their bytes are the
   same: a server has one format, but a `Fixed` client may call a `Flat`
-  server.
+  server. The hello also carries the side's heartbeat interval and liveness
+  timeout, and a connection where either side's timeout isn't longer than
+  the other's interval is refused, since its quiet spells would be taken for
+  a dead peer.
 
 ### iceoryx2
 
