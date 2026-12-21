@@ -1,5 +1,9 @@
 # lateen
 
+> [!WARNING]
+> lateen is under heavy development and is not recommended for production
+> use. Expect breaking changes to the API and the wire format.
+
 <!-- Generated from the crate docs in src/lib.rs by tests/readme.rs: edit them there. -->
 <!-- generated from src/lib.rs: start -->
 
