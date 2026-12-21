@@ -38,7 +38,7 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | #54 |
 | The peer check: a TCP client and server compare formats and byte orders on connecting | #53 |
 | `Transport<R>`: a transport is typed by the requests it sends, a tell is `Transport<Tell<R>>`, `Flush` is its own trait, and generated clients bound on `Calls<R>`. A call's reply is any `ReadReply<R>`: an `EncodedReply`, an `Owned` value, or a reply of the sender's own, and `Received` holds any of them. A sender for one service is checked at compile time, and one wrapper covers calls and tells | #83 |
-| `queue::bounded`: `DirectTransport`'s bounded queue, made public. Its places are taken before sending and freed as the receiver takes each item, and either end can close it | #PR |
+| `queue::bounded`: `DirectTransport`'s bounded queue, made public. Its places are taken before sending and freed as the receiver takes each item, and either end can close it | #95 |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
