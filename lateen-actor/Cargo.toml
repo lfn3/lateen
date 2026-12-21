@@ -1,0 +1,33 @@
+[package]
+name = "lateen-actor"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+description = "Actors on lateen: each owns its state, handles its messages one at a time, and is called through a generated client like any other service."
+repository = "https://github.com/lfn3/lateen"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tokio"]
+# `spawn`, which runs an actor on the current tokio runtime. Without it the
+# crate spawns nothing: `MailboxConfig::build` returns the actor's driver for
+# the caller to run.
+tokio = ["dep:tokio"]
+
+[dependencies]
+# Core alone: the actor layer needs neither a wire format nor TCP.
+lateen = { path = "..", version = "0.1.0", default-features = false }
+# Runtime-agnostic channels and semaphore, as lateen-core uses.
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-lock = "3"
+tokio = { version = "1", features = ["rt"], optional = true }
+
+[dev-dependencies]
+# Postcard and the TCP server, to serve a mailbox over TCP.
+lateen = { path = "..", version = "0.1.0", features = ["serde", "tcp"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full", "test-util"] }
