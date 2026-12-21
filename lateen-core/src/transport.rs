@@ -3,7 +3,7 @@ use crate::{
     dispatch::CatchUnwind,
     error::{SourceError, TransportError},
     frame::{Batch, OutputItem, RequestItem},
-    reply::Holds,
+    reply::ReadReply,
 };
 use std::{
     future::Future,
@@ -146,51 +146,142 @@ pub enum CarryError<E> {
     Format(E),
 }
 
-/// Sends RPC calls, with or without a reply.
+/// A request sent with no reply wanted, such as
+/// `Tell(KvStoreRequest::Put(..))`.
+///
+/// A [`Transport<Tell<R>>`](Transport) sends it. `Ok` means it was queued to
+/// be sent, not that it ran: the server drops one it cannot route. Sending
+/// waits while the transport's send queue is full.
+pub struct Tell<R>(pub R);
+
+/// The names of what a request calls, for a wrapper that is generic over the
+/// request: implemented for every [`ServiceRequest`] and every [`Tell`].
+pub trait Request {
+    /// The service's name on the wire.
+    fn service_name(&self) -> &'static str;
+
+    /// The name of the method this request calls.
+    fn method_name(&self) -> &'static str;
+
+    /// Whether this is a [`Tell`], which gets no reply.
+    fn is_tell(&self) -> bool;
+}
+
+impl<R: ServiceRequest> Request for R {
+    fn service_name(&self) -> &'static str {
+        R::SERVICE
+    }
+
+    fn method_name(&self) -> &'static str {
+        self.method()
+    }
+
+    fn is_tell(&self) -> bool {
+        false
+    }
+}
+
+// Disjoint from the impl above: core never makes `Tell<_>` a
+// `ServiceRequest`, and the orphan rule stops every other crate from doing so.
+impl<R: ServiceRequest> Request for Tell<R> {
+    fn service_name(&self) -> &'static str {
+        R::SERVICE
+    }
+
+    fn method_name(&self) -> &'static str {
+        self.0.method()
+    }
+
+    fn is_tell(&self) -> bool {
+        true
+    }
+}
+
+/// Sends requests of type `R`: [`ServiceRequest`]s, which get a reply, and
+/// [`Tell`]s, which don't.
+///
+/// A transport implements this for every request its format carries. A
+/// sender for one service, such as a reference to one actor, implements it
+/// for that service's requests only, so a client for another service can't
+/// be built on it. A generated client takes any `T` that [`Calls`] its
+/// service.
 ///
 /// Implementations are responsible for framing, routing, and (for TCP)
-/// multiplexing concurrent in-flight requests.
-pub trait Transport: Clone + Send + Sync + 'static {
-    /// How this transport writes messages. A service runs over it if its
-    /// requests [`CarryRequest`] this format.
-    type Format: Format;
+/// multiplexing concurrent in-flight requests. The `rpc` crate docs'
+/// "Wrapping a transport" section shows a wrapper written once for every
+/// request.
+pub trait Transport<R>: Clone + Send + Sync + 'static {
+    /// What a request gets back: for a [`ServiceRequest`], the reply, which
+    /// [`ReadReply`] reads as `R`'s response, such as an
+    /// [`EncodedReply`] that holds its body; `()` for a [`Tell`].
+    type Response;
 
-    /// What holds a reply while it is read: the frame's body,
-    /// [`Body<Self::Format>`], or a buffer the transport lends.
-    type Held: Holds<Self::Format>;
+    /// Why a request failed: [`CallError<!>`] for a [`ServiceRequest`], which
+    /// is never `CallError::Service` since a handler's own error is part of
+    /// the reply, or [`TransportError`] for a [`Tell`].
+    type Error;
 
-    /// Sends `req` to its service and waits for the reply, which it returns
-    /// still encoded: [`read`](EncodedReply::read) it as `R`'s response.
-    ///
-    /// The error is never `CallError::Service`: a handler's own error is part
-    /// of the reply.
-    fn call<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> impl Future<Output = Result<EncodedReply<Self::Format, Self::Held>, CallError<!>>> + Send;
+    /// Sends `req` and waits for its reply; a [`Tell`] waits only until it
+    /// is queued.
+    fn call(&self, req: R) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send;
+}
 
-    /// Sends `req` as a fire-and-forget request, which gets no reply. `Ok`
-    /// means it was queued to be sent, not that it ran: the server drops one
-    /// it cannot route. Waits while the transport's send queue is full.
-    fn fire_and_forget<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> impl Future<Output = Result<(), TransportError>> + Send;
-
+/// Waits for requests already queued to be sent.
+pub trait Flush: Clone + Send + Sync + 'static {
     /// Waits until every request queued before it has been sent, failing if
     /// the connection failed or was dropped before they all were. A wrapping
     /// transport must forward this.
-    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send + '_;
+    fn flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
+}
 
+/// Everything a generated client needs from its transport to call service
+/// `R`: its requests, their [`Tell`]s, and [`Flush`].
+///
+/// Implemented for every type that has all three, so it is never implemented
+/// by hand. Name it in a bound to take any sender for one service:
+///
+/// ```rust
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
+/// use lateen_core::{CallError, Calls, ReadReply, Transport};
+///
+/// async fn greet<T: Calls<GreeterRequest>>(transport: &T) -> Result<String, CallError<!>> {
+///     let mut reply = transport.call(GreeterRequest::Greet("ferris".into())).await?;
+///     let GreeterResponse::Greet(greeting) = reply.read()?;
+///     Ok(greeting)
+/// }
+/// # fn main() {}
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot send `{R}` requests",
+    label = "not a transport for this service",
+    note = "a transport for `{R}` implements `Transport<{R}>`, `Transport<Tell<{R}>>` and `Flush`; a wrapper must forward all three"
+)]
+pub trait Calls<R: ServiceRequest>:
+    Transport<R, Response: ReadReply<R>, Error = CallError<!>>
+    + Transport<Tell<R>, Response = (), Error = TransportError>
+    + Flush
+{
+}
+
+impl<T, R: ServiceRequest> Calls<R> for T where
+    T: Transport<R, Response: ReadReply<R>, Error = CallError<!>>
+        + Transport<Tell<R>, Response = (), Error = TransportError>
+        + Flush
+{
+}
+
+/// Methods for every transport.
+// An extension trait: as a method of `Transport<R>`, a call on a transport
+// for many services couldn't tell which `R` it meant.
+pub trait TransportExt: Flush {
     /// This transport, with every request through it stopped when `shutdown`
     /// is triggered (see [`CancelOn`]).
-    fn cancel_on(self, shutdown: Shutdown) -> CancelOn<Self>
-    where
-        Self: Sized,
-    {
+    fn cancel_on(self, shutdown: Shutdown) -> CancelOn<Self> {
         CancelOn::new(self, shutdown)
     }
 }
+
+impl<T: Flush> TransportExt for T {}
 
 /// The body of a frame in format `F`: one encoded value.
 pub type Body<F> = <F as Format>::Body;
@@ -198,12 +289,14 @@ pub type Body<F> = <F as Format>::Body;
 /// Sends requests already encoded, each to a named service and method, with
 /// replies still encoded.
 ///
-/// Every `EncodedTransport` is a [`Transport`]: it encodes each request's
-/// argument with [`codec::encode_request`] and sends it with
+/// Every `EncodedTransport` is a [`Transport`] for each request its format
+/// carries, and for that request's [`Tell`], and is [`Flush`]: it encodes
+/// each request's argument with [`codec::encode_request`] and sends it with
 /// [`call_encoded`](Self::call_encoded) or
 /// [`fire_and_forget_encoded`](Self::fire_and_forget_encoded), returning a
-/// call's reply as an [`EncodedReply`] that holds its body. Implement this, rather than
-/// `Transport`, to wrap a transport whose requests go over the wire, such as
+/// call's reply as an [`EncodedReply`] that holds its body. Implement this,
+/// rather than `Transport`, to wrap a transport whose requests go over the
+/// wire, such as
 /// [`MultiplexedTransport`](crate::MultiplexedTransport): a wrapper can then
 /// send the same body more than once, which it cannot do with a request it
 /// was given by value.
@@ -220,7 +313,7 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
     type Format: Format;
 
     /// Sends `body` to method `method` of `service` and waits for its reply,
-    /// as [`Transport::call`] does.
+    /// as [`Transport::call`] does for a request.
     fn call_encoded(
         &self,
         service: &str,
@@ -229,7 +322,7 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<WireResponse<Body<Self::Format>>, TransportError>> + Send;
 
     /// Sends `body` to method `method` of `service` as a fire-and-forget
-    /// request, as [`Transport::fire_and_forget`] does.
+    /// request, as [`Transport::call`] does for a [`Tell`].
     fn fire_and_forget_encoded(
         &self,
         service: &str,
@@ -238,33 +331,35 @@ pub trait EncodedTransport: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Waits until every request queued before it has been sent, as
-    /// [`Transport::flush`] does. A wrapping transport must forward this.
+    /// [`Flush::flush`] does. A wrapping transport must forward this.
     fn flush_encoded(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
 }
 
-impl<T: EncodedTransport> Transport for T {
-    type Format = T::Format;
-    type Held = Body<T::Format>;
+impl<T: EncodedTransport, R: CarryRequest<T::Format>> Transport<R> for T {
+    type Response = EncodedReply<T::Format>;
+    type Error = CallError<!>;
 
-    async fn call<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> Result<EncodedReply<T::Format>, CallError<!>> {
+    async fn call(&self, req: R) -> Result<EncodedReply<T::Format>, CallError<!>> {
         let method = req.method_index();
         let body = codec::encode_request(req)?;
         let wire = self.call_encoded(R::SERVICE, method, body).await?;
         EncodedReply::from_wire(method, wire)
     }
+}
 
-    async fn fire_and_forget<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> Result<(), TransportError> {
+// Disjoint from the impl above, as `Tell<_>` is never a `CarryRequest`.
+impl<T: EncodedTransport, R: CarryRequest<T::Format>> Transport<Tell<R>> for T {
+    type Response = ();
+    type Error = TransportError;
+
+    async fn call(&self, Tell(req): Tell<R>) -> Result<(), TransportError> {
         let method = req.method_index();
         let body = codec::encode_request(req)?;
         self.fire_and_forget_encoded(R::SERVICE, method, body).await
     }
+}
 
+impl<T: EncodedTransport> Flush for T {
     async fn flush(&self) -> Result<(), TransportError> {
         self.flush_encoded().await
     }

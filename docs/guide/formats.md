@@ -22,8 +22,8 @@ types, and the compiler checks that it does when you call a method.
 A type is carried by format `F` if it implements `Carry<F>`, or
 `CarryFrom<'a, F>` if it borrows from the message for `'a`; both follow
 from the format implementing `Encodes<'a, T>`. Code generic over the
-transport names the format it needs, as in
-`T: Transport<Format = Postcard>`.
+transport names the service it calls, as in `T: Calls<KvStoreRequest>`, and
+leaves the format to the transport.
 
 `Flat` writes each message as one block of bytes: its fixed-size fields,
 then its strings and lists. `Fixed` carries only messages with no
@@ -161,10 +161,13 @@ async fn main() {
 ```
 
 A `Result<Order<'_>, E>` reads the same way, with `in_place` returning the
-error; the error itself is owned. Any call can be read in place, and over
-`DirectTransport` the `Received` holds the moved result. `Flat` lends
-strings and lists of fixed-size items from the reply; a list whose items
-borrow, such as `&[&str]`, or a reply whose bytes arrive misaligned, is
-read into memory the `Received` owns. `Postcard` lends what serde borrows.
+error; the error itself is owned. Any call can be read in place: the
+`Received` holds whatever reply the transport returned, anything that
+implements `ReadReply`. Over `DirectTransport` that is the moved result,
+and a sender that returns its response as a value returns an `Owned`.
+`Flat` lends strings and lists of fixed-size items from the reply; a list
+whose items borrow, such as `&[&str]`, or a reply whose bytes arrive
+misaligned, is read into memory the `Received` owns. `Postcard` lends what
+serde borrows.
 
 <!-- generated from src/guide/formats.rs: end -->

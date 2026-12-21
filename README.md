@@ -249,12 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 To pick the transport at the call site, write your code against the
-`Transport` trait, naming the format your messages use:
+`Calls` trait, naming the service it calls:
 
 ```rust
-use lateen::{Postcard, Transport};
+use lateen::Calls;
 
-async fn copy_key<T: Transport<Format = Postcard>>(
+async fn copy_key<T: Calls<KvStoreRequest>>(
     client: &KvStoreClient<T>,
     from: &str,
     to: &str,

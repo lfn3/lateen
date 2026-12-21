@@ -230,23 +230,27 @@ As built, for borrowed replies:
   borrow the handler and its request. `CarryRequest::read_reply<'r>` reads
   from `F::Incoming<'r>`. Its `where Self: 'r` makes `'r` early-bound, which
   impls must repeat to match it.
-- `Transport::call` returns the reply still encoded: an
-  `EncodedReply<F, Held>`, with protocol errors and shutting-down already
-  mapped to `CallError`. `Transport::Held: Holds<F>` is what holds the
-  reply's bytes. It is `Body<F>` for every transport so far, and a
-  transport that lends its own buffers (an iceoryx2 sample, an Aeron claim)
-  can name its loan instead. Each format implements `Holds` for its own
-  body: a blanket impl over the `F::Body` projection would overlap every
-  transport's own, to coherence. `EncodedReply::read` lets hand-written
-  clients read the response enum borrowed from it.
+- A transport that encodes returns the reply still encoded: an
+  `EncodedReply<F, H>`, with protocol errors and shutting-down already
+  mapped to `CallError`. `H: Holds<F>` is what holds the reply's bytes. It
+  is `Body<F>` for every transport so far, and a transport that lends its
+  own buffers (an iceoryx2 sample, an Aeron claim) can name its loan
+  instead. Each format implements `Holds` for its own body: a blanket impl
+  over the `F::Body` projection would overlap every transport's own, to
+  coherence. `EncodedReply::read` lets hand-written clients read the
+  response enum borrowed from it. (`Transport::Held` and `Transport::Format`
+  are gone; see "As built, for sending" below.)
 - `#[rpc]` generates a marker type per method, in `xxx_methods`,
   implementing `Method` (its request, `Ok<'r>`, `Err`, and how to pick its
   result out of the response enum) and, for an owned result, `OwnedReply`.
-  `Call<'a, T, R, M>` names it. Awaiting a `Call` needs `M: OwnedReply` and
-  copies the result out as before. `call.in_place().await` returns a
-  `Received<M, F, Held>` for any method.
-- `Received` is self-referential: it holds the reply and its scratch on the
-  heap, through a raw pointer rather than a `Box` so moving the guard
+  `Method::Request<'x>` is the request whose arguments borrow for `'x`, so a
+  call that borrows its arguments reads its reply as its own request's.
+  `Call<'a, T, M>` names it, the arguments borrowing for as long as the
+  client. Awaiting a `Call` needs `M: OwnedReply` and copies the result out
+  as before. `call.in_place().await` returns a `Received<M, H>` for any
+  method, `H` being whatever reply the transport returned.
+- `Received` is self-referential: it holds the reply (for an
+  `EncodedReply`, its body and scratch) on the heap, through a raw pointer rather than a `Box` so moving the guard
   doesn't reassert uniqueness over what the view borrows, and the view
   read from them with its lifetime erased to `'static`. `get` lends the view
   for the borrow of the guard, through the marker's `shorten`, generated as
@@ -256,6 +260,39 @@ As built, for borrowed replies:
   Stacked and Tree Borrows, in CI.
 - A service error is read owned and returned by `in_place`, so `get` can't
   fail. Over `Direct` the guard holds the moved value.
+
+As built, for sending:
+
+- `Transport` is generic over the request it sends: `Transport<R>`, with a
+  `Response` and an `Error` for each request type. A transport implements it
+  for every request its format carries (`R: CarryRequest<F>`). A
+  fire-and-forget request is `Transport<Tell<R>>`, and `flush` is its own
+  trait, `Flush`. `EncodedTransport` keeps its format and reaches
+  `Transport<R>` through blanket impls.
+- A call's `Response` is its reply as the sender returns it, anything that
+  implements `ReadReply<R>`, which lends `R`'s response. A transport that
+  encodes returns an `EncodedReply`. A sender that moves values can return
+  an `Owned<V>`, the response itself, for a service whose results borrow
+  nothing (`OwnedResponse`, which `#[rpc]` generates for such a service), so
+  nothing is encoded or boxed. A sender can also return a reply of its own,
+  such as one that keeps shared data alive and lends a result borrowed from
+  it. `Received` holds any of them.
+- Generated clients bound on `Calls<XxxRequest>`, which stands for
+  `Transport<R>` with a reply that reads as `R`'s, `Transport<Tell<R>>` and
+  `Flush`, rather than on what the format carries. A service whose
+  arguments borrow bounds on `for<'__rpc> Calls<XxxRequest<'__rpc>>`.
+- So a sender for one service, such as an actor reference, implements
+  `Transport<S>` for that service alone, and a client for another service
+  does not compile (A1 in the [roadmap](roadmap.md)).
+- A wrapper is written once for every request, calls and tells alike:
+  `impl<T: Transport<R>, R> Transport<R> for W<T>`, passing the reply
+  through. One that changes replies maps `T::Response` with a trait of its
+  own, implemented for the replies it changes and for a tell's `()`: a
+  downstream crate can't write disjoint impls for `R` and `Tell<R>`. One
+  that resends a body stays at the encoded layer, underneath.
+- Generic code that names a format's body (`F: Format<Body = Vec<u8>>`) and
+  calls through a client must also bound `Vec<u8>: Holds<F>`: the bound on
+  `Format::Body` is lost once the body is named.
 
 ### Crate layout
 
@@ -274,8 +311,8 @@ As built, for borrowed replies:
 Messages: `Flat`, `Fixed` or serde, with a maximum size per service declared
 up front.
 Handlers: see the request in place, and may hold it across `.await`.
-Operations: `call`, `fire_and_forget`, `flush`, the going-away signal, and
-lending a buffer to fill.
+Operations: calls, fire-and-forget `Tell`s, `flush`, the going-away signal,
+and lending a buffer to fill.
 Guarantees: a call gets one reply or fails with `Transport`; fire-and-forget
 may be lost; requests to one service on one connection are admitted in
 order; peers can disappear mid-call.
@@ -361,8 +398,10 @@ Not in scope yet, but the design keeps room for it: several async handlers run
 concurrently, and each one's downstream messages are released only once it
 completes.
 
-- An `Outbox<T: Transport>` wrapper queues fire-and-forget sends and passes
-  calls straight through (a handler awaiting a reply can't wait for itself).
+- An `Outbox<T>` wrapper queues fire-and-forget sends and passes calls
+  straight through (a handler awaiting a reply can't wait for itself). With
+  `Transport<R>` it maps requests as `Probe` in `tests/received_test.rs` maps
+  replies: one impl, for any `R`, whose tells queue and whose calls forward.
 - It holds typed values and encodes them on release: holding an Aeron claim
   would stall the publication for everyone. Borrowed messages must be encoded
   when queued, or the outbox requires `'static` ones.

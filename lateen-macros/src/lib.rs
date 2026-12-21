@@ -17,7 +17,8 @@ use syn::{
 /// The macro also generates:
 /// - `XxxRequest` — an enum with one variant per method, holding its argument
 /// - `XxxResponse` — an enum with one variant per method, holding its reply
-/// - `XxxClient<T: Transport>` — call service methods over any transport
+/// - `XxxClient<T>` — call service methods over any `T` that is
+///   `lateen::Calls<XxxRequest>`: a transport, or a sender for this service alone
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
 ///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
 /// - `xxx_methods` — a module with one type per method, named after its
@@ -432,19 +433,20 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
     let req_params = borrows.then(|| quote! { <#lt> });
     // The response enum's lifetime, if any result borrows.
     let resp_params = reply_borrows.then(|| quote! { <#rlt> });
-    // The request type with no borrowed arguments, for reading replies.
-    let request_static = match borrows {
-        true => quote! { #request_ident<'static> },
+    // The request type, its arguments borrowing for `'__rpc` if any do: a
+    // method's `Method::Request<'__rpc>`.
+    let request_lt = match borrows {
+        true => quote! { #request_ident<#lt> },
         false => quote! { #request_ident },
     };
     let methods_mod = format_ident!("{}_methods", snake_case(&trait_ident.to_string()));
 
     let client_methods = methods
         .iter()
-        .map(|m| gen_client_method(m, &names, borrows, &methods_mod));
+        .map(|m| gen_client_method(m, &names, &methods_mod));
     let method_impls = methods
         .iter()
-        .map(|m| gen_method_impl(m, &names, &request_static, &methods_mod));
+        .map(|m| gen_method_impl(m, &names, &request_lt, &methods_mod));
     let markers = methods.iter().map(|m| {
         let variant = &m.variant;
         let doc = format!(
@@ -553,19 +555,38 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             }
         }
     };
-    let client_impl_header = match kind {
-        Kind::Portable => {
-            let bounds = carried(&quote! { <T as ::lateen::Transport>::Format });
-            quote! {
-                impl<T: ::lateen::Transport> #client_ident<T>
+    // Which formats carry the service, and what holds its replies, are the
+    // sender's business, so one bound serves portable and local services
+    // alike. A borrowing method's request may borrow for any lifetime.
+    let calls = match borrows {
+        true => quote! { for<#lt> ::lateen::Calls<#request_ident<#lt>> },
+        false => quote! { ::lateen::Calls<#request_ident> },
+    };
+    let client_impl_header = quote! {
+        impl<T> #client_ident<T>
+        where
+            T: #calls,
+    };
+    // A service whose results borrow nothing can hand its response over as a
+    // value, as a sender that moves values does.
+    let owned_response = (!reply_borrows).then(|| {
+        quote! {
+            impl #req_params ::lateen::OwnedResponse for #request_ident #req_params {
+                type Owned = #response_ident;
+
+                fn own(response: #response_ident) -> #response_ident {
+                    response
+                }
+
+                fn lend<#rlt>(owned: #response_ident) -> #response_ident
                 where
-                    #(#bounds,)*
+                    Self: #rlt,
+                {
+                    owned
+                }
             }
         }
-        Kind::Local => quote! {
-            impl<T: ::lateen::Transport<Format = ::lateen::Direct>> #client_ident<T>
-        },
-    };
+    });
 
     Ok(quote! {
         // Methods are sent by their index, so their order is part of the
@@ -594,6 +615,8 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
 
         #carry_impl
 
+        #owned_response
+
         #[doc = #methods_doc]
         #vis mod #methods_mod {
             #(#markers)*
@@ -609,12 +632,13 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             #(#handler_items)*
         }
 
-        // Generated client — wraps any Transport and exposes typed methods.
-        #vis struct #client_ident<T: ::lateen::Transport> {
+        // Generated client — wraps any transport for this service and exposes
+        // typed methods.
+        #vis struct #client_ident<T> {
             transport: T,
         }
 
-        impl<T: ::lateen::Transport> Clone for #client_ident<T> {
+        impl<T: ::std::clone::Clone> ::std::clone::Clone for #client_ident<T> {
             fn clone(&self) -> Self {
                 Self { transport: self.transport.clone() }
             }
@@ -799,25 +823,18 @@ struct Names<'a> {
     response: &'a Ident,
 }
 
-/// A client method. `enum_borrows` says whether the request enum has a
-/// lifetime, because some method's argument borrows.
-fn gen_client_method(
-    m: &MethodInfo<'_>,
-    names: &Names<'_>,
-    enum_borrows: bool,
-    methods_mod: &Ident,
-) -> TokenStream2 {
+/// A client method.
+fn gen_client_method(m: &MethodInfo<'_>, names: &Names<'_>, methods_mod: &Ident) -> TokenStream2 {
     let method_ident = &m.func.sig.ident;
     let variant = &m.variant;
     let request = names.request;
     let lt = borrow::lifetime();
 
-    // A borrowed argument is held for as long as the call, so the method is
-    // generic over its lifetime. Another method's request holds owned data.
-    let (generics, request_ty) = match (m.borrows, enum_borrows) {
-        (true, _) => (quote! { <#lt> }, quote! { #request<#lt> }),
-        (false, true) => (quote! {}, quote! { #request<'static> }),
-        (false, false) => (quote! {}, quote! { #request }),
+    // A borrowed argument is held for as long as the call, which borrows the
+    // client for as long. Another method's request holds owned data.
+    let (generics, receiver, call_lt) = match m.borrows {
+        true => (quote! { <#lt> }, quote! { &#lt self }, quote! { #lt }),
+        false => (quote! {}, quote! { &self }, quote! { '_ }),
     };
     let (param, req) = match &m.req_enum_type {
         Some(req_ty) => (quote! { req: #req_ty }, quote! { #request::#variant(req) }),
@@ -826,9 +843,9 @@ fn gen_client_method(
 
     quote! {
         pub fn #method_ident #generics(
-            &self,
+            #receiver,
             #param
-        ) -> ::lateen::Call<'_, T, #request_ty, #methods_mod::#variant> {
+        ) -> ::lateen::Call<#call_lt, T, #methods_mod::#variant> {
             ::lateen::Call::new(&self.transport, #req)
         }
     }
@@ -839,11 +856,12 @@ fn gen_client_method(
 fn gen_method_impl(
     m: &MethodInfo<'_>,
     names: &Names<'_>,
-    request_static: &TokenStream2,
+    request_lt: &TokenStream2,
     methods_mod: &Ident,
 ) -> TokenStream2 {
     let variant = &m.variant;
     let response = names.response;
+    let lt = borrow::lifetime();
     let rlt = borrow::reply_lifetime();
     let ok_ty = m.returns.ok_type();
     let err_ty = m.returns.err_type();
@@ -874,12 +892,12 @@ fn gen_method_impl(
 
     quote! {
         impl ::lateen::Method for #methods_mod::#variant {
-            type Request = #request_static;
+            type Request<#lt> = #request_lt;
             type Ok<#rlt> = #ok_ty;
             type Err = #err_ty;
 
-            fn reply<#rlt>(
-                response: ::lateen::Response<#rlt, Self::Request>,
+            fn reply<#rlt, #lt>(
+                response: ::lateen::Response<#rlt, Self::Request<#lt>>,
             ) -> ::std::result::Result<Self::Ok<#rlt>, ::lateen::CallError<Self::Err>>
             where
                 Self: #rlt,

@@ -6,39 +6,34 @@
 Adding behaviour to a transport, such as logging or retries, and carrying
 calls over channels other than TCP.
 
-`Transport` has three methods, `call`, `fire_and_forget` and `flush`, so adding
+A transport is a `Transport<R>` for each request `R` it sends, and for
+each request's `Tell<R>`, and it implements `Flush`. A client takes any
+transport with all three for its service (see `Calls`). So adding
 cross-cutting behaviour such as logging or timing is a matter of wrapping
-another transport:
+another transport, once for every kind of request:
 
 ```rust
-use lateen::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
+use lateen::{Flush, Request, Transport, TransportError};
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Timed<T>(pub T);
 
-impl<T: Transport> Transport for Timed<T> {
-    type Format = T::Format;
-    type Held = T::Held;
+// Covers calls and `Tell`s alike, to any service `T` sends.
+impl<T: Transport<R>, R: Request + Send> Transport<R> for Timed<T> {
+    type Response = T::Response;
+    type Error = T::Error;
 
-    async fn call<R>(&self, req: R) -> Result<EncodedReply<T::Format, T::Held>, CallError<!>>
-    where
-        R: CarryRequest<Self::Format>,
-    {
-        let method = req.method();
+    async fn call(&self, req: R) -> Result<T::Response, T::Error> {
+        let name = format!("{}.{}", req.service_name(), req.method_name());
         let start = Instant::now();
         let result = self.0.call(req).await;
-        println!("{}.{method} took {:?}", R::SERVICE, start.elapsed());
+        println!("{name} took {:?}", start.elapsed());
         result
     }
+}
 
-    async fn fire_and_forget<R>(&self, req: R) -> Result<(), TransportError>
-    where
-        R: CarryRequest<Self::Format>,
-    {
-        self.0.fire_and_forget(req).await
-    }
-
+impl<T: Flush> Flush for Timed<T> {
     async fn flush(&self) -> Result<(), TransportError> {
         self.0.flush().await
     }
@@ -47,17 +42,21 @@ impl<T: Transport> Transport for Timed<T> {
 // let client = KvStoreClient::new(Timed(TcpTransport::<Postcard>::connect(addr).await?));
 ```
 
-A call's reply comes back still encoded, as an `EncodedReply` holding it in
-the transport's `Held` (for most transports, the frame's body), and the
-client method reads it; a wrapper passes it through.
+A call's response is its reply as the transport returns it, which the
+client reads: for most transports an `EncodedReply` holding the frame's
+body. A wrapper like `Timed` passes it through. A wrapper can also
+implement `Transport<R>` for one service's requests alone, to cache its
+replies, say.
 
 `Transport` takes each request by value, so a wrapper like this can send it
 only once. To send a request more than once, wrap an `EncodedTransport`
 instead: it takes the service name, the method's index and its argument
 already encoded in the transport's format, and returns a call's reply still
-encoded. Every `EncodedTransport` is a `Transport` too. `TcpTransport` and
-`MultiplexedTransport` are encoded transports; `InMemoryTransport`
-implements only `Transport`.
+encoded. Every `EncodedTransport` is a `Transport` for each request its
+format carries, so wrappers like `Timed` go around it: `Timed<Retry<..>>`.
+A wrapper can't be both, so encoded wrappers go innermost. `TcpTransport`
+and `MultiplexedTransport` are encoded transports; `InMemoryTransport` and
+`DirectTransport` implement only `Transport`.
 
 This wrapper retries calls that did not run because the server was
 shutting down. A call that failed any other way may have run, so it is not

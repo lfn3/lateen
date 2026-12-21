@@ -5,8 +5,8 @@ use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
 use lateen::{
-    CallError, Carry, CarryRequest, DirectTransport, Format, InFlight, InMemoryTransport, Postcard,
-    Server, Shutdown, TcpTransport, Transport, TransportError, WireResponse,
+    CallError, Calls, CarryRequest, DirectTransport, Flush, Format, InFlight, InMemoryTransport,
+    Postcard, Server, Shutdown, TcpTransport, Tell, Transport, TransportError, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
@@ -208,7 +208,7 @@ async fn gets_no_response_over_tcp() {
 async fn unroutable_is_dropped_in_memory() {
     let transport = InMemoryTransport::<Postcard>::builder().build();
     transport
-        .fire_and_forget(NotesRequest::Note("lost".into()))
+        .call(Tell(NotesRequest::Note("lost".into())))
         .await
         .unwrap();
 }
@@ -440,10 +440,7 @@ enum Via {
 /// Sends `ops` in order from one client, and returns the numbers sent. Each
 /// call also checks that every message sent before it, fire-and-forget ones
 /// included, was handled first.
-async fn run_in_order<T: Transport>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32>
-where
-    u32: Carry<T::Format>,
-{
+async fn run_in_order<T: Calls<InboxRequest>>(client: InboxClient<T>, ops: &[Op]) -> Vec<u32> {
     for (i, op) in ops.iter().enumerate() {
         match *op {
             Op::FireAndForget(n) => client.push(n).fire_and_forget().await.unwrap(),

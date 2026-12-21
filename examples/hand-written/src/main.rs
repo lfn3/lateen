@@ -19,9 +19,9 @@
 //! `cargo run -p example-hand-written`.
 
 use lateen::{
-    BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
-    ReadRequest, ReadRequestError, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport,
-    Transport,
+    BoxFuture, CallError, Calls, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
+    ReadReply, ReadRequest, ReadRequestError, Reply, Server, ServiceDispatcher, ServiceRequest,
+    TcpTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -188,15 +188,14 @@ impl ServiceDispatcher for CounterDispatcher {
 
 // ---- Client side -----------------------------------------------------------
 
+/// A client over any `T` that can send the counter's requests: a transport,
+/// or a sender for this service alone.
 #[derive(Clone)]
-pub struct CounterClient<T: Transport> {
+pub struct CounterClient<T> {
     transport: T,
 }
 
-impl<T: Transport> CounterClient<T>
-where
-    CounterRequest: CarryRequest<T::Format>,
-{
+impl<T: Calls<CounterRequest>> CounterClient<T> {
     pub fn new(transport: T) -> Self {
         Self { transport }
     }
@@ -211,8 +210,9 @@ where
             .call(CounterRequest::Add(amount))
             .await
             .map_err(CallError::widen)?;
-        // The reply arrives still encoded, and is read as the response enum.
-        match reply.read::<CounterRequest>().map_err(CallError::widen)? {
+        // The reply may arrive still encoded; reading it gives the response
+        // enum.
+        match reply.read().map_err(CallError::widen)? {
             CounterResponse::Add(reply) => reply.map_err(CallError::Service),
             _ => Err(CallError::Protocol("not the reply to `add`".into())),
         }
@@ -221,7 +221,7 @@ where
     /// A method that cannot fail and takes no argument.
     pub async fn total(&self) -> Result<u64, CallError<!>> {
         let mut reply = self.transport.call(CounterRequest::Total).await?;
-        match reply.read::<CounterRequest>()? {
+        match reply.read()? {
             CounterResponse::Total(total) => Ok(total),
             _ => Err(CallError::Protocol("not the reply to `total`".into())),
         }

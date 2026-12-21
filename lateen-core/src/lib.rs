@@ -38,11 +38,12 @@ pub use hello::FormatId;
 pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use received::Received;
-pub use reply::{EncodedReply, Holds, Method, OwnedReply};
+pub use reply::{EncodedReply, Holds, Method, Owned, OwnedReply, OwnedResponse, ReadReply};
 pub use shutdown::{InFlight, Shutdown};
 pub use transport::{
-    Body, CarryError, CarryRequest, EncodedTransport, ReadRequest, ReadRequestError, Reply,
-    Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Transport,
+    Body, Calls, CarryError, CarryRequest, EncodedTransport, Flush, ReadRequest, ReadRequestError,
+    Reply, Request, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Tell,
+    Transport, TransportExt,
 };
 
 /// Owned boxed future, returned by [`ServiceDispatcher::dispatch`].

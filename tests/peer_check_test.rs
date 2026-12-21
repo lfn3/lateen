@@ -2,7 +2,7 @@
 //! in the same byte order, and a refused client has none of its requests run.
 
 use lateen::{
-    CallError, Carry, CarryRequest, Fixed, Flat, Format, Postcard, ReadRequest, Server,
+    CallError, Carry, CarryRequest, Fixed, Flat, Format, Holds, Postcard, ReadRequest, Server,
     ServiceRequest, TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
@@ -75,6 +75,8 @@ where
     for<'a> CounterRequest: ReadRequest<'a, S>,
     (): Carry<C>,
     u32: Carry<C>,
+    // Implied by `Format::Body`, but lost once `Body` is named.
+    Vec<u8>: Holds<C>,
 {
     let count = Count::default();
     let (listener, server) = serve_one::<S>(&count).await;

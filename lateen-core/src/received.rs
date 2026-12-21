@@ -2,25 +2,28 @@
 //!
 //! # Soundness
 //!
-//! A `Received` owns a reply's body and scratch memory, and the result read
-//! from them, whose type may borrow them (`Order<'r>`). Rust has no type for
-//! a value that borrows from its own owner, so the result is stored with its
-//! lifetime erased to `'static`. That lie is safe because:
+//! A `Received` owns a reply, such as an [`EncodedReply`](crate::EncodedReply)
+//! with its body and scratch memory, and the result read from it, whose type
+//! may borrow it (`Order<'r>`). Rust has no type for a value that borrows
+//! from its own owner, so the result is stored with its lifetime erased to
+//! `'static`. That lie is safe because:
 //!
-//! 1. **What the result borrows outlives it.** The body and scratch are moved
-//!    into one heap allocation, the cart, before the result is read. The cart
-//!    is freed only when the `Received` drops, after the result.
+//! 1. **What the result borrows outlives it.** The reply is moved into a heap
+//!    allocation, the cart, before the result is read. The cart is freed only
+//!    when the `Received` drops, after the result.
 //! 2. **Moving the `Received` doesn't invalidate the result.** The cart is a
 //!    raw pointer, not a `Box`: moving a `Box` asserts it is unique, which
-//!    the result's borrows would contradict. Whatever the body is, the result
-//!    borrows memory inside the cart or memory the body owns, and neither
+//!    the result's borrows would contradict. Whatever the reply is, the result
+//!    borrows memory inside the cart or memory the reply owns, and neither
 //!    moves with the `Received`.
 //! 3. **Nothing else touches the cart while the result lives.** It is read
 //!    through `&mut` once, to read the result, and then only freed. A
-//!    `Received` lends no `&` or `&mut` to the body, the scratch or the
-//!    result.
+//!    `Received` lends no `&` or `&mut` to the reply or the result.
 //! 4. **No code sees the erased lifetime.** The result is read at a real,
-//!    local lifetime, and erased after. It is then reached only through
+//!    local lifetime, and erased after. [`ReadReply::read`] and
+//!    [`Method::reply`] are safe to implement, and their signatures keep the
+//!    result from borrowing anything but the reply: `Method` is `'static`,
+//!    so its result can name no lifetime but the reply's. It is then reached only through
 //!    [`Method::shorten`] and its own `Drop`, both generic over its lifetime:
 //!    a `Drop` impl can't be specialised for `'static`. `shorten` is safe to
 //!    implement, and any safe implementation is sound: one that returns its
@@ -36,8 +39,8 @@
 #![allow(unsafe_code)]
 
 use crate::{
-    Body, CallError, CarryRequest, EncodedReply, Format,
-    reply::{Holds, Method},
+    CallError,
+    reply::{Method, ReadReply},
 };
 use std::{fmt, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
 
@@ -55,34 +58,28 @@ use std::{fmt, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
 /// println!("{}", order.get().customer);
 /// ```
 ///
-/// `M` is the method, which says what its result is, and `H` holds the
-/// reply in format `F`: the frame's body, or a buffer the transport lends.
-pub struct Received<M: Method, F: Format, H: Holds<F> = Body<F>> {
+/// `M` is the method, which says what its result is, and `H` is the reply
+/// it was read from: an [`EncodedReply`](crate::EncodedReply) holding a
+/// frame's body or a buffer the transport lends, or any other
+/// [`ReadReply`].
+pub struct Received<M: Method, H: Send + 'static> {
     // Dropped by hand, before the cart it borrows.
     ok: ManuallyDrop<M::Ok<'static>>,
     // Only kept until `ok` has been dropped.
-    _cart: Cart<H, F::Scratch>,
+    _cart: Cart<H>,
 }
 
-impl<M: Method, F: Format, H: Holds<F>> Received<M, F, H>
-where
-    M::Request: CarryRequest<F>,
-{
-    /// Reads `M`'s result from `reply`, keeping the reply with it. A reply
+impl<M: Method, H: Send + 'static> Received<M, H> {
+    /// Reads `M`'s result from `reply`, a reply to its request whose
+    /// arguments borrowed for `'x`, keeping the reply with it. A reply
     /// holding the method's error is [`CallError::Service`].
-    pub fn new(reply: EncodedReply<F, H>) -> Result<Self, CallError<M::Err>> {
-        let (method, reply) = reply.into_parts();
-        let (is_ok, held) = match reply {
-            Ok(held) => (true, held),
-            Err(held) => (false, held),
-        };
-        let mut cart = Cart::new(held, F::Scratch::default());
+    pub fn new<'x>(reply: H) -> Result<Self, CallError<M::Err>>
+    where
+        H: ReadReply<M::Request<'x>>,
+    {
+        let mut cart = Cart::new(reply);
         let ok = {
-            let (held, scratch) = cart.parts();
-            let msg = held.incoming(scratch);
-            let msg = if is_ok { Ok(msg) } else { Err(msg) };
-            let response = <M::Request as CarryRequest<F>>::read_reply(method, msg)
-                .map_err(|e| crate::reply::read_error::<F, M::Request>(method, e).widen())?;
+            let response = cart.get().read().map_err(CallError::widen)?;
             let ok = M::reply(response)?;
             // SAFETY: `ok` borrows only the cart (see the module docs). It
             // is kept with the cart and dropped before it, and reached only
@@ -96,21 +93,21 @@ where
     }
 }
 
-impl<M: Method, F: Format, H: Holds<F>> Received<M, F, H> {
+impl<M: Method, H: Send + 'static> Received<M, H> {
     /// The method's result, borrowed from the reply this holds.
     pub fn get(&self) -> &M::Ok<'_> {
         M::shorten(&self.ok)
     }
 }
 
-impl<M: Method, F: Format, H: Holds<F>> Drop for Received<M, F, H> {
+impl<M: Method, H: Send + 'static> Drop for Received<M, H> {
     fn drop(&mut self) {
         // SAFETY: dropped once, here, before `_cart` frees what it borrows.
         unsafe { ManuallyDrop::drop(&mut self.ok) }
     }
 }
 
-impl<M: Method, F: Format, H: Holds<F>> fmt::Debug for Received<M, F, H>
+impl<M: Method, H: Send + 'static> fmt::Debug for Received<M, H>
 where
     for<'r> M::Ok<'r>: fmt::Debug,
 {
@@ -119,20 +116,14 @@ where
     }
 }
 
-// SAFETY: a `Received` owns its result, body and scratch, so it is `Send`
-// when they are. The raw pointer to the cart is only an owning `Box` that
-// doesn't assert uniqueness.
-unsafe impl<M: Method, F: Format, H: Holds<F>> Send for Received<M, F, H>
-where
-    M::Ok<'static>: Send,
-    H: Send,
-    F::Scratch: Send,
-{
-}
+// SAFETY: a `Received` owns its result and its reply, so it is `Send` when
+// they are, and `H` always is. The raw pointer to the cart is only an owning
+// `Box` that doesn't assert uniqueness.
+unsafe impl<M: Method, H: Send + 'static> Send for Received<M, H> where M::Ok<'static>: Send {}
 
-// SAFETY: `&Received` reaches only the result, through `get`; the body and
-// scratch are never reached through it, so they needn't be `Sync`.
-unsafe impl<M: Method, F: Format, H: Holds<F>> Sync for Received<M, F, H> where M::Ok<'static>: Sync {}
+// SAFETY: `&Received` reaches only the result, through `get`; the reply is
+// never reached through it, so it needn't be `Sync`.
+unsafe impl<M: Method, H: Send + 'static> Sync for Received<M, H> where M::Ok<'static>: Sync {}
 
 /// `ok`, its lifetime erased.
 ///
@@ -146,33 +137,32 @@ unsafe fn erase<'r, M: Method>(ok: M::Ok<'r>) -> M::Ok<'static> {
     unsafe { std::mem::transmute_copy(&ManuallyDrop::new(ok)) }
 }
 
-/// A heap allocation holding `(H, S)`, owned as a `Box` is, but by a raw
+/// A heap allocation holding an `H`, owned as a `Box` is, but by a raw
 /// pointer, so moving it asserts nothing about borrows into it.
-struct Cart<H, S> {
-    ptr: NonNull<(H, S)>,
-    // Owns and drops a `(H, S)`.
-    _owns: PhantomData<(H, S)>,
+struct Cart<H> {
+    ptr: NonNull<H>,
+    // Owns and drops an `H`.
+    _owns: PhantomData<H>,
 }
 
-impl<H, S> Cart<H, S> {
-    fn new(held: H, scratch: S) -> Self {
+impl<H> Cart<H> {
+    fn new(held: H) -> Self {
         Self {
-            ptr: NonNull::from(Box::leak(Box::new((held, scratch)))),
+            ptr: NonNull::from(Box::leak(Box::new(held))),
             _owns: PhantomData,
         }
     }
 
-    /// Both parts, borrowed for as long as the cart is.
-    fn parts(&mut self) -> (&mut H, &S) {
-        let ptr = self.ptr.as_ptr();
+    /// What it holds, borrowed for as long as the cart is.
+    fn get(&mut self) -> &mut H {
         // SAFETY: the cart owns the allocation, which is live until it
-        // drops, and `&mut self` is the only way in, so these borrows are
-        // the only ones; they are of different fields.
-        unsafe { (&mut (*ptr).0, &(*ptr).1) }
+        // drops, and `&mut self` is the only way in, so this borrow is the
+        // only one.
+        unsafe { &mut *self.ptr.as_ptr() }
     }
 }
 
-impl<H, S> Drop for Cart<H, S> {
+impl<H> Drop for Cart<H> {
     fn drop(&mut self) {
         // SAFETY: the pointer came from `Box::leak` and is freed only here.
         drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
@@ -183,9 +173,10 @@ impl<H, S> Drop for Cart<H, S> {
 mod tests {
     use super::*;
     use crate::{
-        Carry, CarryFrom, Direct, Flat, ServiceRequest, WireResponse,
+        Carry, CarryFrom, CarryRequest, Direct, EncodedReply, Flat, Format, ServiceRequest,
+        WireResponse,
         flat::{DefaultLimits, Input, Scratch},
-        reply::OwnedReply,
+        reply::{Holds, Owned, OwnedReply, OwnedResponse},
         transport::{CarryError, Response},
     };
     use std::{
@@ -264,11 +255,11 @@ mod tests {
     struct GetView;
 
     impl Method for GetView {
-        type Request = Borrowed;
+        type Request<'x> = Borrowed;
         type Ok<'r> = View<'r>;
         type Err = String;
 
-        fn reply<'r>(response: BorrowedResp<'r>) -> Result<View<'r>, CallError<String>>
+        fn reply<'r, 'x>(response: BorrowedResp<'r>) -> Result<View<'r>, CallError<String>>
         where
             Self: 'r,
         {
@@ -320,11 +311,11 @@ mod tests {
     struct GetOwned<T>(PhantomData<T>);
 
     impl<T: Send + 'static> Method for GetOwned<T> {
-        type Request = Req<T>;
+        type Request<'x> = Req<T>;
         type Ok<'r> = T;
         type Err = String;
 
-        fn reply<'r>(response: Resp<T>) -> Result<T, CallError<String>>
+        fn reply<'r, 'x>(response: Resp<T>) -> Result<T, CallError<String>>
         where
             Self: 'r,
         {
@@ -362,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_borrowed_result_survives_moves() {
-        let received = Received::<GetView, Flat>::new(flat_reply()).unwrap();
+        let received = Received::<GetView, _>::new(flat_reply()).unwrap();
         check(received.get());
         let received = pass(received);
         check(received.get());
@@ -414,7 +405,7 @@ mod tests {
         let body = Aligned::new(&F::encode(("alice", &[1u64, 2, 3][..], &LINES[..])).unwrap());
         let range = body.bytes().as_ptr_range();
         let reply = EncodedReply::<Flat, _>::new(0, Ok(body));
-        let received = pass(Received::<GetView, Flat, Aligned>::new(reply).unwrap());
+        let received = pass(Received::<GetView, _>::new(reply).unwrap());
         let (name, ns, lines) = *received.get();
         check(received.get());
         assert!(range.contains(&name.as_ptr()));
@@ -427,13 +418,14 @@ mod tests {
     #[test]
     fn an_error_reply_is_the_service_error() {
         let body = F::encode("no such order").unwrap();
-        let err = Received::<GetView, Flat>::new(EncodedReply::new(0, Err(body))).unwrap_err();
+        let err = Received::<GetView, _>::new(EncodedReply::<Flat>::new(0, Err(body))).unwrap_err();
         assert!(matches!(err, CallError::Service(e) if e == "no such order"));
     }
 
     #[test]
     fn an_undecodable_reply_is_a_serialization_error() {
-        let err = Received::<GetView, Flat>::new(EncodedReply::new(0, Ok(vec![1, 2]))).unwrap_err();
+        let err =
+            Received::<GetView, _>::new(EncodedReply::<Flat>::new(0, Ok(vec![1, 2]))).unwrap_err();
         assert!(matches!(err, CallError::Serialization(_)));
     }
 
@@ -447,7 +439,8 @@ mod tests {
             }
         }
         let body = Direct::encode(Counted("moved".into())).unwrap();
-        let received = Received::<GetOwned<Counted>, Direct>::new(EncodedReply::new(0, Ok(body)));
+        let received =
+            Received::<GetOwned<Counted>, _>::new(EncodedReply::<Direct>::new(0, Ok(body)));
         let received = pass(received.unwrap());
         assert_eq!(received.get().0, "moved");
         assert_eq!(DROPS.load(Ordering::SeqCst), 0);
@@ -475,9 +468,7 @@ mod tests {
     #[test]
     fn a_panic_while_reading_frees_the_reply() {
         let reply = EncodedReply::<Flat, _>::new(0, Ok(Panics));
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            Received::<GetView, Flat, Panics>::new(reply)
-        }));
+        let caught = catch_unwind(AssertUnwindSafe(|| Received::<GetView, _>::new(reply)));
         assert!(caught.is_err());
     }
 
@@ -498,16 +489,68 @@ mod tests {
         shifted.extend(&body);
         let range = shifted.as_ptr_range();
         let reply = EncodedReply::<Flat, _>::new(0, Ok(Shifted(shifted)));
-        let received = pass(Received::<GetView, Flat, Shifted>::new(reply).unwrap());
+        let received = pass(Received::<GetView, _>::new(reply).unwrap());
         check(received.get());
         assert!(!range.contains(&received.get().0.as_ptr()));
+    }
+
+    impl<T: Send + 'static> OwnedResponse for Req<T> {
+        type Owned = Resp<T>;
+
+        fn own(response: Resp<T>) -> Resp<T> {
+            response
+        }
+
+        fn lend<'r>(owned: Resp<T>) -> Resp<T>
+        where
+            Self: 'r,
+        {
+            owned
+        }
+    }
+
+    #[test]
+    fn an_owned_reply_is_held_and_dropped_once() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(String);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let reply = Owned::new::<Req<Counted>>(Resp(Ok(Counted("moved".into()))));
+        let received = pass(Received::<GetOwned<Counted>, _>::new(reply).unwrap());
+        assert_eq!(received.get().0, "moved");
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        drop(received);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_owned_reply_holding_an_error_is_the_service_error() {
+        let reply = Owned::new::<Req<u32>>(Resp(Err("no".into())));
+        let err = Received::<GetOwned<u32>, _>::new(reply).unwrap_err();
+        assert!(matches!(err, CallError::Service(e) if e == "no"));
+    }
+
+    #[test]
+    fn an_owned_reply_read_twice_is_a_protocol_error() {
+        let mut reply = Owned::new::<Req<u32>>(Resp(Ok(7)));
+        assert!(matches!(
+            ReadReply::<Req<u32>>::read(&mut reply),
+            Ok(Resp(Ok(7)))
+        ));
+        assert!(matches!(
+            ReadReply::<Req<u32>>::read(&mut reply),
+            Err(CallError::Protocol(_))
+        ));
     }
 
     fn assert_send_sync<T: Send + Sync>(_: &T) {}
 
     #[test]
     fn guards_are_send_and_sync() {
-        let received = Received::<GetView, Flat>::new(flat_reply()).unwrap();
+        let received = Received::<GetView, _>::new(flat_reply()).unwrap();
         assert_send_sync(&received);
         let received = std::thread::spawn(move || {
             check(received.get());

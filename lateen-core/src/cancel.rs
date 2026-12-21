@@ -1,9 +1,6 @@
 //! Stopping requests in flight when a [`Shutdown`] is triggered.
 
-use crate::{
-    BoxFuture, CallError, EncodedReply, Shutdown, Transport, TransportError,
-    transport::CarryRequest,
-};
+use crate::{BoxFuture, Flush, Shutdown, Transport, TransportError};
 use std::{
     future::{Future, poll_fn},
     pin::pin,
@@ -24,12 +21,13 @@ use std::{
 /// finishes without waiting costs nothing more; one that waits listens for
 /// the trigger.
 ///
-/// Make one with [`Transport::cancel_on`].
+/// Make one with [`TransportExt::cancel_on`](crate::TransportExt::cancel_on). It
+/// wraps a sender for one service as readily as a transport for many.
 ///
 /// # Example
 /// ```rust
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/greeter.rs"));
-/// use lateen_core::{CallError, DirectTransport, Shutdown, Transport, TransportError};
+/// use lateen_core::{CallError, DirectTransport, Shutdown, Transport, TransportError, TransportExt};
 ///
 /// # #[tokio::main]
 /// # async fn main() {
@@ -66,34 +64,26 @@ impl<T> CancelOn<T> {
     }
 }
 
-impl<T: Transport> Transport for CancelOn<T> {
-    type Format = T::Format;
-    type Held = T::Held;
+impl<T, R> Transport<R> for CancelOn<T>
+where
+    T: Transport<R>,
+    T::Error: From<TransportError>,
+    R: Send,
+{
+    type Response = T::Response;
+    type Error = T::Error;
 
-    async fn call<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> Result<EncodedReply<T::Format, T::Held>, CallError<!>> {
+    async fn call(&self, req: R) -> Result<T::Response, T::Error> {
         if self.shutdown.is_triggered() {
-            return Err(CallError::Transport(TransportError::ShuttingDown));
+            return Err(TransportError::ShuttingDown.into());
         }
         until_triggered(self.transport.call(req), &self.shutdown)
             .await
-            .unwrap_or(Err(CallError::Transport(TransportError::ConnectionClosed)))
+            .unwrap_or(Err(TransportError::ConnectionClosed.into()))
     }
+}
 
-    async fn fire_and_forget<R: CarryRequest<Self::Format>>(
-        &self,
-        req: R,
-    ) -> Result<(), TransportError> {
-        if self.shutdown.is_triggered() {
-            return Err(TransportError::ShuttingDown);
-        }
-        until_triggered(self.transport.fire_and_forget(req), &self.shutdown)
-            .await
-            .unwrap_or(Err(TransportError::ConnectionClosed))
-    }
-
+impl<T: Flush> Flush for CancelOn<T> {
     async fn flush(&self) -> Result<(), TransportError> {
         until_triggered(self.transport.flush(), &self.shutdown)
             .await

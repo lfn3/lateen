@@ -14,7 +14,7 @@
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use tokio::task::JoinSet;
 //!
-//! async fn fill<T: lateen::Transport<Format = lateen::Postcard>>(
+//! async fn fill<T: lateen::Calls<KvStoreRequest>>(
 //!     client: &KvStoreClient<T>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut tasks = JoinSet::new();
@@ -57,7 +57,7 @@
 //!
 //! async fn login<T>(audit: &AuditClient<T>) -> Result<(), lateen::TransportError>
 //! where
-//!     T: lateen::Transport<Format = lateen::Postcard>,
+//!     T: lateen::Calls<AuditRequest>,
 //! {
 //!     audit.record("alice logged in".into()).fire_and_forget().await
 //! }
@@ -78,8 +78,8 @@
 //! request was queued to be sent, not that it ran. Requests queued together
 //! are written together, and sending waits while the queue is full (see
 //! `TcpTransport::builder` to size it). Before exiting, or wherever a request
-//! must have left, call `Transport::flush`, which waits until everything
-//! queued has been written. Its errors are all local: the argument
+//! must have left, call the transport's `Flush::flush`, which waits until
+//! everything queued has been written. Its errors are all local: the argument
 //! could not be encoded, or the connection is closed or its server shutting
 //! down. The server drops a fire-and-forget request it cannot route or whose
 //! argument does not decode, and no one hears what the handler returns, or if

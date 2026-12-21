@@ -4,8 +4,9 @@
 //! it shares with `InMemoryTransport`.
 
 use lateen::{
-    BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InFlight, InMemoryTransport,
-    Reply, ServiceDispatcher, Shutdown, Transport, TransportError, WeakDirectTransport, rpc,
+    BoxFuture, CallError, Calls, Direct, DirectBuilder, DirectTransport, InFlight,
+    InMemoryTransport, Reply, ServiceDispatcher, Shutdown, TransportError, TransportExt,
+    WeakDirectTransport, rpc,
 };
 use std::{
     future::IntoFuture,
@@ -331,10 +332,7 @@ impl ServiceDispatcher for Overlap {
 /// Sends requests from many tasks sharing `transport`, and checks they were
 /// admitted one at a time, and each task's in the order it sent them, calls
 /// and fire-and-forget requests alike.
-async fn check_admitted_one_at_a_time<T: Transport<Format = Direct>>(
-    transport: T,
-    overlap: &Overlap,
-) {
+async fn check_admitted_one_at_a_time<T: Calls<RallyRequest>>(transport: T, overlap: &Overlap) {
     const TASKS: u32 = 8;
     const EACH: u32 = 50;
     let senders: Vec<_> = (0..TASKS)

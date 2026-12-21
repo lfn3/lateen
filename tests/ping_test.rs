@@ -951,7 +951,7 @@ async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
         );
 
         // Without a reply wanted, the panic is dropped.
-        transport.fire_and_forget(req).await.unwrap();
+        transport.call(lateen::Tell(req)).await.unwrap();
     }
 
     let resp = within(transport.call(decode_panics::Request))

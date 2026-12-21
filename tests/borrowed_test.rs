@@ -1,9 +1,7 @@
 //! Services whose arguments borrow from the frame they arrive in, read in
 //! place with the `Flat` format.
 
-use lateen::{
-    BoxFuture, CallError, Flat, InMemoryTransport, Reply, ServiceDispatcher, Transport, rpc,
-};
+use lateen::{BoxFuture, CallError, Calls, Flat, InMemoryTransport, Reply, ServiceDispatcher, rpc};
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
@@ -112,7 +110,7 @@ const TICKS: [Tick; 2] = [
     },
 ];
 
-async fn exercise_desk<T: Transport<Format = Flat>>(client: DeskClient<T>) {
+async fn exercise_desk<T: for<'a> Calls<DeskRequest<'a>>>(client: DeskClient<T>) {
     // Built here, so the arguments borrow from this function.
     let customer = String::from("alice");
     let lines = [

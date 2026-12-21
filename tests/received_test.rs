@@ -2,7 +2,7 @@
 //! from the reply it arrived in, held by a `Received`.
 
 use lateen::{
-    CallError, CarryRequest, EncodedReply, Flat, Holds, InMemoryTransport, Transport,
+    CallError, Calls, EncodedReply, Flat, Flush, Format, Holds, InMemoryTransport, Transport,
     TransportError,
     flat::{Input, Scratch},
     rpc,
@@ -145,6 +145,19 @@ impl<T> Probe<T> {
     fn seen(&self) -> Range<usize> {
         self.seen.lock().unwrap().clone()
     }
+
+    fn probe(&self, body: Vec<u8>) -> Probed {
+        let (bytes, offset) = match self.shift {
+            // Not copied: the body is read where the transport put it.
+            false => (body, 0),
+            true => ([&[0][..], &body].concat(), 1),
+        };
+        Probed {
+            bytes,
+            offset,
+            seen: Arc::clone(&self.seen),
+        }
+    }
 }
 
 /// A reply's body, possibly one byte past where it started.
@@ -176,40 +189,50 @@ impl Holds<lateen::Postcard> for Probed {
     }
 }
 
-impl<T: Transport<Held = Vec<u8>>> Transport for Probe<T>
+/// What a `Probe` does to each reply: a body is held as a `Probed`, and a
+/// tell's `()` passes through. One impl of `Transport<R>` then covers both.
+trait Reprobe {
+    type Out;
+
+    fn reprobe<T>(self, probe: &Probe<T>) -> Self::Out;
+}
+
+impl<F: Format> Reprobe for EncodedReply<F, Vec<u8>>
 where
-    Probed: Holds<T::Format>,
+    Probed: Holds<F>,
 {
-    type Format = T::Format;
-    type Held = Probed;
+    type Out = EncodedReply<F, Probed>;
 
-    async fn call<R: CarryRequest<T::Format>>(
-        &self,
-        req: R,
-    ) -> Result<EncodedReply<T::Format, Probed>, CallError<!>> {
-        let (method, reply) = self.inner.call(req).await?.into_parts();
-        let probe = |body: Vec<u8>| {
-            let (bytes, offset) = match self.shift {
-                // Not copied: the body is read where the transport put it.
-                false => (body, 0),
-                true => ([&[0][..], &body].concat(), 1),
-            };
-            Probed {
-                bytes,
-                offset,
-                seen: Arc::clone(&self.seen),
-            }
+    fn reprobe<T>(self, probe: &Probe<T>) -> Self::Out {
+        let (method, reply) = self.into_parts();
+        let reply = match reply {
+            Ok(body) => Ok(probe.probe(body)),
+            Err(body) => Err(probe.probe(body)),
         };
-        Ok(EncodedReply::new(method, reply.map(probe).map_err(probe)))
+        EncodedReply::new(method, reply)
     }
+}
 
-    async fn fire_and_forget<R: CarryRequest<T::Format>>(
-        &self,
-        req: R,
-    ) -> Result<(), TransportError> {
-        self.inner.fire_and_forget(req).await
+impl Reprobe for () {
+    type Out = ();
+
+    fn reprobe<T>(self, _: &Probe<T>) {}
+}
+
+impl<T, R> Transport<R> for Probe<T>
+where
+    T: Transport<R, Response: Reprobe>,
+    R: Send,
+{
+    type Response = <T::Response as Reprobe>::Out;
+    type Error = T::Error;
+
+    async fn call(&self, req: R) -> Result<Self::Response, T::Error> {
+        Ok(self.inner.call(req).await?.reprobe(self))
     }
+}
 
+impl<T: Flush> Flush for Probe<T> {
     async fn flush(&self) -> Result<(), TransportError> {
         self.inner.flush().await
     }
@@ -234,7 +257,7 @@ fn check_order(order: &Order<'_>, id: u64) {
 /// borrowed result points into the reply's body.
 async fn exercise<T>(transport: Probe<T>)
 where
-    Probe<T>: Transport<Format = Flat, Held = Probed>,
+    Probe<T>: for<'a> Calls<BookRequest<'a>>,
 {
     let client = BookClient::new(transport.clone());
 

@@ -176,14 +176,14 @@
 //! ```
 //!
 //! To pick the transport at the call site, write your code against the
-//! `Transport` trait, naming the format your messages use:
+//! `Calls` trait, naming the service it calls:
 //!
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use lateen::{Postcard, Transport};
+//! use lateen::Calls;
 //!
-//! async fn copy_key<T: Transport<Format = Postcard>>(
+//! async fn copy_key<T: Calls<KvStoreRequest>>(
 //!     client: &KvStoreClient<T>,
 //!     from: &str,
 //!     to: &str,

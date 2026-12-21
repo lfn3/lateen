@@ -24,7 +24,7 @@ pub trait Clock {
 
 async fn read<T>(client: &ClockClient<T>) -> Result<u64, lateen::CallError<!>>
 where
-    T: lateen::Transport<Format = lateen::Postcard>,
+    T: lateen::Calls<ClockRequest>,
 {
     client.tick().await?;
     client.now_millis().await
@@ -34,7 +34,7 @@ where
 ```rust
 use lateen::CallError;
 
-async fn show<T: lateen::Transport<Format = lateen::Postcard>>(client: &KvStoreClient<T>, key: &str) {
+async fn show<T: lateen::Calls<KvStoreRequest>>(client: &KvStoreClient<T>, key: &str) {
     match client.get(Get { key: key.into() }).await {
         Ok(value) => println!("{key} = {value}"),
         Err(CallError::Service(KvError::NotFound(key))) => {

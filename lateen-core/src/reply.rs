@@ -1,9 +1,11 @@
-//! Replies as a client receives them: still encoded, then read.
+//! Replies as a client receives them, and how they are read.
 //!
-//! [`Transport::call`](crate::Transport::call) returns an [`EncodedReply`],
-//! which holds the reply's body. Reading it lends the service's response
-//! enum, borrowed from the body. A generated client goes on to the method's
-//! own result: awaiting its [`Call`](crate::Call) copies that out, and
+//! [`Transport::call`](crate::Transport::call) returns a reply that
+//! [`ReadReply`] reads: a transport that encodes returns an [`EncodedReply`],
+//! which holds the reply's body, and one that moves values returns an
+//! [`Owned`]. Reading either lends the service's response enum, which may
+//! borrow from the reply. A generated client goes on to the method's own
+//! result: awaiting its [`Call`](crate::Call) copies that out, and
 //! [`Call::in_place`](crate::Call::in_place) keeps it borrowed in a
 //! [`Received`](crate::Received).
 
@@ -12,13 +14,34 @@ use crate::{
     transport::{CarryError, CarryRequest, Response, ServiceRequest, method_name},
 };
 
+/// A reply to a request of `R`, as a transport returns it: it lends `R`'s
+/// response, which may borrow from it.
+///
+/// [`EncodedReply`] and [`Owned`] implement this. A sender can return a reply
+/// of its own, such as one that lends from data it shares: a generated
+/// client reads any reply that implements this, and
+/// [`Call::in_place`](crate::Call::in_place) keeps it in a
+/// [`Received`](crate::Received) with the result it lends.
+pub trait ReadReply<R: ServiceRequest>: Send + 'static {
+    /// The response, borrowed from this.
+    ///
+    /// A reply that is not one the method gives, such as an error from a
+    /// method that cannot fail, is a [`CallError::Protocol`]: client and
+    /// server disagree on the service. Read it once: a reply that moves its
+    /// response out, such as an [`Owned`] or one in the
+    /// [`Direct`](crate::Direct) format, has nothing left the second time.
+    fn read<'r>(&'r mut self) -> Result<Response<'r, R>, CallError<!>>
+    where
+        R: 'r;
+}
+
 /// Holds a received message in format `F` while it is read: a frame's body,
 /// or a buffer a transport lends, such as a shared-memory sample.
 ///
 /// Every format's [`Body`](Format::Body) holds its own messages: a format
 /// implements this for its body by calling [`Format::incoming`]. A transport
-/// that lends its buffers implements it for its loan, and names that as its
-/// [`Transport::Held`](crate::Transport::Held).
+/// that lends its buffers implements it for its loan, and returns each reply
+/// as an [`EncodedReply`] holding one.
 pub trait Holds<F: Format>: Send + 'static {
     /// The message held, ready to read, using `scratch` for any memory
     /// reading it needs. As with [`Format::incoming`], read it once.
@@ -29,8 +52,7 @@ pub trait Holds<F: Format>: Send + 'static {
 /// `Err`, held in `H`.
 ///
 /// A transport builds one from the reply it receives. Read it with
-/// [`read`](Self::read), which lends the service's response enum borrowed
-/// from it.
+/// [`ReadReply::read`], or with [`read`](Self::read) to name the request.
 pub struct EncodedReply<F: Format, H = Body<F>> {
     method: u32,
     reply: Result<H, H>,
@@ -74,13 +96,8 @@ impl<F: Format, H> EncodedReply<F, H> {
 }
 
 impl<F: Format, H: Holds<F>> EncodedReply<F, H> {
-    /// Reads the reply as `R`'s response, borrowed from this.
-    ///
-    /// A reply that is not one the method gives, such as an error from a
-    /// method that cannot fail, is a [`CallError::Protocol`]: client and
-    /// server disagree on the service. Read it once: a format that moves
-    /// values, such as [`Direct`](crate::Direct), has nothing left to read
-    /// the second time.
+    /// Reads the reply as `R`'s response, borrowed from this, as
+    /// [`ReadReply::read`] does.
     pub fn read<'r, R: CarryRequest<F> + 'r>(
         &'r mut self,
     ) -> Result<Response<'r, R>, CallError<!>> {
@@ -98,6 +115,15 @@ impl<F: Format, H: Holds<F>> EncodedReply<F, H> {
 }
 
 // Bodies are opaque here, so only what the reply is shows.
+impl<F: Format, H: Holds<F>, R: CarryRequest<F>> ReadReply<R> for EncodedReply<F, H> {
+    fn read<'r>(&'r mut self) -> Result<Response<'r, R>, CallError<!>>
+    where
+        R: 'r,
+    {
+        EncodedReply::read::<R>(self)
+    }
+}
+
 impl<F: Format, H> std::fmt::Debug for EncodedReply<F, H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.reply {
@@ -132,14 +158,73 @@ pub(crate) fn read_error<F: Format, R: ServiceRequest>(
     }
 }
 
+/// A service whose responses borrow nothing, so one can be handed over as a
+/// value: an [`Owned`] reply.
+///
+/// `#[rpc]` implements this for a service none of whose methods' results
+/// borrow. Both functions return their argument, which compiles only then.
+pub trait OwnedResponse: ServiceRequest {
+    /// The response, as a value: the service's response enum. An [`Owned`]
+    /// reply holds one that is `Send`.
+    type Owned;
+
+    /// The response, no longer tied to what it was read from.
+    fn own(response: Response<'_, Self>) -> Self::Owned;
+
+    /// The response, as `Response<'r, Self>` for any `'r`.
+    // Bounded, as `CarryRequest::read_reply` is, so implementations can
+    // name `'r`.
+    fn lend<'r>(owned: Self::Owned) -> Response<'r, Self>
+    where
+        Self: 'r;
+}
+
+/// A reply that is the response itself, as a value: what a sender that
+/// moves values returns, with nothing encoded or boxed.
+///
+/// `V` is the service's [`OwnedResponse::Owned`]: it is not generic over the
+/// request, so it holds no borrow of the request's arguments.
+pub struct Owned<V>(Option<V>);
+
+impl<V> Owned<V> {
+    /// The reply `response`, to a request of `R`.
+    pub fn new<R: OwnedResponse<Owned = V>>(response: Response<'_, R>) -> Self {
+        Self(Some(R::own(response)))
+    }
+}
+
+impl<V: Send + 'static, R: OwnedResponse<Owned = V>> ReadReply<R> for Owned<V> {
+    fn read<'r>(&'r mut self) -> Result<Response<'r, R>, CallError<!>>
+    where
+        R: 'r,
+    {
+        self.0.take().map(R::lend).ok_or_else(|| {
+            CallError::Protocol(format!(
+                "a reply from {} was read twice; it holds its response only once",
+                R::SERVICE
+            ))
+        })
+    }
+}
+
+impl<V> std::fmt::Debug for Owned<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = if self.0.is_some() { "unread" } else { "read" };
+        f.debug_tuple("Owned")
+            .field(&format_args!("{state}"))
+            .finish()
+    }
+}
+
 /// One method of a service, as its client reads the method's reply.
 ///
 /// `#[rpc]` generates a type for each method that implements this, in the
 /// module `{service}_methods` (`desk_methods::Place`), and names it in the
 /// [`Call`](crate::Call) the client's method returns.
 pub trait Method: 'static {
-    /// The service's request type, with no borrowed arguments.
-    type Request: ServiceRequest;
+    /// The service's request type, its arguments borrowing for `'x` if any
+    /// do: `DeskRequest<'x>`, or `KvRequest` for every `'x`.
+    type Request<'x>: ServiceRequest;
 
     /// The method's result, borrowed for `'r` from the reply it was read
     /// from if its type borrows (`Order<'r>`), and otherwise the same type
@@ -153,8 +238,11 @@ pub trait Method: 'static {
     /// another method is a [`CallError::Protocol`].
     // Bounded, as `CarryRequest::read_reply` is, so implementations can
     // name `'r`.
-    fn reply<'r>(
-        response: Response<'r, Self::Request>,
+    ///
+    /// The response is to a request whose arguments borrowed for `'x`; the
+    /// result can't borrow them.
+    fn reply<'r, 'x>(
+        response: Response<'r, Self::Request<'x>>,
     ) -> Result<Self::Ok<'r>, CallError<Self::Err>>
     where
         Self: 'r;

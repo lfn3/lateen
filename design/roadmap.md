@@ -1,6 +1,7 @@
 # Roadmap: from lateen core to the actor layer
 
-Status: proposal. Written 2026-12-19. This doc connects
+Status: proposal. Written 2026-12-19; updated 2026-12-20 for
+`Transport<R>` and its replies. This doc connects
 [structured payloads](structured-payloads.md) and [the outbox](outbox.md)
 to the actor layer, which has no design doc of its own yet. Each stage says
 what it needs from earlier ones, so stages that don't depend on each other
@@ -36,6 +37,7 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Stage 2c, second part: shutdown for `MultiplexedTransport` and the TCP client | #74 |
 | Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | #54 |
 | The peer check: a TCP client and server compare formats and byte orders on connecting | #53 |
+| `Transport<R>`: a transport is typed by the requests it sends, a tell is `Transport<Tell<R>>`, `Flush` is its own trait, and generated clients bound on `Calls<R>`. A call's reply is any `ReadReply<R>`: an `EncodedReply`, an `Owned` value, or a reply of the sender's own, and `Received` holds any of them. A sender for one service is checked at compile time, and one wrapper covers calls and tells | #83 |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -47,6 +49,8 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Per-sender order into a mailbox | Two-step dispatch, with each connection's requests admitted in order | now |
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
+| An actor reference that only its own service's client accepts, with no check at run time | `Transport<R>` and `Calls<R>`: the reference implements them for its service alone | pending |
+| Actor replies with nothing copied, encoded or boxed, including results that borrow | `ReadReply`: the reference returns `Owned` or a reply of the actor's own, which `in_place` reads like any other | pending |
 | Tells that queue rather than run the receiver inline | `DirectTransport` | now |
 | Stopping actors, including ones that hold each other's references | `DirectBuilder::shutdown`, `InFlight`, `cancel_on` | now |
 | Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
@@ -55,8 +59,10 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Many instances of one service | not designed yet | see [open questions](#open-questions) |
 
 The mailbox, the `Actor` trait and actors called from outside could be
-built today. Actor-to-actor tells are the exception. They need the direct
-transport, for the reason given under stage 2a.
+built today. Actor-to-actor tells were the exception: they need a tell that
+queues rather than runs the receiver, for the reason given under stage 2a.
+An actor reference gets that from its mailbox, and the direct transport
+gives it to a service reached by name.
 
 ## Order
 
@@ -78,7 +84,7 @@ actors                      └─► A1 local actors ───►└─► A2 r
 
 ### 2a. The direct transport
 
-Today `InMemoryTransport::fire_and_forget` runs the handler before it
+Today a tell on `InMemoryTransport` runs the handler before sending it
 returns. With a mailbox behind it, a tell waits until the receiving actor
 has handled the message. Two actors that tell each other can then deadlock,
 and so can an actor that tells itself. The outbox design needs the same fix
@@ -97,8 +103,10 @@ connection. They differ in when a tell runs and what a panic does.
 `DirectTransport`:
 
 - carries each value in a `Direct` body, a `Box<dyn Any>`: one allocation and
-  a downcast each way, and no encoding. A typed path could avoid them
-  without changing the API, if profiles show the need;
+  a downcast each way, and no encoding. It needs them to route many services
+  by name. A sender for one service skips both: an actor reference (A1) is a
+  `Transport<S>` of its own that moves `S` straight into its mailbox, and its
+  replies come back in a `ReadReply` of the actor's choosing;
 - runs a tell's handler on a driver that `build` returns, as
   `MultiplexedTransport::with_driver` does, so core spawns nothing; a call's
   runs on the caller's task, so dropping a call cancels it;
@@ -142,8 +150,8 @@ Closing starts when the `Shutdown` given to the transport's builder
 (`.shutdown(shutdown)`) is triggered, when the far end goes away, or when
 the last clone is dropped. `Server` already takes a `Shutdown`, so one
 trigger can stop a server, its clients and its actors together. There is no
-`close` on `Transport`: every wrapping transport would have to forward it,
-as it does `flush`.
+`close` on the transport traits: every wrapping transport would have to
+forward it, as it does `Flush`.
 
 **Errors.** A request refused before it is admitted fails with
 `TransportError::ShuttingDown`, which already means it did not run. One
@@ -171,7 +179,7 @@ dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
   it is empty.
 - On close, the driver takes each service's lock in turn, waiting out any
   admission in progress, and empties its slot.
-- Tells are refused by closing the queue's channel, which `fire_and_forget`
+- Tells are refused by closing the queue's channel, which sending a `Tell`
   already checks. Senders waiting for room are woken with
   `Semaphore::add_permits`, and see the close.
 
@@ -187,7 +195,8 @@ their tasks on shutdown (`JoinSet::abort_all`, a cancellation token), and
 need nothing more. The transport cancels what it owns: tells, and the calls
 their handlers make on the driver. For a caller whose task outlives
 shutdown, a wrapping transport, `transport.cancel_on(shutdown)`, races every
-call through it against the trigger. It registers for the trigger only when
+call through it against the trigger. It is generic over the request, so it
+wraps an actor reference as readily as a transport for many services. It registers for the trigger only when
 a reply returns `Pending`, so a call that finishes on its first poll pays
 nothing, and one that waits pays one listener registration. Clients built
 without it pay nothing. The docs say that in-process calls run on the
@@ -313,14 +322,20 @@ A new crate, `lateen-actor`:
 
 ```rust
 pub trait Actor<S: ServiceRequest>: Send + 'static {
-    fn handle(&mut self, req: S, cx: &mut Context<Self, S>) -> Handled<Response<S>>;
+    /// What each reply comes back in: usually `Owned<..>`.
+    type Reply: ReadReply<S>;
+
+    fn handle(&mut self, req: S, cx: &mut Context<Self, S>) -> Handled<Self::Reply>;
 
     /// Called with everything drained from the mailbox in one wake-up.
     fn handle_batch(&mut self, batch: &mut Batch<Self, S>) { /* calls handle for each */ }
 }
 
-let counter = rpc_actor::spawn(MyCounter::default(), MailboxConfig::default());
-let client = CounterClient::new(direct.register(counter)); // the actor reference
+// An `ActorRef<CounterRequest>`: a transport for this one service.
+let counter = lateen_actor::spawn(MyCounter::default(), MailboxConfig::default());
+let client = CounterClient::new(counter.clone());
+// KvStoreClient::new(counter) is a compile error: the reference is not
+// `Calls<KvStoreRequest>`.
 ```
 
 - **Mailbox.** `Mailbox<A, S>` implements `ServiceDispatcher<Request = S>`.
@@ -331,9 +346,26 @@ let client = CounterClient::new(direct.register(counter)); // the actor referenc
     and calls `handle_batch`.
 - **No macro yet.** `handle` matches on the generated request enum. Sugar
   for one handler method per rpc method (`lateen-actor-macros`) comes later.
-- **The client is the actor reference.** Local actors are reached over the
-  direct transport. A portable service can also be served by `Server`, with
-  no changes.
+- **The actor reference is a transport for one service.** `ActorRef<S>`
+  implements `Transport<S>`, `Transport<Tell<S>>` and `Flush`, and nothing
+  else, so the generated client takes it, and a client for another service
+  does not compile. It moves each request straight into the mailbox: no
+  routing by service name and no downcast, as `DirectTransport` needs. A tell
+  returns once it is queued, and waits while the mailbox is full.
+- **Replies copy nothing.** The actor picks what its replies come back in,
+  `Actor::Reply`, and the reference returns it as the call's response.
+  Usually that is `Owned`: the response moved back, for a service whose
+  results borrow nothing. A service whose results borrow (`Entry<'_>`) is
+  served by a reply that lends them from state the actor shares, such as an
+  `Arc` it updates copy-on-write: the reply keeps that state alive, and
+  `in_place` reads the result where it lies. A change while a reply still
+  borrows the state copies it first. Prototyped, with Miri, before #83.
+  Requests still move: a request that borrows the caller can't cross to the
+  actor's task, as a caller may drop its call while the actor reads.
+- **Wrappers apply unchanged.** One written over `Transport<R>`, such as
+  `cancel_on`, wraps an actor reference as it wraps any transport.
+- **Mailboxes are dispatchers too,** so a portable service's actor can also
+  be served by `Server`, with no changes.
 - **Handlers are synchronous** over `&mut self`. See below for why, and for
   how they wait on other actors.
 
@@ -341,7 +373,7 @@ let client = CounterClient::new(direct.register(counter)); // the actor referenc
 
 | Wait | How it's avoided |
 |---|---|
-| A tell waits for the receiver to run | It doesn't: the direct transport queues (2a). After stage 4, tells are `Emit` outputs, released only when the handler returns, so nothing is sent while the handler runs. |
+| A tell waits for the receiver to run | It doesn't: an actor reference queues it in the mailbox, as the direct transport queues (2a). After stage 4, tells are `Emit` outputs, released only when the handler returns, so nothing is sent while the handler runs. |
 | A asks B while B asks A | The handler holds `&mut self` only while it runs synchronously. To ask another actor it hands a future and a continuation to `cx.then(fut, \|this, res, reply\| ..)`. The result comes back as a message, and the mailbox keeps going meanwhile. The cost is interleaving: other messages may run between the ask and its continuation. |
 | A handler that needs to await while holding its state, such as serial I/O | An opt-in exclusive async handler. Waiting on I/O can't deadlock; waiting on other actors can, so asks made from one carry a call chain. A request whose chain already contains the receiving actor, arriving while that actor is in an exclusive wait, fails with a deadlock error instead of hanging. The check runs at admission. |
 | A cycle of full bounded queues | Only the topology can rule this out ([outbox](outbox.md#deadlocks)). The actor layer must keep at least one edge per cycle from waiting. |
@@ -349,6 +381,9 @@ let client = CounterClient::new(direct.register(counter)); // the actor referenc
 ### A2. Remote actors (after 2b and 3)
 
 - Actors with portable services are served over TCP, iceoryx2 and Aeron.
+- A reference to a remote actor is a transport and the actor's address
+  (see instance addressing). It implements the same traits as a local one,
+  so the client and its wrappers don't change.
 - Mailboxes hold receive guards rather than copies. On iceoryx2, held guards
   count towards admission. On Aeron, the one-per-image rule above applies.
 - This needs instance addressing.
