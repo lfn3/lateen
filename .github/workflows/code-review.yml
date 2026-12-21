@@ -1,8 +1,12 @@
 name: Code Review
 
+# Off until the repository is public, where Actions minutes are free. A manual
+# run has no pull request, so the job's `if` skips it. To turn reviews back on,
+# restore:
+#   pull_request:
+#     types: [opened, synchronize, ready_for_review, reopened]
 on:
-  pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+  workflow_dispatch:
 
 # A newer push supersedes a review still running on the old head.
 concurrency:
