@@ -12,6 +12,10 @@
 //! - **Easy to test:** `InMemoryTransport` runs the same client against your
 //!   handler with no sockets.
 //!
+//! **Status:** early development. The API, and the wire format with it, still
+//! change without notice, and nothing is on crates.io yet. Try it out, but pin
+//! a commit if you depend on it.
+//!
 //! ## Contents
 //!
 //! - [Setup](#setup)

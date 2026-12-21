@@ -3,6 +3,7 @@ name = "rpc-core"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+license.workspace = true
 description = "The traits, frames and in-process transports of the rpc crate, independent of any wire format."
 repository = "https://github.com/lfn3/rust-messaging"
 

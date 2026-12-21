@@ -4,6 +4,7 @@ resolver = "2"
 
 [workspace.package]
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
 
 # Lints shared by every crate in the workspace. Crates opt in with
 # `[lints] workspace = true`.
@@ -18,13 +19,14 @@ name = "rpc"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+license.workspace = true
 description = "A small, typed RPC library: describe a service as a trait and get a client and dispatcher over TCP or in memory."
 repository = "https://github.com/lfn3/rust-messaging"
 readme = "README.md"
 # What goes into the published crate. docs/ holds files the crate docs include;
 # docs/kv.rs is a symlink to the kv-store example, which cargo would otherwise
 # leave out because it belongs to another package.
-include = ["/src", "/tests", "/docs", "/README.md"]
+include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [lints]
 workspace = true

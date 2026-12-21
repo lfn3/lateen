@@ -3,6 +3,7 @@ name = "rpc-tcp"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+license.workspace = true
 description = "The TCP transport and server of the rpc crate."
 repository = "https://github.com/lfn3/rust-messaging"
 
