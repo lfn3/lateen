@@ -14,7 +14,7 @@
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use tokio::task::JoinSet;
 //!
-//! async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
+//! async fn fill<T: lateen::Transport<Format = lateen::Postcard>>(
 //!     client: &KvStoreClient<T>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut tasks = JoinSet::new();
@@ -41,7 +41,7 @@
 //!
 //! ## Fire-and-forget calls
 //!
-//! A client method returns an `rpc::Call`. Awaiting it calls the method and
+//! A client method returns an `lateen::Call`. Awaiting it calls the method and
 //! waits for the reply. To send it without waiting, call `fire_and_forget` on
 //! it instead: the client returns once the request is sent, and the server
 //! runs the handler but sends nothing back. This suits notifications and
@@ -50,14 +50,14 @@
 //!
 #![cfg_attr(feature = "serde", doc = "```rust")]
 #![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Audit {
 //!     async fn record(&self, line: String);
 //! }
 //!
-//! async fn login<T>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError>
+//! async fn login<T>(audit: &AuditClient<T>) -> Result<(), lateen::TransportError>
 //! where
-//!     T: rpc::Transport<Format = rpc::Postcard>,
+//!     T: lateen::Transport<Format = lateen::Postcard>,
 //! {
 //!     audit.record("alice logged in".into()).fire_and_forget().await
 //! }
@@ -67,7 +67,7 @@
 //! # }
 //! # #[tokio::main]
 //! # async fn main() {
-//! #     let transport = rpc::InMemoryTransport::<rpc::Postcard>::builder()
+//! #     let transport = lateen::InMemoryTransport::<lateen::Postcard>::builder()
 //! #         .register(AuditDispatcher::new(Stdout))
 //! #         .build();
 //! #     login(&AuditClient::new(transport)).await.unwrap();

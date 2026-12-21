@@ -17,7 +17,7 @@ others; `Server::serve` also gives each request its own task.
 ```rust
 use tokio::task::JoinSet;
 
-async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
+async fn fill<T: lateen::Transport<Format = lateen::Postcard>>(
     client: &KvStoreClient<T>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut tasks = JoinSet::new();
@@ -38,7 +38,7 @@ async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
 
 ## Fire-and-forget calls
 
-A client method returns an `rpc::Call`. Awaiting it calls the method and
+A client method returns an `lateen::Call`. Awaiting it calls the method and
 waits for the reply. To send it without waiting, call `fire_and_forget` on
 it instead: the client returns once the request is sent, and the server
 runs the handler but sends nothing back. This suits notifications and
@@ -46,14 +46,14 @@ logging, where the caller has nothing to wait for. The caller decides,
 so any method can be sent either way.
 
 ```rust
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Audit {
     async fn record(&self, line: String);
 }
 
-async fn login<T>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError>
+async fn login<T>(audit: &AuditClient<T>) -> Result<(), lateen::TransportError>
 where
-    T: rpc::Transport<Format = rpc::Postcard>,
+    T: lateen::Transport<Format = lateen::Postcard>,
 {
     audit.record("alice logged in".into()).fire_and_forget().await
 }

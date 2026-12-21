@@ -17,7 +17,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InFlight, Postcard, Server, Shutdown};
+//! use lateen::{InFlight, Postcard, Server, Shutdown};
 //! use std::{io, rc::Rc, time::Duration};
 //! use tokio::{net::TcpListener, runtime, task};
 //!
@@ -66,7 +66,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, TcpTransport};
+//! use lateen::{Postcard, TcpTransport};
 //! use tokio::net::TcpStream;
 //!
 //! async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {

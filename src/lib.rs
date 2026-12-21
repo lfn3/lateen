@@ -12,24 +12,28 @@
 //! - **Easy to test:** `InMemoryTransport` runs the same client against your
 //!   handler with no sockets.
 //!
+//! **Status:** early development. The API, and the wire format with it, still
+//! change without notice, and nothing is on crates.io yet. Try it out, but pin
+//! a commit if you depend on it.
+//!
 //! ## Setup
 //!
 //! The crate is not on crates.io yet, so depend on it from git. You also need
 //! `serde` to derive `Serialize` and `Deserialize` for your messages, which the
 //! `Postcard` format sends. The code `#[rpc]` generates refers to this crate as
-//! `rpc`, so keep the dependency named `rpc`.
+//! `lateen`, so keep the dependency named `lateen`.
 //!
 //! ```toml
 //! [dependencies]
-//! rpc = { git = "https://github.com/lfn3/rust-messaging" }
+//! lateen = { git = "https://github.com/lfn3/lateen" }
 //! serde = { version = "1", features = ["derive"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!
 //! `Postcard` comes from the `serde` feature, and `TcpTransport` and `Server`
 //! from the `tcp` feature; both are on by default. The crate itself is split
-//! into `rpc-core`, which has neither serde nor networking in it, `rpc-serde`
-//! and `rpc-tcp`; `rpc` re-exports all three, so depend only on `rpc`.
+//! into `lateen-core`, which has neither serde nor networking in it, `lateen-serde`
+//! and `lateen-tcp`; `lateen` re-exports all three, so depend only on `lateen`.
 //!
 //! A service's calls are a request enum with one variant per method, and its
 //! replies a matching response enum. `#[rpc]` generates both, with a client
@@ -37,16 +41,16 @@
 //! `ServiceRequest` docs.
 //!
 //! For complete programs to copy from, see the
-//! [`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
+//! [`examples`](https://github.com/lfn3/lateen/tree/main/examples)
 //! directory. Each example is a crate with its own `Cargo.toml`, listing only
 //! the dependencies above:
 //!
-//! - [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
+//! - [`kv-store`](https://github.com/lfn3/lateen/tree/main/examples/kv-store):
 //!   the key-value store below, served and called over TCP.
-//! - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
+//! - [`hand-written`](https://github.com/lfn3/lateen/tree/main/examples/hand-written):
 //!   a service whose messages, client and dispatcher are written by hand
 //!   instead of with `#[rpc]`.
-//! - [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
+//! - [`clean-shutdown`](https://github.com/lfn3/lateen/tree/main/examples/clean-shutdown):
 //!   a single-threaded server shut down gracefully, with a grace period for a
 //!   call that runs too long.
 //!
@@ -65,7 +69,7 @@
 //!   on the server.
 //!
 //! Here is all of it, taken from the
-//! [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
+//! [`kv-store`](https://github.com/lfn3/lateen/tree/main/examples/kv-store)
 //! example. The examples after this one use these types without repeating them.
 //!
 //! ```rust
@@ -102,7 +106,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InMemoryTransport, Postcard};
+//! use lateen::{InMemoryTransport, Postcard};
 //!
 //! #[tokio::main]
 //! async fn main() {
@@ -136,7 +140,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, Server};
+//! use lateen::{Postcard, Server};
 //!
 //! #[tokio::main]
 //! async fn main() -> std::io::Result<()> {
@@ -154,7 +158,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, TcpTransport};
+//! use lateen::{Postcard, TcpTransport};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -177,13 +181,13 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, Transport};
+//! use lateen::{Postcard, Transport};
 //!
 //! async fn copy_key<T: Transport<Format = Postcard>>(
 //!     client: &KvStoreClient<T>,
 //!     from: &str,
 //!     to: &str,
-//! ) -> Result<(), rpc::CallError<KvError>> {
+//! ) -> Result<(), lateen::CallError<KvError>> {
 //!     let value = client.get(Get { key: from.into() }).await?;
 //!     client.put(Put { key: to.into(), value }).await
 //! }
@@ -232,9 +236,9 @@
 mod compile_fail;
 pub mod guide;
 
-pub use rpc_core::*;
-pub use rpc_macros::{Fixed, Flat, rpc};
+pub use lateen_core::*;
+pub use lateen_macros::{Fixed, Flat, rpc};
 #[cfg(feature = "serde")]
-pub use rpc_serde::{Postcard, PostcardError};
+pub use lateen_serde::{Postcard, PostcardError};
 #[cfg(feature = "tcp")]
-pub use rpc_tcp::*;
+pub use lateen_tcp::*;

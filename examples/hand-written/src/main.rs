@@ -18,7 +18,7 @@
 //! so a client from one talks to a dispatcher from the other. Run it with
 //! `cargo run -p example-hand-written`.
 
-use rpc::{
+use lateen::{
     BoxFuture, CallError, Carry, CarryError, CarryFrom, CarryRequest, Format, Postcard,
     ReadRequest, ReadRequestError, Reply, Server, ServiceDispatcher, ServiceRequest, TcpTransport,
     Transport,
@@ -269,7 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpc::InMemoryTransport;
+    use lateen::InMemoryTransport;
 
     // `cargo test --workspace` runs every example this way, so CI catches an
     // example that no longer works.
@@ -281,7 +281,7 @@ mod tests {
     // The same trait written with `#[rpc]`. Its client must work against the
     // hand-written dispatcher, which shows the two produce the same frames.
     mod generated {
-        #[rpc::rpc]
+        #[lateen::rpc]
         pub trait Counter {
             async fn add(&self, amount: u64) -> Result<u64, super::CounterError>;
             async fn total(&self) -> u64;

@@ -2,7 +2,7 @@
 //! method of the same name is visible where `#[rpc]` expands: one that `Arc`
 //! has itself, or one from a trait in scope that covers `Arc<H>`.
 
-use rpc::{InMemoryTransport, Postcard, rpc};
+use lateen::{InMemoryTransport, Postcard, rpc};
 
 /// A helper trait with a blanket impl, so it also covers the dispatcher's
 /// `Arc<H>`. Its methods have the same names and types as `Named`'s.

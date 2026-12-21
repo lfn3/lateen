@@ -7,7 +7,7 @@
 //! to all of them. Calls are routed by service name, which is the trait's name.
 //!
 //! ```rust
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Health {
 //!     async fn status(&self) -> Result<String, String>;
 //! }
@@ -25,7 +25,7 @@
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/health.rs"));
-//! use rpc::{Postcard, Server, TcpTransport};
+//! use lateen::{Postcard, Server, TcpTransport};
 //!
 //! async fn serve() -> std::io::Result<()> {
 //!     Server::<Postcard>::new()
@@ -37,7 +37,7 @@
 //!
 //! type Tcp = TcpTransport<Postcard>;
 //!
-//! async fn connect() -> Result<(KvStoreClient<Tcp>, HealthClient<Tcp>), rpc::TransportError> {
+//! async fn connect() -> Result<(KvStoreClient<Tcp>, HealthClient<Tcp>), lateen::TransportError> {
 //!     let transport = Tcp::connect("127.0.0.1:9000").await?;
 //!     // Both clients share the one connection.
 //!     Ok((KvStoreClient::new(transport.clone()), HealthClient::new(transport)))
@@ -53,18 +53,18 @@
 //!
 #![cfg_attr(feature = "serde", doc = "```rust")]
 #![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
-//! use rpc::{InMemoryTransport, Postcard};
+//! use lateen::{InMemoryTransport, Postcard};
 //! use std::sync::{
 //!     Arc,
 //!     atomic::{AtomicU64, Ordering},
 //! };
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Orders {
 //!     async fn place(&self, item: String);
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Stats {
 //!     async fn placed(&self) -> u64;
 //! }
@@ -108,11 +108,11 @@
 //! a compile error.
 //!
 //! ```rust
-//! use rpc::DirectTransport;
+//! use lateen::DirectTransport;
 //! use std::sync::Arc;
 //! use tokio::sync::oneshot;
 //!
-//! #[rpc::rpc(local)]
+//! #[lateen::rpc(local)]
 //! pub trait Jobs {
 //!     /// Runs `job` later, and sends `done` when it has.
 //!     async fn submit(&self, job: (Arc<str>, oneshot::Sender<()>));

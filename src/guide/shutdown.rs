@@ -13,7 +13,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InFlight, Postcard, Server, Shutdown};
+//! use lateen::{InFlight, Postcard, Server, Shutdown};
 //! use std::time::Duration;
 //!
 //! #[tokio::main]
@@ -84,7 +84,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
+//! use lateen::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
 //! use std::time::Duration;
 //! use tokio::net::TcpListener;
 //!

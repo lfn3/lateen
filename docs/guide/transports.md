@@ -11,7 +11,7 @@ cross-cutting behaviour such as logging or timing is a matter of wrapping
 another transport:
 
 ```rust
-use rpc::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
+use lateen::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -64,7 +64,7 @@ shutting down. A call that failed any other way may have run, so it is not
 retried.
 
 ```rust
-use rpc::{Body, EncodedTransport, TransportError, WireResponse};
+use lateen::{Body, EncodedTransport, TransportError, WireResponse};
 
 #[derive(Clone)]
 pub struct Retry<T> {

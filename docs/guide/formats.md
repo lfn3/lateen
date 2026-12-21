@@ -15,8 +15,8 @@ types, and the compiler checks that it does when you call a method.
 | Format | Carries | Feature |
 | --- | --- | --- |
 | `Postcard` | any type that implements serde's `Serialize` and `Deserialize` | `serde` (default) |
-| `Flat` | types that `#[derive(rpc::Flat)]` or `#[derive(rpc::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
-| `Fixed` | types that `#[derive(rpc::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
+| `Flat` | types that `#[derive(lateen::Flat)]` or `#[derive(lateen::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
+| `Fixed` | types that `#[derive(lateen::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
 | `Direct` | any `Send + 'static` type, moved rather than encoded; in-process only | always |
 
 A type is carried by format `F` if it implements `Carry<F>`, or
@@ -43,10 +43,10 @@ fields (`String`, `Vec<Tick>`) work too, and a client can build the
 argument from values it only borrows.
 
 ```rust
-use rpc::{Flat, InMemoryTransport};
+use lateen::{Flat, InMemoryTransport};
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy)]
 #[repr(C)]
 pub struct Tick {
     pub instrument: u32,
@@ -54,13 +54,13 @@ pub struct Tick {
     pub price: i64,
 }
 
-#[derive(rpc::Flat)]
+#[derive(lateen::Flat)]
 pub struct Order<'a> {
     pub customer: &'a str,
     pub ticks: &'a [Tick],
 }
 
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Orders {
     async fn place(&self, order: Order<'_>) -> u64;
 }
@@ -112,16 +112,16 @@ customer and the item names from the reply, and the handler sends a view
 of its own data.
 
 ```rust
-use rpc::{Flat, InMemoryTransport};
+use lateen::{Flat, InMemoryTransport};
 
-#[derive(rpc::Flat)]
+#[derive(lateen::Flat)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
     pub items: &'a [&'a str],
 }
 
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Orders {
     async fn latest(&self) -> Order<'_>;
     async fn count(&self) -> u64;

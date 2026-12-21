@@ -20,7 +20,7 @@ thread pinned to a core, use the versions that spawn nothing:
 This server runs on a single thread, with one local task per connection:
 
 ```rust
-use rpc::{InFlight, Postcard, Server, Shutdown};
+use lateen::{InFlight, Postcard, Server, Shutdown};
 use std::{io, rc::Rc, time::Duration};
 use tokio::{net::TcpListener, runtime, task};
 
@@ -67,7 +67,7 @@ On the client, poll the driver alongside the calls, or spawn it wherever
 suits you:
 
 ```rust
-use rpc::{Postcard, TcpTransport};
+use lateen::{Postcard, TcpTransport};
 use tokio::net::TcpStream;
 
 async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {

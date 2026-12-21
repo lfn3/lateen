@@ -1,14 +1,16 @@
-use rpc::{CarryRequest, InMemoryTransport, Postcard, Server, ServiceRequest, TcpTransport, rpc};
+use lateen::{
+    CarryRequest, InMemoryTransport, Postcard, Server, ServiceRequest, TcpTransport, rpc,
+};
 use serde::{Deserialize, Serialize};
 
 /// Implements `CarryRequest` for a hand-written request type whose replies
 /// are all `()`, by sending the whole request as the method's argument.
 macro_rules! carry_whole_request {
     ($request:ty) => {
-        impl<F: rpc::Format> rpc::CarryRequest<F> for $request
+        impl<F: lateen::Format> lateen::CarryRequest<F> for $request
         where
-            $request: rpc::Carry<F>,
-            (): rpc::Carry<F>,
+            $request: lateen::Carry<F>,
+            (): lateen::Carry<F>,
         {
             fn write_request(self) -> Result<F::Body, F::Error> {
                 F::encode(self)
@@ -17,34 +19,34 @@ macro_rules! carry_whole_request {
             fn write_reply(
                 _: u32,
                 reply: (),
-            ) -> Result<Result<F::Body, F::Body>, rpc::CarryError<F::Error>> {
-                F::encode(reply).map(Ok).map_err(rpc::CarryError::Format)
+            ) -> Result<Result<F::Body, F::Body>, lateen::CarryError<F::Error>> {
+                F::encode(reply).map(Ok).map_err(lateen::CarryError::Format)
             }
 
             fn read_reply<'r>(
                 _: u32,
                 reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
-            ) -> Result<(), rpc::CarryError<F::Error>>
+            ) -> Result<(), lateen::CarryError<F::Error>>
             where
                 Self: 'r,
             {
                 match reply {
-                    Ok(msg) => rpc::CarryFrom::read(msg).map_err(rpc::CarryError::Format),
-                    Err(_) => Err(rpc::CarryError::WrongReply),
+                    Ok(msg) => lateen::CarryFrom::read(msg).map_err(lateen::CarryError::Format),
+                    Err(_) => Err(lateen::CarryError::WrongReply),
                 }
             }
         }
 
-        impl<F: rpc::Format> rpc::ReadRequest<'_, F> for $request
+        impl<F: lateen::Format> lateen::ReadRequest<'_, F> for $request
         where
-            $request: rpc::Carry<F>,
-            (): rpc::Carry<F>,
+            $request: lateen::Carry<F>,
+            (): lateen::Carry<F>,
         {
             fn read_request(
                 _: u32,
                 msg: F::Incoming<'_>,
-            ) -> Result<Self, rpc::ReadRequestError<F::Error>> {
-                rpc::CarryFrom::read(msg).map_err(rpc::ReadRequestError::Format)
+            ) -> Result<Self, lateen::ReadRequestError<F::Error>> {
+                lateen::CarryFrom::read(msg).map_err(lateen::ReadRequestError::Format)
             }
         }
     };
@@ -135,7 +137,7 @@ async fn inmemory_service_error_propagates() {
         .await
         .unwrap_err();
 
-    let rpc::CallError::Service(ping_err) = err else {
+    let lateen::CallError::Service(ping_err) = err else {
         panic!("expected CallError::Service, got {:?}", err);
     };
     assert_eq!(ping_err.message, "rejected: bad");
@@ -152,7 +154,7 @@ async fn inmemory_unknown_service_error() {
         .await
         .unwrap_err();
 
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
     assert_eq!(msg, "unknown service: PingService");
@@ -195,7 +197,7 @@ async fn inmemory_concurrent_calls() {
 mod drifted {
     use super::{PingError, PingRequest, PingResponse};
 
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait PingService {
         async fn ping(&self, req: u32) -> Result<PingResponse, PingError>;
         async fn renamed_reject(&self, req: PingRequest) -> Result<PingResponse, PingError>;
@@ -213,7 +215,7 @@ fn drifted_client() -> drifted::PingServiceClient<InMemoryTransport<Postcard>> {
 #[tokio::test]
 async fn inmemory_unknown_method_is_protocol_error() {
     let err = drifted_client().missing().await.unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
     assert_eq!(msg, "PingService has no method #2; it has 2");
@@ -224,7 +226,7 @@ async fn renaming_a_method_keeps_its_place_on_the_wire() {
     let req = PingRequest { text: "x".into() };
     let err = drifted_client().renamed_reject(req).await.unwrap_err();
     assert!(
-        matches!(&err, rpc::CallError::Service(e) if e.message == "rejected: x"),
+        matches!(&err, lateen::CallError::Service(e) if e.message == "rejected: x"),
         "got {err:?}"
     );
 }
@@ -234,7 +236,7 @@ async fn inmemory_undecodable_request_is_protocol_error() {
     // A u32 of 1_000_000 decodes as a string length far past the end of the
     // payload, so the server cannot deserialize a PingRequest from it.
     let err = drifted_client().ping(1_000_000).await.unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {err:?}");
     };
     assert!(
@@ -297,7 +299,7 @@ async fn tcp_service_error_propagates() {
         .await
         .unwrap_err();
 
-    let rpc::CallError::Service(e) = err else {
+    let lateen::CallError::Service(e) = err else {
         panic!("expected CallError::Service, got {:?}", err);
     };
     assert_eq!(e.message, "rejected: oops");
@@ -316,7 +318,7 @@ async fn tcp_unknown_service_is_protocol_error() {
         .await
         .unwrap_err();
 
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
     assert_eq!(msg, "unknown service: PingService");
@@ -324,7 +326,7 @@ async fn tcp_unknown_service_is_protocol_error() {
 
 #[tokio::test]
 async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
-    use rpc::framing::{read_frame, write_frame};
+    use lateen::framing::{read_frame, write_frame};
 
     let port = start_server().await;
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
@@ -351,19 +353,19 @@ async fn tcp_server_skips_malformed_frame_and_keeps_serving() {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
-    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
 }
 
 /// The request a client sends to ping with `text`, as call `id`.
-fn ping_request(id: u64, text: &str) -> rpc::frame::RequestItem<Vec<u8>> {
+fn ping_request(id: u64, text: &str) -> lateen::frame::RequestItem<Vec<u8>> {
     let req = PingServiceRequest::Ping(PingRequest { text: text.into() });
-    rpc::frame::RequestItem {
-        call: Some(rpc::CallId {
+    lateen::frame::RequestItem {
+        call: Some(lateen::CallId {
             session: 1,
             number: id,
         }),
@@ -375,7 +377,7 @@ fn ping_request(id: u64, text: &str) -> rpc::frame::RequestItem<Vec<u8>> {
 
 /// A batch holding just [`ping_request`].
 fn ping_frame(id: u64, text: &str) -> Vec<u8> {
-    rpc::frame::Batch::of(ping_request(id, text))
+    lateen::frame::Batch::of(ping_request(id, text))
         .to_bytes()
         .unwrap()
 }
@@ -383,14 +385,14 @@ fn ping_frame(id: u64, text: &str) -> Vec<u8> {
 /// A server answers every call in a batch, each with its own reply.
 #[tokio::test]
 async fn tcp_server_answers_each_call_in_a_batch() {
-    use rpc::framing::{read_frame, write_frame};
+    use lateen::framing::{read_frame, write_frame};
 
     let port = start_server().await;
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
     hello(&mut stream).await;
-    let batch = rpc::frame::Batch {
+    let batch = lateen::frame::Batch {
         origin: None,
         committed: None,
         items: vec![ping_request(1, "one"), ping_request(2, "two")],
@@ -416,25 +418,26 @@ async fn tcp_server_answers_each_call_in_a_batch() {
 }
 
 /// The only item of a batch the server sent.
-fn output_from(raw: Vec<u8>) -> rpc::frame::OutputItem<Vec<u8>> {
-    let batch = rpc::frame::Batch::<rpc::frame::OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
+fn output_from(raw: Vec<u8>) -> lateen::frame::OutputItem<Vec<u8>> {
+    let batch =
+        lateen::frame::Batch::<lateen::frame::OutputItem<Vec<u8>>>::from_bytes(raw).unwrap();
     let [item] = <[_; 1]>::try_from(batch.items).unwrap();
     item
 }
 
-fn reply_from(raw: Vec<u8>) -> rpc::frame::ReplyItem<Vec<u8>> {
+fn reply_from(raw: Vec<u8>) -> lateen::frame::ReplyItem<Vec<u8>> {
     match output_from(raw) {
-        rpc::frame::OutputItem::Reply(reply) => reply,
+        lateen::frame::OutputItem::Reply(reply) => reply,
         other => panic!("expected a reply, got {other:?}"),
     }
 }
 
 /// The reply in a response to a ping.
-fn ping_reply(response: rpc::frame::ReplyItem<Vec<u8>>) -> PingResponse {
-    let rpc::WireResponse::Ok(body) = response.payload else {
+fn ping_reply(response: lateen::frame::ReplyItem<Vec<u8>>) -> PingResponse {
+    let lateen::WireResponse::Ok(body) = response.payload else {
         panic!("expected WireResponse::Ok, got {:?}", response.payload);
     };
-    let mut reply = rpc::EncodedReply::<Postcard>::new(0, Ok(body));
+    let mut reply = lateen::EncodedReply::<Postcard>::new(0, Ok(body));
     let (PingServiceResponse::Ping(reply) | PingServiceResponse::Reject(reply)) =
         reply.read::<PingServiceRequest>().unwrap();
     reply.unwrap()
@@ -442,7 +445,7 @@ fn ping_reply(response: rpc::frame::ReplyItem<Vec<u8>>) -> PingResponse {
 
 #[tokio::test]
 async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
-    use rpc::framing::{read_frame, write_frame};
+    use lateen::framing::{read_frame, write_frame};
 
     let port = start_server().await;
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
@@ -465,7 +468,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
     let response = reply_from(raw);
     assert_eq!(response.call.number, 42);
     assert!(
-        matches!(response.payload, rpc::WireResponse::ProtocolError(_)),
+        matches!(response.payload, lateen::WireResponse::ProtocolError(_)),
         "expected WireResponse::ProtocolError, got {:?}",
         response.payload
     );
@@ -474,7 +477,7 @@ async fn tcp_undecodable_frame_with_readable_id_gets_protocol_error() {
 /// Yields the connections sent on its channel, then fails.
 struct ChannelListener(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
 
-impl rpc::Listener for ChannelListener {
+impl lateen::Listener for ChannelListener {
     type Io = tokio::io::DuplexStream;
 
     async fn accept(&mut self) -> std::io::Result<Self::Io> {
@@ -491,11 +494,11 @@ impl rpc::Listener for ChannelListener {
 
 #[tokio::test]
 async fn serve_listener_tells_queued_connections_it_is_going_away() {
-    use rpc::framing::read_frame;
+    use lateen::framing::read_frame;
 
     // Triggered before serving, so the connection is only reachable through
     // `accept_queued`.
-    let shutdown = rpc::Shutdown::new();
+    let shutdown = lateen::Shutdown::new();
     shutdown.trigger();
     let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
     let (mut client, server_end) = tokio::io::duplex(1024);
@@ -504,7 +507,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
     let server = tokio::spawn(
         Server::<Postcard>::new()
             .register(PingServiceDispatcher::new(EchoHandler))
-            .shutdown(shutdown.clone(), rpc::InFlight::Continue)
+            .shutdown(shutdown.clone(), lateen::InFlight::Continue)
             .serve_listener(ChannelListener(conn_rx)),
     );
 
@@ -517,7 +520,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
     assert!(
         matches!(
             going_away,
-            rpc::frame::OutputItem::Control(rpc::frame::ControlItem::GoingAway)
+            lateen::frame::OutputItem::Control(lateen::frame::ControlItem::GoingAway)
         ),
         "got {going_away:?}"
     );
@@ -532,7 +535,7 @@ async fn serve_listener_tells_queued_connections_it_is_going_away() {
 
 #[tokio::test]
 async fn serve_listener_serves_a_custom_listener_until_it_fails() {
-    use rpc::framing::{read_frame, write_frame};
+    use lateen::framing::{read_frame, write_frame};
 
     let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(
@@ -568,7 +571,7 @@ async fn tcp_pending_call_fails_when_server_disconnects() {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         hello(&mut stream).await;
-        let _ = rpc::framing::read_frame(&mut stream).await;
+        let _ = lateen::framing::read_frame(&mut stream).await;
     });
 
     let transport = TcpTransport::<Postcard>::connect(addr).await.unwrap();
@@ -584,7 +587,7 @@ async fn tcp_pending_call_fails_when_server_disconnects() {
     assert!(
         matches!(
             err,
-            rpc::CallError::Transport(rpc::TransportError::ConnectionClosed)
+            lateen::CallError::Transport(lateen::TransportError::ConnectionClosed)
         ),
         "got {:?}",
         err
@@ -656,7 +659,7 @@ async fn tcp_server_drops_connection_with_oversized_prefix() {
 
 /// A service whose handler panics, to check the server still answers.
 mod crashy {
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait Crashy {
         async fn boom(&self) -> Result<(), String>;
     }
@@ -691,7 +694,7 @@ async fn tcp_handler_panic_is_protocol_error() {
     .await
     .expect("no reply to a call whose handler panicked")
     .unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
     assert_eq!(msg, "handler panicked: Crashy.boom");
@@ -710,7 +713,7 @@ async fn tcp_handler_panic_is_protocol_error() {
 /// either returned a reply or panicked while polled. For the `Admit` methods,
 /// it is the admitting future that does.
 mod drop_panics {
-    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
+    use lateen::{Reply, ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Serialize};
     use std::{
         future::Future,
@@ -771,7 +774,7 @@ mod drop_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request<'a> = Request;
 
-        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
+        fn dispatch<'a>(&'a self, req: Request) -> lateen::BoxFuture<'a, Reply<'a, Request>> {
             let panic_in_poll = matches!(req, Request::PanicInPoll | Request::AdmitPanicInPoll);
             match req {
                 Request::Ok | Request::PanicInPoll => {
@@ -796,7 +799,7 @@ mod drop_panics {
 #[tokio::test]
 async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
     use drop_panics::Request;
-    use rpc::{CallError, ServiceRequest, Transport};
+    use lateen::{CallError, ServiceRequest, Transport};
 
     let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -837,7 +840,7 @@ async fn tcp_dispatch_future_panicking_on_drop_still_answers() {
 /// returns a future, or for `Admit`, while admitting. Generated dispatchers
 /// can't: their work is all inside the reply.
 mod dispatch_panics {
-    use rpc::{Reply, ServiceDispatcher, ServiceRequest};
+    use lateen::{Reply, ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -866,7 +869,7 @@ mod dispatch_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request<'a> = Request;
 
-        fn dispatch<'a>(&'a self, req: Request) -> rpc::BoxFuture<'a, Reply<'a, Request>> {
+        fn dispatch<'a>(&'a self, req: Request) -> lateen::BoxFuture<'a, Reply<'a, Request>> {
             match req {
                 Request::Boom => panic!("dispatch bug"),
                 Request::Admit => Box::pin(std::future::poll_fn(
@@ -879,7 +882,7 @@ mod dispatch_panics {
 
 /// A request whose `Deserialize` panics, before the handler is known.
 mod decode_panics {
-    use rpc::{ServiceDispatcher, ServiceRequest};
+    use lateen::{ServiceDispatcher, ServiceRequest};
     use serde::{Deserialize, Deserializer, Serialize};
 
     #[derive(Serialize)]
@@ -908,8 +911,11 @@ mod decode_panics {
     impl ServiceDispatcher for Dispatcher {
         type Request<'a> = Request;
 
-        fn dispatch<'a>(&'a self, _req: Request) -> rpc::BoxFuture<'a, rpc::Reply<'a, Request>> {
-            let reply: rpc::Reply<'_, Request> = Box::pin(std::future::ready(()));
+        fn dispatch<'a>(
+            &'a self,
+            _req: Request,
+        ) -> lateen::BoxFuture<'a, lateen::Reply<'a, Request>> {
+            let reply: lateen::Reply<'_, Request> = Box::pin(std::future::ready(()));
             Box::pin(std::future::ready(reply))
         }
     }
@@ -917,7 +923,7 @@ mod decode_panics {
 
 #[tokio::test]
 async fn tcp_dispatcher_panicking_in_dispatch_or_admission_is_protocol_error() {
-    use rpc::{CallError, ServiceRequest, Transport};
+    use lateen::{CallError, ServiceRequest, Transport};
 
     let server = Server::<Postcard>::new()
         .register(PingServiceDispatcher::new(EchoHandler))
@@ -994,12 +1000,12 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
     let client = BlobServiceClient::new(transport);
     let timeout = std::time::Duration::from_secs(10);
 
-    let too_big = (rpc::framing::DEFAULT_MAX_FRAME_SIZE + 1024) as u32;
+    let too_big = (lateen::framing::DEFAULT_MAX_FRAME_SIZE + 1024) as u32;
     let err = tokio::time::timeout(timeout, client.blob(too_big))
         .await
         .expect("oversized call hung")
         .unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {:?}", err);
     };
     assert!(msg.starts_with("response too large: "), "got {msg:?}");
@@ -1016,14 +1022,14 @@ async fn tcp_oversized_response_is_protocol_error_and_connection_survives() {
 /// reply to `reject`.
 struct WrongReply;
 
-impl rpc::ServiceDispatcher for WrongReply {
+impl lateen::ServiceDispatcher for WrongReply {
     type Request<'a> = PingServiceRequest;
 
     fn dispatch<'a>(
         &'a self,
         _req: PingServiceRequest,
-    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, PingServiceRequest>> {
-        let reply: rpc::Reply<'_, PingServiceRequest> = Box::pin(async {
+    ) -> lateen::BoxFuture<'a, lateen::Reply<'a, PingServiceRequest>> {
+        let reply: lateen::Reply<'_, PingServiceRequest> = Box::pin(async {
             PingServiceResponse::Reject(Ok(PingResponse {
                 echo: "wrong".into(),
             }))
@@ -1041,7 +1047,7 @@ async fn reply_to_another_method_is_protocol_error() {
         .ping(PingRequest { text: "x".into() })
         .await
         .unwrap_err();
-    let rpc::CallError::Protocol(msg) = err else {
+    let lateen::CallError::Protocol(msg) = err else {
         panic!("expected CallError::Protocol, got {err:?}");
     };
     assert_eq!(msg, "the server did not answer `ping` with its reply");

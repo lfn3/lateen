@@ -6,7 +6,7 @@
 What can go wrong with a call, and how each side notices a connection that
 has gone.
 
-Awaiting a client method gives `Result<T, rpc::CallError<E>>`, where `E` is the
+Awaiting a client method gives `Result<T, lateen::CallError<E>>`, where `E` is the
 error type from the trait. Your handler's `Err(e)` arrives as
 `CallError::Service(e)`; the other variants mean the call itself failed.
 
@@ -16,15 +16,15 @@ method still returns a `Result`, because the call itself can fail, but with
 `CallError<!>`: there is no `Service` error to handle.
 
 ```rust
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Clock {
     async fn now_millis(&self) -> u64;
     async fn tick(&self);
 }
 
-async fn read<T>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>>
+async fn read<T>(client: &ClockClient<T>) -> Result<u64, lateen::CallError<!>>
 where
-    T: rpc::Transport<Format = rpc::Postcard>,
+    T: lateen::Transport<Format = lateen::Postcard>,
 {
     client.tick().await?;
     client.now_millis().await
@@ -32,9 +32,9 @@ where
 ```
 
 ```rust
-use rpc::CallError;
+use lateen::CallError;
 
-async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<T>, key: &str) {
+async fn show<T: lateen::Transport<Format = lateen::Postcard>>(client: &KvStoreClient<T>, key: &str) {
     match client.get(Get { key: key.into() }).await {
         Ok(value) => println!("{key} = {value}"),
         Err(CallError::Service(KvError::NotFound(key))) => {

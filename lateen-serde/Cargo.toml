@@ -1,0 +1,21 @@
+[package]
+name = "lateen-serde"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+description = "The Postcard format for the lateen crate: carries any serde type."
+repository = "https://github.com/lfn3/lateen"
+
+[lints]
+workspace = true
+
+[dependencies]
+lateen-core = { path = "../lateen-core", version = "0.1.0" }
+postcard = { version = "1", features = ["alloc"] }
+serde = "1"
+thiserror = "2"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+hegeltest = "0.54"

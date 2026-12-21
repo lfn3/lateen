@@ -1,7 +1,7 @@
 // Tests for the encoded layer: wrapping an `EncodedTransport`, and answering
 // encoded requests with `Dispatchers`.
 
-use rpc::{
+use lateen::{
     Body, CallError, Dispatchers, EncodedTransport, Postcard, ServiceRequest, TransportError,
     WireResponse, codec, rpc,
 };

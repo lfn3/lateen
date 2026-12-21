@@ -16,7 +16,7 @@ run, which makes it safe to retry elsewhere. `serve` returns once every
 connection has closed.
 
 ```rust
-use rpc::{InFlight, Postcard, Server, Shutdown};
+use lateen::{InFlight, Postcard, Server, Shutdown};
 use std::time::Duration;
 
 #[tokio::main]
@@ -85,7 +85,7 @@ Here one trigger stops a server, a client of it, and a `DirectTransport`,
 each giving its requests 30 seconds:
 
 ```rust
-use rpc::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
+use lateen::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
 use std::time::Duration;
 use tokio::net::TcpListener;
 

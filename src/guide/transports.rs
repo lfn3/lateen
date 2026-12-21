@@ -8,7 +8,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
+//! use lateen::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
 //! use std::time::Instant;
 //!
 //! #[derive(Clone)]
@@ -68,7 +68,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Body, EncodedTransport, TransportError, WireResponse};
+//! use lateen::{Body, EncodedTransport, TransportError, WireResponse};
 //!
 //! #[derive(Clone)]
 //! pub struct Retry<T> {
