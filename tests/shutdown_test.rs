@@ -1,7 +1,7 @@
 //! What dropping each piece of a connection does, and the order that shuts
 //! one down without losing work.
 
-use rpc::{
+use lateen::{
     CallError, CarryMethod, Listener, Postcard, Server, TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
     framing::write_frame,
@@ -109,10 +109,10 @@ async fn start_run(c: &Connection) -> JoinHandle<Result<u32, CallError<!>>> {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
-    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
 }
@@ -356,10 +356,10 @@ async fn a_failed_connection_does_not_cancel_requests_under_serve() {
     }
     let mut stream = TcpStream::connect(addr).await.unwrap();
     hello(&mut stream).await;
-    write_frame(&mut stream, &request::<job::Run>(1, ()))
+    write_frame(&mut stream, &request::<job_methods::Run>(1, ()))
         .await
         .unwrap();
-    write_frame(&mut stream, &request::<job::Hold>(2, ()))
+    write_frame(&mut stream, &request::<job_methods::Hold>(2, ()))
         .await
         .unwrap();
     until(|| state.started.load(SeqCst) == 2).await;

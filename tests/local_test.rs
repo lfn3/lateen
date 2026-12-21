@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rpc::{CallError, Direct, InMemoryTransport, rpc};
+use lateen::{CallError, Direct, InMemoryTransport, rpc};
 use tokio::sync::{mpsc, oneshot};
 
 // Neither serializable nor cloneable, so only a local service can carry it.

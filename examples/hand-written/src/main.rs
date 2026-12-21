@@ -20,10 +20,10 @@
 //! so a client from one talks to a dispatcher from the other. Run it with
 //! `cargo run -p example-hand-written`.
 
-use rpc::{
-    BoxFuture, CallError, CanFail, CannotFail, Carry, CarryError, CarryReply, Format, Method,
-    Outcome, Postcard, ReadRequest, Reply, ReplyTo, Server, ServiceDispatcher, ServiceRequest,
-    TcpTransport, Transport, WriteReply, codec,
+use lateen::{
+    BoxFuture, CallError, Carry, CarryReply, Format, Method, Outcome, Postcard, ReadReplyError,
+    ReadRequest, ReadRequestError, Reply, ReplyTo, Response, Server, ServiceDispatcher,
+    ServiceRequest, TcpTransport, Transport, WriteReply, codec, method,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -37,40 +37,98 @@ pub enum CounterError {
 // ---- Methods ---------------------------------------------------------------
 
 // Methods are sent by their index, so both sides must number them the same
-// way. Their names don't matter on the wire. The types are never made: they
-// only name a method.
+// way. Their names don't matter on the wire. The types only name a method.
 
 /// `add`: adds to the total, and can fail.
-pub enum Add {}
+pub struct Add;
 
 /// `total`: takes no argument, and cannot fail.
-pub enum Total {}
+pub struct Total;
 
 impl Method for Add {
-    const SERVICE: &'static str = "Counter";
     const NAME: &'static str = "add";
     const INDEX: u32 = 0;
+    type Request = CounterRequest;
     type Arg<'a> = u64;
-    /// A method that can fail replies with its `Ok` value or its error.
-    type Returns = CanFail<u64, CounterError>;
-    type Response = CounterResponse;
+    /// The result, which may borrow from its frame for `'r`; this one
+    /// borrows nothing.
+    type Ok<'r> = u64;
+    type Err = CounterError;
 
-    fn wrap(reply: Outcome<Self>) -> CounterResponse {
-        CounterResponse::Add(reply)
+    fn wrap<'r>(outcome: Outcome<'r, Self>) -> Response<'r, CounterRequest>
+    where
+        Self: 'r,
+    {
+        CounterResponse::Add(outcome)
+    }
+
+    fn shorten<'a: 'b, 'b>(ok: &'b u64) -> &'b u64 {
+        ok
     }
 }
 
 impl Method for Total {
-    const SERVICE: &'static str = "Counter";
     const NAME: &'static str = "total";
     const INDEX: u32 = 1;
+    type Request = CounterRequest;
     /// A method without an argument sends `()`.
     type Arg<'a> = ();
-    type Returns = CannotFail<u64>;
-    type Response = CounterResponse;
+    type Ok<'r> = u64;
+    /// A method that cannot fail has the error `!`.
+    type Err = !;
 
-    fn wrap(reply: Outcome<Self>) -> CounterResponse {
-        CounterResponse::Total(reply)
+    fn wrap<'r>(outcome: Outcome<'r, Self>) -> Response<'r, CounterRequest>
+    where
+        Self: 'r,
+    {
+        CounterResponse::Total(outcome)
+    }
+
+    fn shorten<'a: 'b, 'b>(ok: &'b u64) -> &'b u64 {
+        ok
+    }
+}
+
+/// How `add`'s reply is written, in any format that carries the types
+/// involved: with `Postcard`, any serde type. A reply is the handler's `Ok`
+/// value or its `Err`, never the `Result`.
+impl<F: Format> CarryReply<F> for Add
+where
+    u64: Carry<F>,
+    CounterError: Carry<F>,
+{
+    fn write_reply(outcome: Outcome<'_, Self>) -> Result<Result<F::Body, F::Body>, F::Error> {
+        method::write_outcome::<F, _, _>(outcome)
+    }
+
+    /// Reads a reply. A result that borrows from its frame would borrow from
+    /// `reply` for `'r`; this one borrows nothing.
+    fn read_reply<'r>(
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<Outcome<'r, Self>, ReadReplyError<F::Error>>
+    where
+        Self: 'r,
+    {
+        method::read_outcome::<F, _, _>(reply)
+    }
+}
+
+impl<F: Format> CarryReply<F> for Total
+where
+    u64: Carry<F>,
+{
+    fn write_reply(outcome: Outcome<'_, Self>) -> Result<Result<F::Body, F::Body>, F::Error> {
+        method::write_infallible::<F, _>(outcome)
+    }
+
+    /// `total` cannot fail, so an error in place of its reply is refused.
+    fn read_reply<'r>(
+        reply: Result<F::Incoming<'r>, F::Incoming<'r>>,
+    ) -> Result<Outcome<'r, Self>, ReadReplyError<F::Error>>
+    where
+        Self: 'r,
+    {
+        method::read_infallible::<F, _>(reply)
     }
 }
 
@@ -87,8 +145,8 @@ pub enum CounterRequest {
 
 /// The reply to a `CounterRequest`, whichever method it answers.
 pub enum CounterResponse {
-    Add(Outcome<Add>),
-    Total(Outcome<Total>),
+    Add(Outcome<'static, Add>),
+    Total(Outcome<'static, Total>),
 }
 
 impl ServiceRequest for CounterRequest {
@@ -96,21 +154,19 @@ impl ServiceRequest for CounterRequest {
     const SERVICE: &'static str = "Counter";
     /// The methods, in the order of their indexes.
     const METHODS: &'static [&'static str] = &["add", "total"];
-    type Response = CounterResponse;
+    type Response<'r> = CounterResponse;
 }
 
-/// How each reply is written, in any format that carries the types
-/// involved: with `Postcard`, any serde type. Each method writes its own.
+/// How each reply is written: by its own method.
 impl<F: Format> WriteReply<F> for CounterRequest
 where
     u64: Carry<F>,
     CounterError: Carry<F>,
-    (): Carry<F>,
 {
     fn write_reply(reply: CounterResponse) -> Result<Result<F::Body, F::Body>, F::Error> {
         match reply {
-            CounterResponse::Add(reply) => <Add as CarryReply<F>>::write_reply(reply),
-            CounterResponse::Total(reply) => <Total as CarryReply<F>>::write_reply(reply),
+            CounterResponse::Add(outcome) => <Add as CarryReply<F>>::write_reply(outcome),
+            CounterResponse::Total(outcome) => <Total as CarryReply<F>>::write_reply(outcome),
         }
     }
 }
@@ -154,13 +210,13 @@ where
 {
     /// Each method's request is read with its own type, which gives it the
     /// right to answer.
-    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, CarryError<F::Error>> {
+    fn read_request(method: u32, msg: F::Incoming<'_>) -> Result<Self, ReadRequestError<F::Error>> {
         let read = match method {
             Add::INDEX => codec::read_call::<F, Add>(msg).map(|(n, reply)| Self::Add(n, reply)),
             Total::INDEX => codec::read_call::<F, Total>(msg).map(|((), reply)| Self::Total(reply)),
-            _ => return Err(CarryError::UnknownMethod),
+            _ => return Err(ReadRequestError::UnknownMethod),
         };
-        read.map_err(CarryError::Format)
+        read.map_err(ReadRequestError::Format)
     }
 }
 
@@ -209,12 +265,25 @@ where
     /// A method that can fail: the handler's error comes back as
     /// `CallError::Service`.
     pub async fn add(&self, amount: u64) -> Result<u64, CallError<CounterError>> {
-        self.transport.call::<Add>(amount).await
+        // The transport's error has no `Service` variant to convert, so it is
+        // widened.
+        let mut reply = self
+            .transport
+            .call::<Add>(amount)
+            .await
+            .map_err(CallError::widen)?;
+        // The reply arrives still encoded, and is read as `add`'s outcome.
+        reply
+            .read()
+            .map_err(CallError::widen)?
+            .map_err(CallError::Service)
     }
 
     /// A method that cannot fail and takes no argument.
     pub async fn total(&self) -> Result<u64, CallError<!>> {
-        self.transport.call::<Total>(()).await
+        let mut reply = self.transport.call::<Total>(()).await?;
+        let Ok(total) = reply.read()?;
+        Ok(total)
     }
 }
 
@@ -259,7 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpc::InMemoryTransport;
+    use lateen::InMemoryTransport;
 
     // `cargo test --workspace` runs every example this way, so CI catches an
     // example that no longer works.
@@ -271,7 +340,7 @@ mod tests {
     // The same trait written with `#[rpc]`. Its client must work against the
     // hand-written dispatcher, which shows the two produce the same frames.
     mod generated {
-        #[rpc::rpc]
+        #[lateen::rpc]
         pub trait Counter {
             async fn add(&self, amount: u64) -> Result<u64, super::CounterError>;
             async fn total(&self) -> u64;

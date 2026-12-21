@@ -7,7 +7,7 @@ use tokio::sync::watch;
 /// One method of every shape `#[rpc]` accepts: `Result<T, E>`,
 /// `Result<T, !>`, `Result<T, Infallible>`, plain `T`, `()`, and no
 /// argument, each sync or async.
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait KitchenSink {
     /// Halves an even number, and refuses an odd one.
     fn halve(&self, n: u32) -> Result<u32, String>;
@@ -147,7 +147,7 @@ impl KitchenSink for Sink {
 /// it: the same service, with some methods' types changed and one more
 /// method at the end.
 pub mod skew {
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait KitchenSink {
         /// `halve`, as if it could not fail.
         fn halve(&self, n: u32) -> u32;
@@ -168,7 +168,7 @@ pub mod skew {
 }
 
 /// A service no transport in the suite serves.
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Elsewhere {
     fn ping(&self) -> u32;
 }

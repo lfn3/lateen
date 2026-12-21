@@ -3,7 +3,7 @@
 //! themselves or to each other don't wait on themselves. Also the admission
 //! it shares with `InMemoryTransport`.
 
-use rpc::{
+use lateen::{
     BoxFuture, CallError, Direct, DirectBuilder, DirectTransport, InFlight, InMemoryTransport,
     Reply, ServiceDispatcher, Shutdown, Transport, TransportError, WeakDirectTransport, rpc,
 };

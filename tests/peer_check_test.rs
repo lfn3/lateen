@@ -1,7 +1,7 @@
 //! The peer check over TCP: peers connect only if they use the same format,
 //! in the same byte order, and a refused client has none of its requests run.
 
-use rpc::{
+use lateen::{
     CallError, Carry, CarryMethod, Fixed, Flat, Format, Method, Postcard, ReadRequest, Server,
     TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},
@@ -200,9 +200,9 @@ async fn a_client_of_another_byte_order_is_refused() {
             session: 1,
             number: 1,
         }),
-        service: counter::Bump::SERVICE.into(),
-        method: counter::Bump::INDEX,
-        body: <counter::Bump as CarryMethod<Flat>>::write_arg(()).unwrap(),
+        service: counter_methods::Bump::SERVICE.into(),
+        method: counter_methods::Bump::INDEX,
+        body: <counter_methods::Bump as CarryMethod<Flat>>::write_arg(()).unwrap(),
     });
     write_frame(&mut stream, &swapped_hello()).await.unwrap();
     write_frame(&mut stream, &request.to_bytes().unwrap())

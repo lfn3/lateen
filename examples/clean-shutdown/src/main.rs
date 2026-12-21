@@ -20,7 +20,7 @@
 //!
 //! Run it with `cargo run -p example-clean-shutdown`.
 
-use rpc::{CallError, Postcard, Server, Shutdown, TcpTransport, TransportError};
+use lateen::{CallError, InFlight, Postcard, Server, Shutdown, TcpTransport, TransportError};
 use std::{
     io,
     net::SocketAddr,
@@ -38,7 +38,7 @@ use tokio::{
     time,
 };
 
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Worker {
     /// Takes `ms` milliseconds, then returns how many calls have finished.
     async fn work(&self, ms: u64) -> u32;
@@ -128,10 +128,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let addr = listener.local_addr()?;
             let shutdown = Shutdown::new();
             let sleeper = Sleeper::default();
+            // Each connection gets 200 ms from the trigger.
+            let grace = InFlight::grace(|| time::sleep(Duration::from_millis(200)));
             let server = Server::<Postcard>::new()
                 .register(WorkerDispatcher::new(sleeper.clone()))
-                .with_graceful_shutdown(&shutdown)
-                .grace_period(Duration::from_millis(200));
+                .shutdown(shutdown.clone(), grace);
             let server = task::spawn_local(serve(server, listener, shutdown.clone()));
 
             let busy = connect(addr).await?;

@@ -1,9 +1,10 @@
 [workspace]
-members = [".", "rpc-core", "rpc-serde", "rpc-tcp", "rpc-macros", "examples/*"]
+members = [".", "lateen-core", "lateen-serde", "lateen-tcp", "lateen-macros", "examples/*"]
 resolver = "2"
 
 [workspace.package]
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
 
 # Lints shared by every crate in the workspace. Crates opt in with
 # `[lints] workspace = true`.
@@ -14,17 +15,18 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [package]
-name = "rpc"
+name = "lateen"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+license.workspace = true
 description = "A small, typed RPC library: describe a service as a trait and get a client and dispatcher over TCP or in memory."
-repository = "https://github.com/lfn3/rust-messaging"
+repository = "https://github.com/lfn3/lateen"
 readme = "README.md"
 # What goes into the published crate. docs/ holds files the crate docs include;
 # docs/kv.rs is a symlink to the kv-store example, which cargo would otherwise
 # leave out because it belongs to another package.
-include = ["/src", "/tests", "/docs", "/README.md"]
+include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [lints]
 workspace = true
@@ -32,15 +34,15 @@ workspace = true
 [features]
 default = ["serde", "tcp"]
 # The Postcard format, for messages that implement serde's traits.
-serde = ["dep:rpc-serde"]
+serde = ["dep:lateen-serde"]
 # The TCP transport and server.
-tcp = ["dep:rpc-tcp"]
+tcp = ["dep:lateen-tcp"]
 
 [dependencies]
-rpc-core = { path = "rpc-core", version = "0.1.0" }
-rpc-macros = { path = "rpc-macros", version = "0.1.0" }
-rpc-serde = { path = "rpc-serde", version = "0.1.0", optional = true }
-rpc-tcp = { path = "rpc-tcp", version = "0.1.0", optional = true }
+lateen-core = { path = "lateen-core", version = "0.1.0" }
+lateen-macros = { path = "lateen-macros", version = "0.1.0" }
+lateen-serde = { path = "lateen-serde", version = "0.1.0", optional = true }
+lateen-tcp = { path = "lateen-tcp", version = "0.1.0", optional = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

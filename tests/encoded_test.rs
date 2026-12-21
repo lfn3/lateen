@@ -1,7 +1,7 @@
 // Tests for the encoded layer: wrapping an `EncodedTransport`, and answering
 // encoded requests with `Dispatchers`.
 
-use rpc::{
+use lateen::{
     Body, CallError, Dispatchers, EncodedTransport, Method, Postcard, TransportError, WireResponse,
     codec, rpc,
 };
@@ -192,9 +192,11 @@ async fn gives_up_after_its_attempts() {
 async fn dispatchers_refuse_an_unknown_service() {
     let dispatchers =
         Dispatchers::<Postcard>::new().register(TallyDispatcher::new(Runs::default()));
-    let body = codec::encode_request::<Postcard, tally::Bump>(1).unwrap();
+    let body = codec::encode_request::<Postcard, tally_methods::Bump>(1).unwrap();
 
-    let reply = dispatchers.answer("Nope", tally::Bump::INDEX, body).await;
+    let reply = dispatchers
+        .answer("Nope", tally_methods::Bump::INDEX, body)
+        .await;
     assert!(matches!(
         reply,
         WireResponse::ProtocolError(msg) if msg == "unknown service: Nope"

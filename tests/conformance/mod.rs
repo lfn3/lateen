@@ -9,7 +9,7 @@
 //! a Hegel test that draws the ops with [`ops`]. A transport in a crate of
 //! its own takes this module from the workspace with
 //! `#[path = "../../tests/conformance/mod.rs"] mod conformance;`, given
-//! dev-dependencies on `rpc`, `hegeltest`, `tokio` and `futures-util`.
+//! dev-dependencies on `lateen`, `hegeltest`, `tokio` and `futures-util`.
 //! [`check_carry`] checks a format the same way, without a transport.
 
 pub mod model;
@@ -17,14 +17,14 @@ pub mod service;
 
 use futures_util::FutureExt;
 use hegel::generators::{self as gs, PrintableGenerator};
-use model::{Expected, Outcome, Raw, Stray, blob_outcome};
-use rpc::{
-    BoxFuture, Carry, CarryMethod, CarryReply, EncodedTransport, Format, Method, ReadRequest,
-    ServiceRequest, Transport, TransportError, WireResponse, WriteReply,
+use lateen::{
+    BoxFuture, Carry, CarryMethod, CarryReply, EncodedReply, EncodedTransport, Format, Method,
+    OwnedReply, ReadRequest, ServiceRequest, Transport, TransportError, WireResponse, WriteReply,
 };
+use model::{Expected, Outcome, Raw, Stray, blob_outcome};
 use service::{
     ElsewhereClient, Entry, KitchenSinkClient, KitchenSinkRequest, KitchenSinkResponse,
-    kitchen_sink, skew,
+    kitchen_sink_methods, skew,
 };
 use std::{
     convert::Infallible, future::Future, marker::PhantomData, panic::AssertUnwindSafe,
@@ -96,7 +96,7 @@ impl Caps {
     pub const TCP: Self = Self {
         panics: Panics::FailTheCall,
         fire_and_forget: Delivery::Remote,
-        reply_limit: Some(rpc::framing::DEFAULT_MAX_FRAME_SIZE),
+        reply_limit: Some(lateen::framing::DEFAULT_MAX_FRAME_SIZE),
     };
 }
 
@@ -241,7 +241,7 @@ async fn caught(f: impl Future<Output = Outcome>) -> Outcome {
 }
 
 fn sent(result: Result<(), TransportError>) -> Outcome {
-    Outcome::of(result.map_err(rpc::CallError::<!>::Transport))
+    Outcome::of(result.map_err(lateen::CallError::<!>::Transport))
 }
 
 struct Runner<T: Transport, E> {
@@ -545,7 +545,7 @@ where
     fn write<F: Format, M: CarryMethod<F>>(arg: M::Arg<'_>) -> (u32, F::Body) {
         (M::INDEX, M::write_arg(arg).expect("the request encodes"))
     }
-    use kitchen_sink as m;
+    use kitchen_sink_methods as m;
     match call.clone() {
         Call::Halve(n) => write::<F, m::Halve>(n),
         Call::Shout(text) => write::<F, m::Shout>(text),
@@ -570,11 +570,15 @@ where
     String: Carry<F>,
     Vec<u8>: Carry<F>,
 {
-    fn read<F: Format, M: CarryReply<F>>(written: Result<F::Body, F::Body>) -> rpc::Outcome<M> {
-        M::read_reply(written).expect("the reply decodes")
+    fn read<F: Format, M: CarryReply<F> + OwnedReply>(
+        written: Result<F::Body, F::Body>,
+    ) -> Result<M::Owned, M::Err> {
+        let mut reply = EncodedReply::<M, F>::new(written);
+        let outcome = reply.read().expect("the reply decodes");
+        outcome.map(M::owned)
     }
     use KitchenSinkResponse as R;
-    use kitchen_sink as m;
+    use kitchen_sink_methods as m;
     match method {
         m::Halve::INDEX => R::Halve(read::<F, m::Halve>(written)),
         m::Shout::INDEX => R::Shout(read::<F, m::Shout>(written)),
