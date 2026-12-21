@@ -80,7 +80,7 @@ pub trait Flat<'a>: Sized {
 
     /// Reads `n` items of a list, borrowed for `'a`.
     // Overridden by `Fixed` types, which borrow the items in place. Others
-    // are built in the reader's scratch memory, which never runs destructors.
+    // end in the reader's scratch memory, which never runs destructors.
     #[doc(hidden)]
     fn read_items(r: &mut Reader<'a>, n: usize) -> Result<&'a [Self], FlatError>
     where
@@ -92,17 +92,12 @@ pub trait Flat<'a>: Sized {
                 "a borrowed list (`&'a [T]`) can't hold items that own data; use `Vec<T>`"
             )
         };
+        // Read on the heap, which frees the room a list outgrows, then moved
+        // to scratch at its length: scratch can't free, so a list grown there
+        // would keep every room it outgrew.
         let scratch: &'a Scratch = r.scratch;
-        r.nested(|r| {
-            let mut items =
-                bumpalo::collections::Vec::with_capacity_in(r.capacity::<Self>(n), &scratch.0);
-            for _ in 0..n {
-                let start = r.pos;
-                items.push(Self::read(r)?);
-                r.check_item(n, start)?;
-            }
-            Ok(items.into_bump_slice())
-        })
+        let items = r.read_vec(n)?;
+        Ok(&*scratch.0.alloc_slice_fill_iter(items))
     }
 }
 
@@ -328,6 +323,25 @@ impl<'a> Reader<'a> {
     // `n` is untrusted, so the room is no more bytes than are left.
     fn capacity<T>(&self, n: usize) -> usize {
         n.min(self.remaining() / size_of::<T>().max(1))
+    }
+
+    /// Reads the `n` items of a list, in a `Vec` with room for no more.
+    fn read_vec<T: Flat<'a>>(&mut self, n: usize) -> Result<Vec<T>, FlatError> {
+        self.nested(|r| {
+            let mut items = Vec::with_capacity(r.capacity::<T>(n));
+            for _ in 0..n {
+                if items.len() == items.capacity() {
+                    // Doubles, as `push` would, but never past `n`: room for
+                    // items the list doesn't have would multiply the memory
+                    // of items larger in memory than on the wire.
+                    items.reserve_exact(items.len().clamp(1, n - items.len()));
+                }
+                let start = r.pos;
+                items.push(T::read(r)?);
+                r.check_item(n, start)?;
+            }
+            Ok(items)
+        })
     }
 
     /// Counts an item of a list of `n`, read from `start`, against the limit
@@ -711,12 +725,11 @@ mod tests {
     #[hegel::test(test_cases = 300)]
     fn reading_untrusted_bytes_holds_memory_linear_in_their_length(tc: TestCase) {
         // Each item read here takes at least 4 bytes, and at most 24 in
-        // memory (a `String`), and a list's room may double past its items.
-        // A borrowed list also keeps the room it outgrew, in scratch memory
-        // that grows by doubling chunks. Types whose items are larger in
-        // memory than on the wire, such as `Option<[u8; 1024]>`, need more.
-        const OWNED: usize = 16;
-        const BORROWED: usize = 40;
+        // memory (a `String`). A borrowed list's items are held twice while
+        // they move to scratch memory, whose chunks may round up to twice
+        // their size. Types whose items are larger in memory than on the
+        // wire, such as `Option<[u8; 1024]>`, need more.
+        const HELD: usize = 16;
         const FIRST_CHUNK: usize = 1024;
         let bytes = untrusted(&tc);
         let buf = aligned(&bytes);
@@ -733,16 +746,12 @@ mod tests {
             peak_reading(|s| drop(read::<&[&[u32]]>(bytes, s))),
             peak_reading(|s| drop(read::<&[Option<&str>]>(bytes, s))),
         ];
-        let ratio = |peaks: &[usize], k: usize| {
-            let most = peaks.iter().copied().max().unwrap_or(0);
-            #[allow(clippy::cast_precision_loss)]
-            let ratio = most as f64 / (k * bytes.len() + FIRST_CHUNK) as f64;
-            ratio
-        };
-        let (owned_ratio, borrowed_ratio) = (ratio(&owned, OWNED), ratio(&borrowed, BORROWED));
-        tc.target(owned_ratio.max(borrowed_ratio));
+        let most = owned.iter().chain(&borrowed).copied().max().unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = most as f64 / (HELD * bytes.len() + FIRST_CHUNK) as f64;
+        tc.target(ratio);
         assert!(
-            owned_ratio <= 1.0 && borrowed_ratio <= 1.0,
+            ratio <= 1.0,
             "{} bytes held {owned:?} owned, {borrowed:?} borrowed",
             bytes.len()
         );

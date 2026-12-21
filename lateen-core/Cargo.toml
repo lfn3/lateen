@@ -20,7 +20,7 @@ thiserror = "2"
 # Checks fixed-size messages, which derive its traits.
 zerocopy = "0.8"
 # Scratch memory for lists of variable-size items read in place.
-bumpalo = { version = "3", features = ["collections"] }
+bumpalo = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
