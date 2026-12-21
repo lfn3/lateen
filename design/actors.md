@@ -175,7 +175,10 @@ or any transport), or `cx.tell_self(req)`.
   - Each batch takes up to half its requests from the actor's own queue,
     oldest first, and the rest from the mailbox, so an actor that floods
     itself still serves its senders, and senders that keep the mailbox full
-    don't starve what it told itself. Tests check both.
+    don't starve what it told itself. With an odd `max_batch` the two take
+    turns at the odd place, so with batches of one they alternate; review
+    found that rounding the half up starved the mailbox there. Tests check
+    each.
   - The queue is unbounded: it holds only what the actor's own handlers
     told it.
   - `tell_self` drops the request in the cases where the mailbox would

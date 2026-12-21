@@ -120,6 +120,7 @@ impl MailboxConfig {
             batch: VecDeque::new(),
             max_batch: self.max_batch.max(1),
             max_outgoing: self.max_outgoing.max(1),
+            self_first: true,
             phase: Phase::Running(self.shutdown.map(|(shutdown, in_flight)| {
                 let triggered: BoxFuture<'static, ()> = Box::pin(shutdown.triggered());
                 (triggered, in_flight)
@@ -169,6 +170,10 @@ struct Driver<A: Actor<S>, S: ServiceRequest + 'static> {
     batch: VecDeque<Letter<S, A::Reply>>,
     max_batch: usize,
     max_outgoing: usize,
+    // Whether the actor's own queue gets the odd place in the next batch:
+    // they take turns, so with batches of one neither keeps the other
+    // waiting.
+    self_first: bool,
     phase: Phase,
 }
 
@@ -238,9 +243,14 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
     /// rest from the mailbox, freeing each letter's place, and then from
     /// what the actor told itself again if the mailbox had too few. Returns
     /// how many it took.
+    ///
+    /// For an odd `max_batch`, the two sides take turns to get the odd
+    /// place, so with batches of one they alternate.
     fn take(&mut self, task: &mut task::Context<'_>) -> usize {
         let start = self.batch.len();
-        self.take_from_self(self.max_batch.div_ceil(2));
+        let share = (self.max_batch + usize::from(self.self_first)) / 2;
+        self.self_first = !self.self_first;
+        self.take_from_self(share);
         while self.batch.len() < self.max_batch
             && let Some(mail) = &mut self.mail
         {

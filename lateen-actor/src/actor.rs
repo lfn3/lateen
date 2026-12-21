@@ -291,7 +291,9 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Context<A, S> {
     /// It doesn't go through the mailbox, so it never waits for room, and
     /// an actor can tell itself any number of times from one handler. Each
     /// batch takes up to half its requests from these, the oldest first, and
-    /// the rest from the mailbox, so neither keeps the other waiting.
+    /// the rest from the mailbox, so neither keeps the other waiting. With
+    /// an odd [`max_batch`](crate::MailboxConfig::max_batch) the two take
+    /// turns at the odd place, so batches of one alternate.
     ///
     /// It is dropped, as a failed [`tell`](Self::tell) is, if the mailbox
     /// would refuse it: once the actor is shutting down or stopping, or no

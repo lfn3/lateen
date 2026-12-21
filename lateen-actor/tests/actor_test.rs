@@ -388,6 +388,44 @@ async fn an_actor_busy_telling_itself_still_takes_from_its_mailbox() {
 }
 
 #[tokio::test]
+async fn an_actor_that_tells_itself_forever_still_takes_from_its_mailbox_one_at_a_time() {
+    // With batches of one, the actor's own queue and the mailbox take turns.
+    let (actor, mut done) = relay(tight());
+    let actor = RelayClient::new(actor);
+    // Never ends: each `count` tells itself the next.
+    actor.count(u32::MAX).await.unwrap();
+    actor.ping(7).fire_and_forget().await.unwrap();
+    assert_eq!(within(done.recv()).await, Some(7));
+    // And again, from a call that waits for its answer.
+    within(actor.ping(8)).await.unwrap();
+    assert_eq!(within(done.recv()).await, Some(8));
+}
+
+#[tokio::test]
+async fn senders_that_keep_the_mailbox_full_do_not_starve_what_an_actor_told_itself() {
+    let (actor, mut done) = relay(tight());
+    // Each keeps sending, so the mailbox of one is never empty for long.
+    let flooders: Vec<_> = (0..4)
+        .map(|_| {
+            let actor = RelayClient::new(actor.clone());
+            tokio::spawn(async move {
+                loop {
+                    let _ = actor.ping(1).fire_and_forget().await;
+                }
+            })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    // A chain of ten tells to itself, which reports 0 when it ends.
+    RelayClient::new(actor).count(10).await.unwrap();
+    // One deadline for the whole wait: the flooders' pings keep arriving.
+    within(async { while done.recv().await != Some(0) {} }).await;
+    for flooder in flooders {
+        flooder.abort();
+    }
+}
+
+#[tokio::test]
 async fn an_actor_that_tells_itself_forever_still_stops() {
     // Once every reference is dropped.
     let (done, _reported) = mpsc::unbounded_channel();
