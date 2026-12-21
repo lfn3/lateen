@@ -1,9 +1,11 @@
 name: CI
 
+# Automatic runs are off until the repository is public, where Actions minutes
+# are free. To turn them back on, restore:
+#   push:
+#     branches: [main]
+#   pull_request:
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
