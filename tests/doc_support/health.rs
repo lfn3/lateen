@@ -1,4 +1,4 @@
-// Shared setup for the crate-level doc examples in src/lib.rs; see kv.rs.
+// Shared setup for the doc examples in src/guide/services.rs; see kv.rs.
 // Keep in step with the `Health` example there.
 
 #[lateen::rpc]

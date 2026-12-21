@@ -1,6 +1,6 @@
-// Shared setup for the crate-level doc examples in src/lib.rs. Those examples
-// pull this file in through a hidden `include!` line, so the README can show
-// each step on its own while every example still compiles and runs.
+// Shared setup for the doc examples in src/lib.rs and src/guide. Those
+// examples pull this file in through a hidden `include!` line, so the docs can
+// show each step on its own while every example still compiles and runs.
 //
 // The key-value store itself is docs/kv.rs, a symlink to the kv-store example's
 // kv.rs, so the docs and that example cannot drift apart. Only helpers the doc
