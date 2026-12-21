@@ -3,17 +3,15 @@
 
 use crate::{
     actor::{Actor, Batch, Context},
-    reference::{ActorRef, Letter, Queued, ReplySender, Shared, WeakActorRef},
+    reference::{ActorRef, Letter, ReplySender, Shared, WeakActorRef},
 };
-use async_lock::Semaphore;
-use futures_channel::mpsc::{self, UnboundedReceiver};
 use futures_util::{FutureExt, StreamExt};
-use lateen::{BoxFuture, CallError, InFlight, ServiceRequest, Shutdown, TransportError};
+use lateen::{BoxFuture, CallError, InFlight, ServiceRequest, Shutdown, TransportError, queue};
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     panic::{self, AssertUnwindSafe},
-    sync::{Arc, Weak},
+    sync::Arc,
     task::{self, Poll},
 };
 
@@ -110,10 +108,9 @@ impl MailboxConfig {
         S: ServiceRequest + 'static,
         A: Actor<S>,
     {
-        let (queue, mail) = mpsc::unbounded();
+        let (queue, mail) = queue::bounded(self.queue_len);
         let shared = Arc::new(Shared {
             queue,
-            room: Arc::new(Semaphore::new(self.queue_len.max(1))),
             shutdown: self.shutdown.as_ref().map(|(shutdown, _)| shutdown.clone()),
         });
         let driver = Driver {
@@ -127,7 +124,6 @@ impl MailboxConfig {
                 let triggered: BoxFuture<'static, ()> = Box::pin(shutdown.triggered());
                 (triggered, in_flight)
             })),
-            shared: Arc::downgrade(&shared),
         };
         (ActorRef::new(shared), drive(driver))
     }
@@ -167,15 +163,13 @@ struct Driver<A: Actor<S>, S: ServiceRequest + 'static> {
     actor: Option<A>,
     cx: Context<A, S>,
     // `None` once the mailbox has closed and run dry.
-    mail: Option<UnboundedReceiver<Queued<S, A::Reply>>>,
+    mail: Option<queue::Receiver<Letter<S, A::Reply>>>,
     // Taken from the mailbox for the next `handle_batch`; kept to reuse its
     // memory.
     batch: VecDeque<Letter<S, A::Reply>>,
     max_batch: usize,
     max_outgoing: usize,
     phase: Phase,
-    // Weak, so the driver doesn't keep its own mailbox open.
-    shared: Weak<Shared<S, A::Reply>>,
 }
 
 /// Runs `driver` until the actor stops.
@@ -224,8 +218,8 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
             && triggered.poll_unpin(task).is_ready()
         {
             let deadline = in_flight.until_cancelled();
-            if let Some(shared) = self.shared.upgrade() {
-                shared.close();
+            if let Some(mail) = &mut self.mail {
+                mail.close();
             }
             self.phase = Phase::Draining(deadline);
         }
@@ -246,7 +240,7 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
             && let Some(mail) = &mut self.mail
         {
             match mail.poll_next_unpin(task) {
-                Poll::Ready(Some(Queued { letter, .. })) => {
+                Poll::Ready(Some(letter)) => {
                     self.batch.push_back(letter);
                     taken += 1;
                 }
@@ -277,9 +271,6 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
     /// Stops the actor: closes the mailbox, fails the calls left in it with
     /// `error()`, drops the tells waiting to go out, and drops the actor.
     fn stop(&mut self, error: fn() -> TransportError) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.close();
-        }
         let fail = |reply: Option<ReplySender<A::Reply>>| {
             if let Some(reply) = reply {
                 let _ = reply.send(Err(CallError::Transport(error())));
@@ -289,8 +280,9 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
             fail(letter.reply);
         }
         if let Some(mut mail) = self.mail.take() {
-            // Closed above, so this ends once the letters queued are taken.
-            while let Ok(Queued { letter, .. }) = mail.try_recv() {
+            // Closed first, so this ends once the letters queued are taken.
+            mail.close();
+            while let Some(letter) = mail.try_recv() {
                 fail(letter.reply);
             }
         }

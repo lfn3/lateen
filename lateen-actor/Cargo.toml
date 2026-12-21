@@ -23,7 +23,6 @@ lateen = { path = "..", version = "0.1.0", default-features = false }
 # Runtime-agnostic channels and semaphore, as lateen-core uses.
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-async-lock = "3"
 tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]

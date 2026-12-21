@@ -1,14 +1,10 @@
 //! The sending side of a mailbox: [`ActorRef`], [`WeakActorRef`] and
 //! [`Mailbox`], and the bounded queue they share with the actor's driver.
 
-use async_lock::{Semaphore, SemaphoreGuardArc};
-use futures_channel::{
-    mpsc::UnboundedSender,
-    oneshot::{self, Receiver},
-};
+use futures_channel::oneshot::{self, Receiver};
 use lateen::{
     BoxFuture, CallError, Flush, Owned, OwnedResponse, ReadReply, Reply, ServiceDispatcher,
-    ServiceRequest, Shutdown, Tell, Transport, TransportError,
+    ServiceRequest, Shutdown, Tell, Transport, TransportError, queue,
 };
 use std::{
     fmt,
@@ -26,26 +22,15 @@ pub(crate) struct Letter<S, H> {
     pub(crate) reply: Option<ReplySender<H>>,
 }
 
-/// A letter in the mailbox, holding its place until the actor takes it.
-pub(crate) struct Queued<S, H> {
-    pub(crate) letter: Letter<S, H>,
-    pub(crate) _room: SemaphoreGuardArc,
-}
-
 /// What every reference to one actor shares.
 pub(crate) struct Shared<S, H> {
-    // Unbounded: `room` bounds it. A sender takes its place before sending,
-    // and the driver frees it as it takes the letter, as `DirectTransport`
-    // does.
-    pub(crate) queue: UnboundedSender<Queued<S, H>>,
-    pub(crate) room: Arc<Semaphore>,
+    // The mailbox. A sender takes its place before sending, and the driver
+    // frees it as it takes the letter, as for `DirectTransport`'s tells.
+    pub(crate) queue: queue::Sender<Letter<S, H>>,
     // Checked by senders, so a request made after the trigger is refused
     // even before the driver has seen it.
     pub(crate) shutdown: Option<Shutdown>,
 }
-
-// More permits than senders can be waiting for: adding them wakes every one.
-const WAKE_EVERY_SENDER: usize = usize::MAX >> 2;
 
 impl<S, H> Shared<S, H> {
     fn is_shutting_down(&self) -> bool {
@@ -62,32 +47,22 @@ impl<S, H> Shared<S, H> {
         }
     }
 
-    /// Closes the mailbox: later requests are refused, and senders waiting
-    /// for room wake to find it closed. Letters already queued stay for the
-    /// driver.
-    pub(crate) fn close(&self) {
-        self.queue.close_channel();
-        self.room.add_permits(WAKE_EVERY_SENDER);
-    }
-
     /// Puts `letter` in the mailbox once there is room for it.
     async fn enqueue(&self, letter: Letter<S, H>) -> Result<(), TransportError> {
         if self.queue.is_closed() || self.is_shutting_down() {
             return Err(self.refusal());
         }
-        let room = self.room.acquire_arc().await;
-        // Closing frees places to wake the senders waiting for one.
-        if self.queue.is_closed() || self.is_shutting_down() {
+        let Ok(place) = self.queue.reserve().await else {
             return Err(self.refusal());
+        };
+        // The trigger may have come while this waited, before the driver
+        // closed the mailbox.
+        if self.is_shutting_down() {
+            return Err(TransportError::ShuttingDown);
         }
-        // Fails only if the mailbox closed since the check above, so the
+        // Fails only if the mailbox closed since the place was taken, so the
         // letter was not queued and will not be handled.
-        self.queue
-            .unbounded_send(Queued {
-                letter,
-                _room: room,
-            })
-            .map_err(|_| self.refusal())
+        place.put(letter).map_err(|_| self.refusal())
     }
 
     /// Queues `req` as a call, returning where its reply will arrive.

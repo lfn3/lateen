@@ -61,7 +61,8 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
 | Many instances of one service | not designed yet | see [open questions](#open-questions) |
 
-A1's first part is built on these with no change to core. Actor-to-actor
+A1's first part is built on these, and its one change to core was a general
+one: making `DirectTransport`'s bounded queue public (#95). Actor-to-actor
 tells needed a tell that queues rather than runs the receiver, for the
 reason given under stage 2a. An actor reference gets that from its mailbox,
 and the direct transport gives it to a service reached by name.

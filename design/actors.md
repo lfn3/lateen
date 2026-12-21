@@ -21,8 +21,9 @@ From the roadmap: an actor library on `lateen`, in which
 
 ## Settled
 
-Everything here is built and tested in the first PR. It needed no change to
-core.
+Everything here is built and tested in the first PR. Its one change to core
+is general: the bounded queue `DirectTransport` already used is now public,
+as `lateen::queue` (#95), and the mailbox is built on it.
 
 ### The crate
 
@@ -95,14 +96,15 @@ MSRV.)
 
 ### The mailbox
 
-The queue is the one `DirectTransport` uses: an unbounded channel bounded by
-a semaphore. A sender takes a place (a permit) before sending, and the
-driver frees it as it takes the request. So:
+The mailbox is a `lateen::queue::bounded` queue, the one `DirectTransport`
+queues its tells in. A sender takes a place before sending, and the driver
+frees it as it takes the request. So:
 
 - a full mailbox makes its senders wait, and the pressure reaches them;
 - requests from one task arrive in the order it sent them;
-- closing the channel and adding permits wakes every waiting sender to find
-  it closed.
+- the driver closes it from its end, on a trigger or when it stops, which
+  wakes every waiting sender to find it closed, and still takes what was
+  queued.
 
 **`Mailbox<S, H>` is the dispatcher.** `actor_ref.mailbox()` returns a
 `ServiceDispatcher<Request = S>` whose admit step puts the request in the
@@ -175,8 +177,8 @@ mirrors core: `DirectBuilder::build` and `TcpTransport::from_stream` return
 their drivers, and `tests/no_spawn_test.rs` holds core to it. The reasons
 carry over:
 
-- **Runtime-agnostic.** The crate's channels and semaphore come from
-  `futures-channel` and `async-lock`, as core's do. A test runs an actor and
+- **Runtime-agnostic.** The mailbox is core's queue, and the reply
+  channels come from `futures-channel`, as core's do. A test runs an actor and
   its callers on one thread with a hand-written `block_on` and no runtime
   at all.
 - **The caller chooses where it runs:** a `JoinSet`, a `LocalSet`, a task
