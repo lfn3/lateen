@@ -133,11 +133,14 @@ The future, the driver, owns the actor. Each time it is polled it:
 2. sends what handlers queued (see [sending](#sending-from-a-handler)),
    in order, until one has to wait;
 3. unless too many sends are waiting, takes up to `max_batch` requests,
-   whatever is ready, and calls `handle_batch` once;
+   whatever is ready, and calls `handle_batch` once. Up to half of a batch
+   comes from what the actor told itself (see
+   [sending](#sending-from-a-handler)), and the rest from the mailbox;
 4. sends again, so a tell that needn't wait goes at once;
 5. finishes once the mailbox has closed and run dry and nothing is left to
-   send. Otherwise, if it took a full batch, it wakes itself and yields, so
-   a busy actor doesn't hold its thread.
+   send. Otherwise, if it took a full batch, or the actor told itself
+   something, it wakes itself and yields, so a busy actor doesn't hold its
+   thread.
 
 Nothing waits on a timer. A batch is whatever is ready, so the batches grow
 under load and shrink to one when the actor is idle. A test checks both.
@@ -160,9 +163,28 @@ or any transport), or `cx.tell_self(req)`.
   it sent them.
 - While they wait, the actor goes on taking requests, so a send into a full
   mailbox never stops the actor that sent it from draining its own. That is
-  what keeps two actors that tell each other, or an actor that tells itself,
-  from waiting on each other. Tests check both with mailboxes of one, and an
-  actor that tells itself a hundred times from one handler.
+  what keeps two actors that tell each other from waiting on each other. A
+  test checks it with mailboxes of one.
+- `cx.tell_self(req)` doesn't go out at all. It joins a queue of the
+  actor's own, which the driver takes from beside the mailbox, so it never
+  waits for room. A tell to itself through the mailbox could: once its
+  mailbox is full and `max_outgoing` sends are waiting, the actor stops
+  taking requests, and only taking one would make room for the oldest
+  send. Code review on this PR found that hang (two `tell_self`s with
+  `queue_len(1)` and `max_outgoing(1)`, or 2048 with the defaults).
+  - Each batch takes up to half its requests from the actor's own queue,
+    oldest first, and the rest from the mailbox, so an actor that floods
+    itself still serves its senders, and senders that keep the mailbox full
+    don't starve what it told itself. Tests check both.
+  - The queue is unbounded: it holds only what the actor's own handlers
+    told it.
+  - `tell_self` drops the request in the cases where the mailbox would
+    refuse it: once the actor is shutting down or stopping, or no
+    `ActorRef` is left. So an actor that tells itself forever still stops,
+    which a test checks both ways.
+  - `cx.tell(&myself, req)` with the actor's own reference goes through the
+    mailbox and can still hang that way. The docs of `cx.myself()` say to
+    use `tell_self`.
 - Once `max_outgoing` sends are waiting, the actor stops taking requests,
   so a recipient that falls behind slows the actors that feed it, and they
   slow their senders. A test stops one actor's recipient and checks that
@@ -246,7 +268,7 @@ The roadmap's table, as built:
 
 | Wait | Status |
 |---|---|
-| A tell waits for the receiver to run | **Avoided.** A tell returns once queued. A handler's tells go out after it returns, on the actor's task, while the actor keeps draining its own mailbox. Tested with two actors, and with one telling itself, through mailboxes of one. |
+| A tell waits for the receiver to run | **Avoided.** A tell returns once queued. A handler's tells go out after it returns, on the actor's task, while the actor keeps draining its own mailbox. A tell to itself never waits for room. Tested with two actors through mailboxes of one, and with one telling itself more than its mailbox and `max_outgoing` hold. |
 | A asks B while B asks A | **Avoided so far by having no ask.** A handler can't await, and there is no `cx.then` yet. Outside callers can ask, from their own tasks. |
 | An exclusive async handler waits on another actor | **Not built.** There are no async handlers. |
 | A cycle of full bounded queues | **Open, as in the roadmap.** See below. |

@@ -96,8 +96,9 @@ async fn reply<H>(receiver: Receiver<Result<H, CallError<!>>>) -> Result<H, Call
 ///   actor gave, an `H`. For a service whose results borrow nothing that is
 ///   [`Owned`], the response moved back.
 /// - A tell returns once it is in the mailbox, without waiting for the actor
-///   to handle it, so an actor can tell itself, or an actor that tells it
-///   back, without waiting on itself.
+///   to handle it, so an actor can tell an actor that tells it back without
+///   waiting on itself. (To tell itself, an actor uses
+///   [`Context::tell_self`](crate::Context::tell_self).)
 /// - Both wait while the mailbox is full, so a busy actor slows its senders
 ///   rather than piling up their requests.
 ///
@@ -214,6 +215,14 @@ impl<S, H> WeakActorRef<S, H> {
     /// The reference, if any `ActorRef` to the actor is still alive.
     pub fn upgrade(&self) -> Option<ActorRef<S, H>> {
         self.shared.upgrade().map(ActorRef::new)
+    }
+
+    /// Whether the actor would take a request now: some `ActorRef` to it is
+    /// alive, its mailbox is open, and its shutdown has not been triggered.
+    pub(crate) fn accepts(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| !shared.queue.is_closed() && !shared.is_shutting_down())
     }
 }
 

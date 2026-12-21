@@ -385,7 +385,9 @@ open):
   `Mailbox<A, S>`: it needs nothing from the actor's type.
 - A handler sends with `cx.tell(&to, req)` or `cx.tell_self(req)`. Sends go
   out in order on the actor's task after the handler returns, while it
-  keeps taking requests, up to `max_outgoing` waiting.
+  keeps taking requests, up to `max_outgoing` waiting. A tell to itself
+  skips the mailbox, so it never waits for room, and shares each batch with
+  the mailbox.
 - `handle_batch` takes each request with an `Answer`, so an actor can handle
   a whole batch before answering any of it. `Handled` wraps the reply, so
   `cx.then` can later return one that comes later.

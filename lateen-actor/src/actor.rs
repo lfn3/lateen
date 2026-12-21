@@ -239,10 +239,15 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> fmt::Debug for Batch<'_, A, S> {
 /// ([`MailboxConfig::max_outgoing`](crate::MailboxConfig::max_outgoing)),
 /// the actor takes no more requests, so a recipient that falls behind slows
 /// its senders.
+///
+/// A tell to this actor itself, with [`tell_self`](Self::tell_self), never
+/// goes out: it waits for a later batch beside the mailbox.
 pub struct Context<A: Actor<S>, S: ServiceRequest + 'static> {
     myself: WeakActorRef<S, A::Reply>,
     // Sent one at a time, from the front.
     outgoing: VecDeque<BoxFuture<'static, ()>>,
+    // Told by this actor to itself, for a later batch.
+    to_self: VecDeque<S>,
 }
 
 impl<A: Actor<S>, S: ServiceRequest + 'static> Context<A, S> {
@@ -250,11 +255,17 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Context<A, S> {
         Self {
             myself,
             outgoing: VecDeque::new(),
+            to_self: VecDeque::new(),
         }
     }
 
     /// A reference to this actor. It is weak, so an actor that keeps it
     /// doesn't keep itself running.
+    ///
+    /// To tell this actor something from one of its handlers, use
+    /// [`tell_self`](Self::tell_self), not [`tell`](Self::tell) with this
+    /// reference: a tell through the mailbox may wait for room that only
+    /// this actor, which is waiting for it to go out, can make.
     pub fn myself(&self) -> &WeakActorRef<S, A::Reply> {
         &self.myself
     }
@@ -275,11 +286,20 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Context<A, S> {
         }));
     }
 
-    /// Tells this actor `req` once this handler has returned, as
-    /// [`tell`](Self::tell) does. It joins the back of the mailbox.
+    /// Tells this actor `req`, to handle in a later batch.
+    ///
+    /// It doesn't go through the mailbox, so it never waits for room, and
+    /// an actor can tell itself any number of times from one handler. Each
+    /// batch takes up to half its requests from these, the oldest first, and
+    /// the rest from the mailbox, so neither keeps the other waiting.
+    ///
+    /// It is dropped, as a failed [`tell`](Self::tell) is, if the mailbox
+    /// would refuse it: once the actor is shutting down or stopping, or no
+    /// [`ActorRef`](crate::ActorRef) to it is left.
     pub fn tell_self(&mut self, req: S) {
-        let myself = self.myself.clone();
-        self.tell(&myself, req);
+        if self.myself.accepts() {
+            self.to_self.push_back(req);
+        }
     }
 
     /// How many tells are waiting to go out.
@@ -299,9 +319,20 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Context<A, S> {
         }
     }
 
-    /// Drops what is waiting to go out.
+    /// The oldest request this actor told itself, if any is waiting.
+    pub(crate) fn take_from_self(&mut self) -> Option<S> {
+        self.to_self.pop_front()
+    }
+
+    /// How many requests this actor has told itself and not yet taken.
+    pub(crate) fn waiting_on_self(&self) -> usize {
+        self.to_self.len()
+    }
+
+    /// Drops what is waiting to go out, and what this actor told itself.
     pub(crate) fn clear_outgoing(&mut self) {
         self.outgoing.clear();
+        self.to_self.clear();
     }
 }
 
@@ -320,6 +351,7 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> fmt::Debug for Context<A, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Context")
             .field("outgoing", &self.outgoing.len())
+            .field("to_self", &self.to_self.len())
             .finish_non_exhaustive()
     }
 }

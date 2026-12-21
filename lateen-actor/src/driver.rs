@@ -199,14 +199,16 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
             self.cx.poll_outgoing(task);
         }
 
-        if self.mail.is_none() && self.cx.outgoing() == 0 {
+        if self.mail.is_none() && self.cx.outgoing() == 0 && self.cx.waiting_on_self() == 0 {
             self.stop(|| TransportError::ConnectionClosed);
             return Poll::Ready(());
         }
-        if taken == self.max_batch {
-            // The mailbox may hold more, and nothing else will wake us for
-            // it. Yielding between batches keeps a busy actor from holding
-            // its thread.
+        // The mailbox may hold more, or the actor told itself more, and
+        // nothing else will wake us for either. While too many tells wait to
+        // go out, the first of them to go wakes us instead. Yielding between
+        // batches keeps a busy actor from holding its thread.
+        let open = self.cx.outgoing() < self.max_outgoing;
+        if taken == self.max_batch || (open && self.cx.waiting_on_self() > 0) {
             task.waker().wake_by_ref();
         }
         Poll::Pending
@@ -232,23 +234,33 @@ impl<A: Actor<S>, S: ServiceRequest + 'static> Driver<A, S> {
         }
     }
 
-    /// Takes what is in the mailbox, up to a batch, freeing each letter's
-    /// place. Returns how many it took.
+    /// Takes a batch: up to half of it from what the actor told itself, the
+    /// rest from the mailbox, freeing each letter's place, and then from
+    /// what the actor told itself again if the mailbox had too few. Returns
+    /// how many it took.
     fn take(&mut self, task: &mut task::Context<'_>) -> usize {
-        let mut taken = 0;
+        let start = self.batch.len();
+        self.take_from_self(self.max_batch.div_ceil(2));
         while self.batch.len() < self.max_batch
             && let Some(mail) = &mut self.mail
         {
             match mail.poll_next_unpin(task) {
-                Poll::Ready(Some(letter)) => {
-                    self.batch.push_back(letter);
-                    taken += 1;
-                }
+                Poll::Ready(Some(letter)) => self.batch.push_back(letter),
                 Poll::Ready(None) => self.mail = None,
                 Poll::Pending => break,
             }
         }
-        taken
+        self.take_from_self(self.max_batch);
+        self.batch.len() - start
+    }
+
+    /// Takes what the actor told itself until the batch holds `up_to`.
+    fn take_from_self(&mut self, up_to: usize) {
+        while self.batch.len() < up_to
+            && let Some(req) = self.cx.take_from_self()
+        {
+            self.batch.push_back(Letter { req, reply: None });
+        }
     }
 
     /// Hands the batch to the actor. Returns false if a handler panicked.

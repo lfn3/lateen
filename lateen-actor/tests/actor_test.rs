@@ -3,7 +3,7 @@
 //! wrappers, panics, and running with no runtime at all.
 
 use futures_util::FutureExt;
-use lateen::{CallError, Owned, Shutdown, Tell, Transport, TransportError, TransportExt};
+use lateen::{CallError, InFlight, Owned, Shutdown, Tell, Transport, TransportError, TransportExt};
 use lateen_actor::{Actor, ActorRef, Batch, Context, Handled, MailboxConfig};
 use std::{
     future::{Future, IntoFuture},
@@ -342,6 +342,72 @@ async fn an_actor_that_tells_itself_does_not_deadlock() {
     for _ in 0..100 {
         assert_eq!(within(done.recv()).await, Some(0));
     }
+}
+
+#[tokio::test]
+async fn an_actor_that_tells_itself_more_than_its_mailbox_and_outgoing_hold_does_not_deadlock() {
+    // Each config's mailbox and outgoing tells together hold fewer than the
+    // burst, so it would hang if tells to itself had to wait for room.
+    let configs = [
+        (MailboxConfig::default().queue_len(1).max_outgoing(1), 2),
+        (tight().max_outgoing(1), 100),
+        (MailboxConfig::default(), 3000),
+    ];
+    for (config, burst) in configs {
+        let (actor, mut done) = relay(config);
+        let actor = RelayClient::new(actor);
+        actor.burst(burst).await.unwrap();
+        for _ in 0..burst {
+            assert_eq!(within(done.recv()).await, Some(0));
+        }
+        // The actor still answers.
+        actor.count(0).await.unwrap();
+        assert_eq!(within(done.recv()).await, Some(0));
+    }
+}
+
+#[tokio::test]
+async fn an_actor_busy_telling_itself_still_takes_from_its_mailbox() {
+    let (actor, mut done) = relay(MailboxConfig::default().max_batch(8));
+    let actor = RelayClient::new(actor);
+    let burst = 1000;
+    actor.burst(burst).await.unwrap();
+    // With no peer, a ping reports its own number.
+    actor.ping(7).fire_and_forget().await.unwrap();
+    let mut before = 0;
+    while within(done.recv()).await != Some(7) {
+        before += 1;
+    }
+    // Half of each batch is left for the mailbox, so the ping doesn't wait
+    // for the burst. How much of it goes first depends on when the ping
+    // arrives.
+    assert!(
+        before < burst / 2,
+        "{before} of the burst were handled first"
+    );
+}
+
+#[tokio::test]
+async fn an_actor_that_tells_itself_forever_still_stops() {
+    // Once every reference is dropped.
+    let (done, _reported) = mpsc::unbounded_channel();
+    let (actor, driver) = MailboxConfig::default().build(Relayer { peer: None, done });
+    let driver = tokio::spawn(driver);
+    RelayClient::new(actor).count(u32::MAX).await.unwrap();
+    within(driver).await.unwrap();
+
+    // On a shutdown, even one that lets it finish what it has.
+    let shutdown = Shutdown::new();
+    let (done, _reported) = mpsc::unbounded_channel();
+    let (actor, driver) = MailboxConfig::default()
+        .shutdown(shutdown.clone(), InFlight::Continue)
+        .build(Relayer { peer: None, done });
+    let driver = tokio::spawn(driver);
+    let actor = RelayClient::new(actor);
+    actor.count(u32::MAX).await.unwrap();
+    shutdown.trigger();
+    within(driver).await.unwrap();
+    drop(actor);
 }
 
 #[tokio::test(start_paused = true)]
