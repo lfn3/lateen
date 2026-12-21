@@ -34,7 +34,7 @@ impl std::error::Error for KvError {}
 
 // The trait is the contract for both sides. `#[rpc]` also generates
 // `KvStoreClient` and `KvStoreDispatcher` from it.
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait KvStore {
     async fn put(&self, req: Put) -> Result<(), KvError>;
     async fn get(&self, req: Get) -> Result<String, KvError>;

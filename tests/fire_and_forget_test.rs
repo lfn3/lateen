@@ -4,7 +4,7 @@
 use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
-use rpc::{
+use lateen::{
     CallError, Calls, CarryRequest, DirectTransport, Flush, Format, InFlight, InMemoryTransport,
     Postcard, Server, Shutdown, TcpTransport, Tell, Transport, TransportError, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
@@ -85,10 +85,10 @@ fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
-    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
 }
@@ -375,7 +375,7 @@ pub trait Inbox {
 /// Written by hand for the `Inbox` trait's messages.
 mod mailbox {
     use super::{InboxRequest, InboxResponse};
-    use rpc::{BoxFuture, Reply, ServiceDispatcher};
+    use lateen::{BoxFuture, Reply, ServiceDispatcher};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, oneshot};
 
@@ -523,19 +523,19 @@ struct Gated {
     admitted: mpsc::UnboundedSender<u32>,
 }
 
-impl rpc::ServiceDispatcher for Gated {
+impl lateen::ServiceDispatcher for Gated {
     type Request<'a> = InboxRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
     fn dispatch<'a>(
         &'a self,
         req: InboxRequest,
-    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, InboxRequest>> {
+    ) -> lateen::BoxFuture<'a, lateen::Reply<'a, InboxRequest>> {
         Box::pin(async move {
             let _ = self.gate.clone().wait_for(|&open| open).await;
             let InboxRequest::Push(n) = req;
             let _ = self.admitted.send(n);
-            let reply: rpc::Reply<'_, InboxRequest> =
+            let reply: lateen::Reply<'_, InboxRequest> =
                 Box::pin(std::future::ready(InboxResponse::Push(n)));
             reply
         })

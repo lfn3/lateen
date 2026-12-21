@@ -1,14 +1,14 @@
 //! Services whose arguments borrow from the frame they arrive in, read in
 //! place with the `Flat` format.
 
-use rpc::{BoxFuture, CallError, Calls, Flat, InMemoryTransport, Reply, ServiceDispatcher, rpc};
+use lateen::{BoxFuture, CallError, Calls, Flat, InMemoryTransport, Reply, ServiceDispatcher, rpc};
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
 };
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Tick {
     pub instrument: u32,
@@ -16,13 +16,13 @@ pub struct Tick {
     pub price: i64,
 }
 
-#[derive(rpc::Flat, Debug)]
+#[derive(lateen::Flat, Debug)]
 pub struct Line<'a> {
     pub sku: &'a str,
     pub notes: Option<&'a str>,
 }
 
-#[derive(rpc::Flat, Debug)]
+#[derive(lateen::Flat, Debug)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
@@ -182,11 +182,11 @@ async fn borrowed_arguments_in_memory() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn borrowed_arguments_over_tcp() {
-    let server = rpc::Server::<Flat>::new().register(DeskDispatcher::new(Clerk::default()));
+    let server = lateen::Server::<Flat>::new().register(DeskDispatcher::new(Clerk::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = rpc::TcpTransport::<Flat>::connect(addr).await.unwrap();
+    let transport = lateen::TcpTransport::<Flat>::connect(addr).await.unwrap();
     exercise_desk(DeskClient::new(transport)).await;
 }
 
@@ -239,7 +239,7 @@ async fn hand_written_dispatchers_borrow_requests_too() {
 /// Postcard reads fields serde borrows, such as `&str`, in place too.
 #[cfg(feature = "serde")]
 mod postcard {
-    use rpc::{InMemoryTransport, Postcard, rpc};
+    use lateen::{InMemoryTransport, Postcard, rpc};
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]

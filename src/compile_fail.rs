@@ -5,7 +5,7 @@
 //! ```compile_fail,E0277
 //! use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 //!
-//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed)]
 //! #[repr(C)]
 //! pub struct Named {
 //!     pub id: u32,
@@ -16,7 +16,7 @@
 //! A `Fixed` type derives zerocopy's traits:
 //!
 //! ```compile_fail,E0277
-//! #[derive(rpc::Fixed)]
+//! #[derive(lateen::Fixed)]
 //! #[repr(C)]
 //! pub struct Plain {
 //!     pub id: u32,
@@ -29,7 +29,7 @@
 //! ```compile_fail
 //! use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 //!
-//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed)]
 //! pub struct Unordered {
 //!     pub id: u32,
 //!     pub qty: u32,
@@ -41,7 +41,7 @@
 //! ```compile_fail,E0277
 //! use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 //!
-//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed)]
 //! #[repr(C)]
 //! pub struct Padded {
 //!     pub flag: u8,
@@ -54,7 +54,7 @@
 //! ```compile_fail
 //! use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 //!
-//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed)]
 //! #[repr(C)]
 //! pub struct Borrows<'a> {
 //!     pub id: &'a u32,
@@ -64,7 +64,7 @@
 //! A `Flat` type's fields are `Flat`:
 //!
 //! ```compile_fail,E0277
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Timed {
 //!     pub at: std::time::Instant,
 //! }
@@ -73,7 +73,7 @@
 //! A `Flat` type has at most one lifetime:
 //!
 //! ```compile_fail
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Pair<'a, 'b> {
 //!     pub a: &'a str,
 //!     pub b: &'b str,
@@ -83,20 +83,20 @@
 //! A borrowed list can't hold items that own data:
 //!
 //! ```compile_fail,E0080
-//! let scratch = rpc::flat::Scratch::new();
-//! let _ = rpc::flat::read::<&[String]>(&[0; 4], &scratch);
+//! let scratch = lateen::flat::Scratch::new();
+//! let _ = lateen::flat::read::<&[String]>(&[0; 4], &scratch);
 //! ```
 //!
 //! A transport with the `Fixed` format refuses a service whose messages are
 //! not fixed-size:
 //!
 //! ```compile_fail,E0277
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Greeter {
 //!     async fn greet(&self, name: String) -> String;
 //! }
 //!
-//! fn greet(transport: rpc::InMemoryTransport<rpc::Fixed>) {
+//! fn greet(transport: lateen::InMemoryTransport<lateen::Fixed>) {
 //!     let _ = GreeterClient::new(transport).greet("ferris".into());
 //! }
 //! ```
@@ -105,7 +105,7 @@
 //! borrow:
 //!
 //! ```compile_fail
-//! #[rpc::rpc(local)]
+//! #[lateen::rpc(local)]
 //! pub trait Notes {
 //!     async fn note(&self, text: &str);
 //! }
@@ -115,12 +115,12 @@
 //! service's borrowed arguments:
 //!
 //! ```compile_fail
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Notes {
 //!     async fn note(&self, text: &str);
 //! }
 //!
-//! fn note(transport: rpc::DirectTransport) {
+//! fn note(transport: lateen::DirectTransport) {
 //!     let _ = NotesClient::new(transport).note("hello");
 //! }
 //! ```
@@ -129,18 +129,18 @@
 //! the guard:
 //!
 //! ```compile_fail,E0505
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub id: u64,
 //!     pub customer: &'a str,
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Book {
 //!     async fn order(&self, id: u64) -> Order<'_>;
 //! }
 //!
-//! async fn customer(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//! async fn customer(client: BookClient<lateen::InMemoryTransport<lateen::Flat>>) {
 //!     let guard = client.order(1).in_place().await.unwrap();
 //!     let customer = guard.get().customer;
 //!     drop(guard);
@@ -151,18 +151,18 @@
 //! and is read-only:
 //!
 //! ```compile_fail,E0594
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub id: u64,
 //!     pub customer: &'a str,
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Book {
 //!     async fn order(&self, id: u64) -> Order<'_>;
 //! }
 //!
-//! async fn renumber(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//! async fn renumber(client: BookClient<lateen::InMemoryTransport<lateen::Flat>>) {
 //!     let guard = client.order(1).in_place().await.unwrap();
 //!     guard.get().id = 2;
 //! }
@@ -173,7 +173,7 @@
 //! borrow, is refused.
 //!
 //! ```compile_fail
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Cells {
 //!     async fn cell(&self) -> std::cell::Cell<&str>;
 //! }
@@ -182,14 +182,14 @@
 //! A `Received` is shared between threads only if its reply can be:
 //!
 //! ```compile_fail,E0277
-//! #[rpc::rpc(local)]
+//! #[lateen::rpc(local)]
 //! pub trait Counter {
 //!     async fn count(&self) -> std::cell::Cell<u32>;
 //! }
 //!
 //! fn shared<T: Sync>(_: &T) {}
 //!
-//! async fn count(client: CounterClient<rpc::DirectTransport>) {
+//! async fn count(client: CounterClient<lateen::DirectTransport>) {
 //!     let guard = client.count().in_place().await.unwrap();
 //!     shared(&guard);
 //! }
@@ -198,18 +198,18 @@
 //! A borrowed reply is read in place, not awaited, which would copy it out:
 //!
 //! ```compile_fail,E0277
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub id: u64,
 //!     pub customer: &'a str,
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Book {
 //!     async fn order(&self, id: u64) -> Order<'_>;
 //! }
 //!
-//! async fn order(client: BookClient<rpc::InMemoryTransport<rpc::Flat>>) {
+//! async fn order(client: BookClient<lateen::InMemoryTransport<lateen::Flat>>) {
 //!     let _ = client.order(1).await;
 //! }
 //! ```
@@ -217,7 +217,7 @@
 //! A local service's replies are moved to the caller, so they can't borrow:
 //!
 //! ```compile_fail
-//! #[rpc::rpc(local)]
+//! #[lateen::rpc(local)]
 //! pub trait Notes {
 //!     async fn note(&self) -> &str;
 //! }
@@ -227,18 +227,18 @@
 //! replies:
 //!
 //! ```compile_fail
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub id: u64,
 //!     pub customer: &'a str,
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Book {
 //!     async fn order(&self, id: u64) -> Order<'_>;
 //! }
 //!
-//! fn order(transport: rpc::DirectTransport) {
+//! fn order(transport: lateen::DirectTransport) {
 //!     let _ = BookClient::new(transport).order(1).in_place();
 //! }
 //! ```
@@ -246,7 +246,7 @@
 //! A method's error is read owned, so it can't borrow:
 //!
 //! ```compile_fail
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Notes {
 //!     async fn note(&self) -> Result<u32, &str>;
 //! }

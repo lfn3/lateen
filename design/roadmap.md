@@ -1,4 +1,4 @@
-# Roadmap: from rpc core to the actor layer
+# Roadmap: from lateen core to the actor layer
 
 Status: proposal. Written 2026-12-19; updated 2026-12-20 for
 `Transport<R>` and its replies. This doc connects
@@ -9,7 +9,7 @@ can run in parallel.
 
 ## Goal
 
-An actor library, `rpc-actor`, in this workspace and built on `rpc`:
+An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 
 - Local actors pass values without encoding them. Remote actors use the
   same service definitions over TCP, iceoryx2 and Aeron, without copying
@@ -19,8 +19,8 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 - Batching adapts to load. Each step drains whatever is ready and never
   waits on a timer.
 - Actors cannot deadlock each other through hidden waits.
-- `rpc` stays actor-agnostic. Nothing in `rpc-core` or `rpc-macros` names
-  actors, so `rpc-actor` uses only public APIs.
+- `lateen` stays actor-agnostic. Nothing in `lateen-core` or `lateen-macros` names
+  actors, so `lateen-actor` uses only public APIs.
 
 ## Where we are
 
@@ -29,7 +29,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Fire-and-forget chosen at the call site. Requests admitted in order per connection and service. Client send batching (`send_queue_bytes`), `flush`, `admission_queue_bytes` | #28 |
 | A typed request and response enum per service, routed by method index | #29 |
 | A public encoded-call layer beneath `Transport` | #30 |
-| Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
+| Structured payloads stage 1: the `lateen-core` and `lateen-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
 | Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
 | Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
 | `DirectTransport` fixes: a bounded queue whose place is taken before admitting, a bounded drain per poll, `WeakDirectTransport` | #51 |
@@ -318,7 +318,7 @@ releaser, budgets, and the deduplication fields in the batch header.
 
 ### A1. Local actors
 
-A new crate, `rpc-actor`:
+A new crate, `lateen-actor`:
 
 ```rust
 pub trait Actor<S: ServiceRequest>: Send + 'static {
@@ -332,7 +332,7 @@ pub trait Actor<S: ServiceRequest>: Send + 'static {
 }
 
 // An `ActorRef<CounterRequest>`: a transport for this one service.
-let counter = rpc_actor::spawn(MyCounter::default(), MailboxConfig::default());
+let counter = lateen_actor::spawn(MyCounter::default(), MailboxConfig::default());
 let client = CounterClient::new(counter.clone());
 // KvStoreClient::new(counter) is a compile error: the reference is not
 // `Calls<KvStoreRequest>`.
@@ -345,7 +345,7 @@ let client = CounterClient::new(counter.clone());
   - One task owns the actor. It drains up to `max_batch` with `recv_many`
     and calls `handle_batch`.
 - **No macro yet.** `handle` matches on the generated request enum. Sugar
-  for one handler method per rpc method (`rpc-actor-macros`) comes later.
+  for one handler method per rpc method (`lateen-actor-macros`) comes later.
 - **The actor reference is a transport for one service.** `ActorRef<S>`
   implements `Transport<S>`, `Transport<Tell<S>>` and `Flush`, and nothing
   else, so the generated client takes it, and a client for another service
@@ -429,7 +429,7 @@ None of these waits for more work: a batch is whatever is ready.
 
   Recommendation: option 2. Decide it before stage 3, and decide too
   whether all instances share the service's one output stream.
-- **Call chains:** tracked in-process only (a task-local in `rpc-actor`), or
+- **Call chains:** tracked in-process only (a task-local in `lateen-actor`), or
   carried on request items so that cycles across processes are caught too?
   Recommendation: in-process first.
 - **Cycles of full queues:** which edge stops waiting? Options are

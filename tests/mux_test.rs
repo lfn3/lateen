@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use rpc::{
+use lateen::{
     CallId, EncodedTransport, MultiplexedTransport, Postcard, RpcSink, RpcSource, SourceError,
     TransportError,
     frame::{Batch, ControlItem, OutputItem, ReplyItem, RequestItem},
@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 type Request = RequestItem<Vec<u8>>;
 type Outputs = Batch<OutputItem<Vec<u8>>>;
-type WireResponse = rpc::WireResponse<Vec<u8>>;
+type WireResponse = lateen::WireResponse<Vec<u8>>;
 
 /// A transport over `sink` and `source`, with its driver spawned.
 fn spawned<Si: RpcSink, So: RpcSource<Format = Si::Format>>(

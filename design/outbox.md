@@ -100,7 +100,7 @@ without breaking anyone.
 
 ### Why not a context argument or a task-local
 
-The first draft gave handlers `cx: &rpc::Cx` and held the sends made through
+The first draft gave handlers `cx: &lateen::Cx` and held the sends made through
 `cx.hold(&client)`. Review rejected it:
 
 - **Two paths.** The reply went one way and the held messages another, under
@@ -416,7 +416,7 @@ What remains is a cycle of bounded queues between services, each full. A
 handler sending directly today blocks the same way, and holds its admission
 slot while it does, which the releaser doesn't. Only a topology can rule it
 out, with one edge per cycle that doesn't wait. The actor layer knows its
-topology and should do that; rpc core should document it.
+topology and should do that; lateen core should document it.
 
 ## Alternatives
 
@@ -431,14 +431,14 @@ topology and should do that; rpc core should document it.
 - **A reply channel per client,** or a shared reply stream separate from
   events. Deferred: see [What one stream costs](#what-one-stream-costs).
 - **Transactional outbox pattern.** State and messages in one database
-  transaction, published by a relay. Durable, but rpc has no store. A reader
+  transaction, published by a relay. Durable, but lateen has no store. A reader
   that forwards from the stream plays the relay; a handler that needs
   durability with its own state can still use the pattern itself.
 - **Kafka transactions.** Handing release to the publication as one batch
   lets a Kafka transport wrap it, with the input offset, in one transaction.
 - **A sequencer** (Aeron Cluster, LMAX). Total order and exact replay, but
   it needs deterministic, sequential handlers. It suits the actor layer more
-  than rpc core.
+  than lateen core.
 - **Compensation (sagas).** A pattern for users, not a mechanism for core.
 
 ## Effect on the stages
@@ -449,7 +449,7 @@ topology and should do that; rpc core should document it.
   dispatcher constructor that shares a handler (`from_arc`). Keep
   `Dispatchers` independent of connections and call ids. PR #35 does all of
   this, with `Batch`, `RequestItem`, `OutputItem` and `CallId` in
-  `rpc-core`'s `frame` module.
+  `lateen-core`'s `frame` module.
 - **Stage 2.** The direct transport queues what is appended instead of
   running handlers inline.
 - **Stage 3.** `Publication` and `Subscription`; `MultiplexedTransport`
