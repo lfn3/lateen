@@ -22,6 +22,7 @@ pub mod memory;
 pub mod mux;
 #[cfg(test)]
 mod peak;
+pub mod queue;
 pub mod received;
 pub mod reply;
 pub mod shutdown;
