@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use rpc::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, rpc};
+use lateen::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, rpc};
 
 #[rpc]
 pub trait Counter {
@@ -119,7 +119,7 @@ async fn infallible_methods_over_tcp() {
 }
 
 mod fallible {
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait Mismatch {
         async fn go(&self) -> Result<u32, String>;
     }
@@ -134,7 +134,7 @@ mod fallible {
 }
 
 mod infallible {
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait Mismatch {
         async fn go(&self) -> u32;
     }
@@ -163,7 +163,7 @@ mod not_send {
     #[derive(serde::Serialize, serde::Deserialize)]
     pub struct Local(pub u32, PhantomData<*const ()>);
 
-    #[rpc::rpc]
+    #[lateen::rpc]
     pub trait Pinned {
         async fn get(&self, n: u32) -> Local;
     }

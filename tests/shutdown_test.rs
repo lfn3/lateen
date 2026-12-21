@@ -1,7 +1,7 @@
 //! What dropping each piece of a connection does, and the order that shuts
 //! one down without losing work.
 
-use rpc::{
+use lateen::{
     CallError, CarryRequest, Listener, Postcard, Server, ServiceRequest, TcpTransport,
     TransportError,
     frame::{Batch, CallId, RequestItem},
@@ -110,10 +110,10 @@ async fn start_run(c: &Connection) -> JoinHandle<Result<u32, CallError<!>>> {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
-    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
 }

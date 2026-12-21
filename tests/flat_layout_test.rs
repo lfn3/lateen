@@ -8,8 +8,8 @@
 
 use hegel::TestCase;
 use hegel::generators::{self as gs, Generator, PrintableGenerator};
-use rpc::Format;
-use rpc::flat::{self, FlatError, Scratch};
+use lateen::Format;
+use lateen::flat::{self, FlatError, Scratch};
 use std::{borrow::Cow, fmt::Debug};
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
@@ -18,7 +18,7 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 // Fixed types of alignments 1, 2, 8 and (with `u128`) 16, so padding shows.
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(C)]
 pub struct Tick {
@@ -28,7 +28,7 @@ pub struct Tick {
 }
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(C)]
 pub struct Pair {
@@ -37,7 +37,7 @@ pub struct Pair {
 }
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(u8)]
 pub enum Side {
@@ -46,7 +46,7 @@ pub enum Side {
 }
 
 /// A message holding every kind of flat value, nested in one another.
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub enum Node {
     Byte(u8),
     Tick(Tick),
@@ -65,7 +65,7 @@ pub enum Node {
     Record(Record),
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Record {
     pub id: u64,
     pub name: String,
@@ -77,7 +77,7 @@ pub struct Record {
 /// `Option<T>` as a `Vec<T>` of at most one, `Box<T>` as `T`, a struct as a
 /// tuple, and a list of fixed items as one of boxed items, which writes and
 /// reads them one at a time rather than as a block.
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub enum Mirror {
     Byte(u8),
     Tick(Tick),
@@ -113,7 +113,7 @@ fn mirror(node: &Node) -> Mirror {
 }
 
 /// The fields of a three-field tuple, as a derived struct.
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Three<A, B, C> {
     pub a: A,
     pub b: B,
@@ -121,7 +121,7 @@ pub struct Three<A, B, C> {
 }
 
 /// A message that borrows from its bytes, and its owned twin.
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
@@ -132,14 +132,14 @@ pub struct Order<'a> {
     pub note: Cow<'a, str>,
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Line<'a> {
     pub sku: &'a str,
     pub notes: Option<&'a str>,
     pub pairs: &'a [Pair],
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct OwnedOrder {
     pub id: u64,
     pub customer: String,
@@ -150,7 +150,7 @@ pub struct OwnedOrder {
     pub note: String,
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct OwnedLine {
     pub sku: String,
     pub notes: Option<String>,
@@ -427,14 +427,19 @@ fn a_variant_is_its_index_then_its_fields(tc: TestCase) {
 /// reads the other's.
 fn formats_agree<T>(value: T)
 where
-    T: flat::Fixed + rpc::Carry<rpc::Flat> + rpc::Carry<rpc::Fixed> + Copy + Debug + PartialEq,
+    T: flat::Fixed
+        + lateen::Carry<lateen::Flat>
+        + lateen::Carry<lateen::Fixed>
+        + Copy
+        + Debug
+        + PartialEq,
 {
-    let bytes = <rpc::Flat>::encode(value).unwrap();
-    assert_eq!(rpc::Fixed::encode(value).unwrap(), bytes);
+    let bytes = <lateen::Flat>::encode(value).unwrap();
+    assert_eq!(lateen::Fixed::encode(value).unwrap(), bytes);
     assert_eq!(bytes, to_vec(&value));
     assert_eq!(bytes.len(), <T as flat::Fixed>::SIZE);
-    assert_eq!(rpc::Fixed::decode::<T>(bytes.clone()).unwrap(), value);
-    assert_eq!(<rpc::Flat>::decode::<T>(bytes).unwrap(), value);
+    assert_eq!(lateen::Fixed::decode::<T>(bytes.clone()).unwrap(), value);
+    assert_eq!(<lateen::Flat>::decode::<T>(bytes).unwrap(), value);
 }
 
 #[hegel::test]

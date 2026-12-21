@@ -1,6 +1,6 @@
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
-use rpc::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, Transport, rpc};
+use lateen::{CallError, InMemoryTransport, Postcard, Server, TcpTransport, Transport, rpc};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Between them, these methods cover every kind of call `#[rpc]` accepts:

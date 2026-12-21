@@ -62,18 +62,18 @@ one format, and its clients use the same one.
 | Format | Messages | Notes |
 |---|---|---|
 | `Postcard` | serde types | Own crate, behind the `serde` feature. Always copies. |
-| `Flat` | `#[derive(rpc::Flat)]` | Variable-length data, read in place. |
-| `Fixed` | `#[derive(rpc::Fixed)]` | No variable data; size known at compile time. |
+| `Flat` | `#[derive(lateen::Flat)]` | Variable-length data, read in place. |
+| `Fixed` | `#[derive(lateen::Fixed)]` | No variable data; size known at compile time. |
 | Direct | anything `Send + 'static` | In-process only; moves values, no encoding. |
 
 ### Messages are plain Rust
 
 ```rust
-#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed)]
 #[repr(C)]
 pub struct Tick { pub instrument: u32, pub qty: u32, pub price: i64 }
 
-#[derive(rpc::Flat)]
+#[derive(lateen::Flat)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
@@ -81,14 +81,14 @@ pub struct Order<'a> {
     pub lines: &'a [Line<'a>],    // variable-size elements: built on receive
 }
 
-#[derive(rpc::Flat)]
+#[derive(lateen::Flat)]
 pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
 ```
 
 - Every `Fixed` type is `Flat`. A `Fixed` type also derives zerocopy's
   `TryFromBytes`, `IntoBytes`, `Immutable` and `KnownLayout`, which check it
   (no padding, validated enum tags); users depend on zerocopy directly.
-  `#[derive(rpc::Fixed)]` fails to compile if a field is variable-size,
+  `#[derive(lateen::Fixed)]` fails to compile if a field is variable-size,
   naming the field, or if the type has no `repr(C)` (or, for an enum, a
   primitive `repr`): zerocopy accepts some `repr(Rust)` types, whose layout
   two builds may disagree on. A transport using the `Fixed` format
@@ -105,7 +105,7 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
   the data they point at, so they suit requests; replies built at runtime,
   messages held before encoding (the outbox, batching), and values moved to
   other tasks need `Cow::Owned` or owned fields. Misuse is a lifetime error.
-- No rpc container types (such as a lazy list) appear in message fields.
+- No lateen container types (such as a lazy list) appear in message fields.
 
 ### Flat layout
 
@@ -127,7 +127,7 @@ pub struct Line<'a> { pub sku: &'a str, pub notes: Option<&'a str> }
 - Encoding measures the size, borrows a buffer of that size, and writes into it.
 - Not SBE-compatible: no SBE header or schema IDs.
 
-As built (`rpc_core::flat`):
+As built (`lateen_core::flat`):
 
 - Lengths, counts and enum variant indexes are `u32`s, each padded to 4.
   An `Option` is a list of no items or one. Tuples are laid out as structs.
@@ -138,10 +138,10 @@ As built (`rpc_core::flat`):
   scratch memory never runs destructors. Such lists use `Vec<T>`.
 - `usize` and `isize` are not `Fixed`: their size depends on the machine.
 - `Fixed` is a safe trait over zerocopy's: reading and writing go through
-  zerocopy's checked conversions, with no unsafe code in rpc. Generic `Fixed`
+  zerocopy's checked conversions, with no unsafe code in lateen. Generic `Fixed`
   types are fixed when their type parameters are.
-- The traits are `rpc::flat::Flat` and `rpc::flat::Fixed`; `rpc::Flat` and
-  `rpc::Fixed` are the formats and the derives.
+- The traits are `lateen::flat::Flat` and `lateen::flat::Fixed`; `lateen::Flat` and
+  `lateen::Fixed` are the formats and the derives.
 
 ### Frames carry one argument
 
@@ -251,7 +251,7 @@ As built, for borrowed replies:
   read from them with its lifetime erased to `'static`. `get` lends the view
   for the borrow of the guard, through the marker's `shorten`, generated as
   `{ ok }`, which compiles only if the result type is covariant. It is
-  rpc-core's only unsafe code outside its tests, about six small sites with the soundness
+  lateen-core's only unsafe code outside its tests, about six small sites with the soundness
   argument in the module docs, and its tests run under Miri, with both
   Stacked and Tree Borrows, in CI.
 - A service error is read owned and returned by `in_place`, so `get` can't
@@ -259,15 +259,15 @@ As built, for borrowed replies:
 
 ### Crate layout
 
-- `rpc-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
+- `lateen-core`: traits, frame headers, `Flat`, `Fixed`, the in-process
   transports. Depends on zerocopy; not on serde or postcard.
-- `rpc-serde`: the `Postcard` format and its blanket `Carry` impl.
-- `rpc-tcp`: the TCP transport and the server, which reads frames from any
-  byte stream. Depends only on `rpc-core`.
-- `rpc`: re-exports `rpc-core`, plus `rpc-serde` and `rpc-tcp` behind the
+- `lateen-serde`: the `Postcard` format and its blanket `Carry` impl.
+- `lateen-tcp`: the TCP transport and the server, which reads frames from any
+  byte stream. Depends only on `lateen-core`.
+- `lateen`: re-exports `lateen-core`, plus `lateen-serde` and `lateen-tcp` behind the
   default-on `serde` and `tcp` features. Users depend only on this; the
-  macro generates `::rpc::…` paths.
-- `rpc-iceoryx2`, `rpc-aeron`: depend only on `rpc-core`, as `rpc-tcp` does.
+  macro generates `::lateen::…` paths.
+- `lateen-iceoryx2`, `lateen-aeron`: depend only on `lateen-core`, as `lateen-tcp` does.
 
 ### What every transport supports
 
@@ -302,7 +302,7 @@ order; peers can disappear mid-call.
 - **Peer check.** When connecting, transports check only what can never be
   compatible: the format and endianness. Whether two versions of a message
   are compatible is for versioning (below), not a layout comparison. Each
-  side sends a hello (`rpc_core::hello`): a magic value, the protocol
+  side sends a hello (`lateen_core::hello`): a magic value, the protocol
   version, the format's name and, for formats whose bytes depend on it, the
   byte order. `Flat` and `Fixed` share a name, since their bytes are the
   same: a server has one format, but a `Fixed` client may call a `Flat`
