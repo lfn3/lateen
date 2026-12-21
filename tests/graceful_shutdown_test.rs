@@ -2,7 +2,7 @@
 //! ones fail with `ShuttingDown` unrun, and connections close without waiting
 //! for the grace period unless a client holds them open.
 
-use rpc::{
+use lateen::{
     CallError, CarryRequest, InFlight, Postcard, Server, ServiceRequest, Shutdown, TcpTransport,
     TransportError,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
@@ -102,10 +102,10 @@ async fn client(addr: std::net::SocketAddr) -> JobClient<TcpTransport<Postcard>>
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
-    rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
         .await
         .unwrap();
 }
@@ -245,12 +245,15 @@ async fn requests_read_after_shutdown_are_refused_unrun() {
     write_frame(&mut stream, &run_request(2)).await.unwrap();
     let refused = read_reply(&mut stream).await;
     assert_eq!(refused.call.number, 2);
-    assert!(matches!(refused.payload, rpc::WireResponse::ShuttingDown));
+    assert!(matches!(
+        refused.payload,
+        lateen::WireResponse::ShuttingDown
+    ));
 
     s.state.gate.send_replace(true);
     let answered = read_reply(&mut stream).await;
     assert_eq!(answered.call.number, 1);
-    assert!(matches!(answered.payload, rpc::WireResponse::Ok(_)));
+    assert!(matches!(answered.payload, lateen::WireResponse::Ok(_)));
 
     stream.shutdown().await.unwrap();
     within(s.serve).await.unwrap().unwrap();
@@ -487,7 +490,7 @@ async fn cancel_tells_queued_connections_the_server_is_going_away() {
     let mut streams = Vec::new();
     for id in 0..2 {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        rpc::framing::write_hello(&mut stream, &rpc::hello::Hello::of::<Postcard>())
+        lateen::framing::write_hello(&mut stream, &lateen::hello::Hello::of::<Postcard>())
             .await
             .unwrap();
         write_frame(&mut stream, &run_request(id)).await.unwrap();
@@ -498,13 +501,16 @@ async fn cancel_tells_queued_connections_the_server_is_going_away() {
     let s = serve_on(listener, stop, InFlight::Cancel);
 
     for (id, stream) in (0..).zip(&mut streams) {
-        rpc::framing::read_hello(stream, &rpc::hello::Hello::of::<Postcard>())
+        lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
             .await
             .unwrap();
         read_going_away(stream).await;
         let refused = read_reply(stream).await;
         assert_eq!(refused.call.number, id);
-        assert!(matches!(refused.payload, rpc::WireResponse::ShuttingDown));
+        assert!(matches!(
+            refused.payload,
+            lateen::WireResponse::ShuttingDown
+        ));
     }
     within(s.serve).await.unwrap().unwrap();
     assert_eq!(s.state.started.load(SeqCst), 0);

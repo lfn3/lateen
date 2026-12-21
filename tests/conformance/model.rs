@@ -7,7 +7,7 @@
 use super::service::{Entry, KitchenSinkRequest, KitchenSinkResponse, answers};
 use super::{Caps, Delivery, OVERSIZED, Panics};
 use hegel::DefaultGenerator;
-use rpc::ServiceRequest;
+use lateen::ServiceRequest;
 use std::fmt::Debug;
 
 /// A call to one of the kitchen sink's methods.
@@ -192,8 +192,8 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub fn of<T: Debug, E: Debug>(result: Result<T, rpc::CallError<E>>) -> Self {
-        use rpc::CallError;
+    pub fn of<T: Debug, E: Debug>(result: Result<T, lateen::CallError<E>>) -> Self {
+        use lateen::CallError;
         match result {
             Ok(value) => Self::Ok(format!("{value:?}")),
             Err(CallError::Service(e)) => Self::Service(format!("{e:?}")),

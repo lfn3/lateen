@@ -1,7 +1,7 @@
 //! Replies read in place: a client's `in_place` lends a result that borrows
 //! from the reply it arrived in, held by a `Received`.
 
-use rpc::{
+use lateen::{
     CallError, CarryRequest, EncodedReply, Flat, Holds, InMemoryTransport, Transport,
     TransportError,
     flat::{Input, Scratch},
@@ -13,7 +13,7 @@ use std::{
 };
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Tick {
     pub instrument: u32,
@@ -21,13 +21,13 @@ pub struct Tick {
     pub price: i64,
 }
 
-#[derive(rpc::Flat, Debug)]
+#[derive(lateen::Flat, Debug)]
 pub struct Line<'a> {
     pub sku: &'a str,
     pub notes: Option<&'a str>,
 }
 
-#[derive(rpc::Flat, Debug)]
+#[derive(lateen::Flat, Debug)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
@@ -170,7 +170,7 @@ impl Holds<Flat> for Probed {
 }
 
 #[cfg(feature = "serde")]
-impl Holds<rpc::Postcard> for Probed {
+impl Holds<lateen::Postcard> for Probed {
     fn incoming<'a>(&'a mut self, (): &'a ()) -> &'a [u8] {
         self.lend()
     }
@@ -294,11 +294,11 @@ async fn borrowed_replies_in_memory() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn borrowed_replies_over_tcp() {
-    let server = rpc::Server::<Flat>::new().register(BookDispatcher::new(Shelf::new()));
+    let server = lateen::Server::<Flat>::new().register(BookDispatcher::new(Shelf::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = rpc::TcpTransport::<Flat>::connect(addr).await.unwrap();
+    let transport = lateen::TcpTransport::<Flat>::connect(addr).await.unwrap();
     exercise(Probe::new(transport)).await;
 }
 
@@ -325,7 +325,7 @@ async fn owned_replies_are_awaited() {
 /// A trait whose methods a `macro_rules!` caller passes in as tokens, which
 /// carry the caller's hygiene rather than the macro's.
 mod wrapped {
-    use rpc::{Flat, InMemoryTransport, rpc};
+    use lateen::{Flat, InMemoryTransport, rpc};
 
     macro_rules! service {
         ($name:ident { $($items:tt)* }) => {
@@ -370,7 +370,7 @@ mod wrapped {
 #[cfg(feature = "serde")]
 mod postcard {
     use super::{Probe, inside};
-    use rpc::{InMemoryTransport, Postcard, rpc};
+    use lateen::{InMemoryTransport, Postcard, rpc};
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -423,7 +423,7 @@ mod postcard {
 /// `Direct` moves values, so a result read in place is the moved value,
 /// which the guard holds.
 mod direct {
-    use rpc::{DirectTransport, rpc};
+    use lateen::{DirectTransport, rpc};
 
     #[rpc]
     pub trait Names {
@@ -454,7 +454,7 @@ mod direct {
         assert_eq!(name.get(), "ferris");
         assert!(matches!(
             client.fail().in_place().await,
-            Err(rpc::CallError::Service(e)) if e == "no"
+            Err(lateen::CallError::Service(e)) if e == "no"
         ));
         assert_eq!(client.name().await.unwrap(), "ferris");
     }

@@ -39,19 +39,19 @@
 //! The crate is not on crates.io yet, so depend on it from git. You also need
 //! `serde` to derive `Serialize` and `Deserialize` for your messages, which the
 //! `Postcard` format sends. The code `#[rpc]` generates refers to this crate as
-//! `rpc`, so keep the dependency named `rpc`.
+//! `lateen`, so keep the dependency named `lateen`.
 //!
 //! ```toml
 //! [dependencies]
-//! rpc = { git = "https://github.com/lfn3/rust-messaging" }
+//! lateen = { git = "https://github.com/lfn3/lateen" }
 //! serde = { version = "1", features = ["derive"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!
 //! `Postcard` comes from the `serde` feature, and `TcpTransport` and `Server`
 //! from the `tcp` feature; both are on by default. The crate itself is split
-//! into `rpc-core`, which has neither serde nor networking in it, `rpc-serde`
-//! and `rpc-tcp`; `rpc` re-exports all three, so depend only on `rpc`.
+//! into `lateen-core`, which has neither serde nor networking in it, `lateen-serde`
+//! and `lateen-tcp`; `lateen` re-exports all three, so depend only on `lateen`.
 //!
 //! A service's calls are a request enum with one variant per method, and its
 //! replies a matching response enum. `#[rpc]` generates both, with a client
@@ -59,16 +59,16 @@
 //! `ServiceRequest` docs.
 //!
 //! For complete programs to copy from, see the
-//! [`examples`](https://github.com/lfn3/rust-messaging/tree/main/examples)
+//! [`examples`](https://github.com/lfn3/lateen/tree/main/examples)
 //! directory. Each example is a crate with its own `Cargo.toml`, listing only
 //! the dependencies above:
 //!
-//! - [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store):
+//! - [`kv-store`](https://github.com/lfn3/lateen/tree/main/examples/kv-store):
 //!   the key-value store from this guide, served and called over TCP.
-//! - [`hand-written`](https://github.com/lfn3/rust-messaging/tree/main/examples/hand-written):
+//! - [`hand-written`](https://github.com/lfn3/lateen/tree/main/examples/hand-written):
 //!   a service whose messages, client and dispatcher are written by hand
 //!   instead of with `#[rpc]`.
-//! - [`clean-shutdown`](https://github.com/lfn3/rust-messaging/tree/main/examples/clean-shutdown):
+//! - [`clean-shutdown`](https://github.com/lfn3/lateen/tree/main/examples/clean-shutdown):
 //!   a single-threaded server shut down gracefully, with a grace period for a
 //!   call that runs too long.
 //!
@@ -87,7 +87,7 @@
 //!   on the server.
 //!
 //! Here is all of it, taken from the
-//! [`kv-store`](https://github.com/lfn3/rust-messaging/tree/main/examples/kv-store)
+//! [`kv-store`](https://github.com/lfn3/lateen/tree/main/examples/kv-store)
 //! example. The examples after this one use these types without repeating them.
 //!
 //! ```rust
@@ -124,7 +124,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InMemoryTransport, Postcard};
+//! use lateen::{InMemoryTransport, Postcard};
 //!
 //! #[tokio::main]
 //! async fn main() {
@@ -158,7 +158,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, Server};
+//! use lateen::{Postcard, Server};
 //!
 //! #[tokio::main]
 //! async fn main() -> std::io::Result<()> {
@@ -176,7 +176,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, TcpTransport};
+//! use lateen::{Postcard, TcpTransport};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -199,13 +199,13 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, Transport};
+//! use lateen::{Postcard, Transport};
 //!
 //! async fn copy_key<T: Transport<Format = Postcard>>(
 //!     client: &KvStoreClient<T>,
 //!     from: &str,
 //!     to: &str,
-//! ) -> Result<(), rpc::CallError<KvError>> {
+//! ) -> Result<(), lateen::CallError<KvError>> {
 //!     let value = client.get(Get { key: from.into() }).await?;
 //!     client.put(Put { key: to.into(), value }).await
 //! }
@@ -233,7 +233,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InFlight, Postcard, Server, Shutdown};
+//! use lateen::{InFlight, Postcard, Server, Shutdown};
 //! use std::time::Duration;
 //!
 //! #[tokio::main]
@@ -304,7 +304,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
+//! use lateen::{DirectTransport, InFlight, Postcard, Server, Shutdown, TcpTransport};
 //! use std::time::Duration;
 //! use tokio::net::TcpListener;
 //!
@@ -368,7 +368,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{InFlight, Postcard, Server, Shutdown};
+//! use lateen::{InFlight, Postcard, Server, Shutdown};
 //! use std::{io, rc::Rc, time::Duration};
 //! use tokio::{net::TcpListener, runtime, task};
 //!
@@ -417,7 +417,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust,no_run")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Postcard, TcpTransport};
+//! use lateen::{Postcard, TcpTransport};
 //! use tokio::net::TcpStream;
 //!
 //! async fn count(addr: &str) -> Result<usize, Box<dyn std::error::Error>> {
@@ -467,7 +467,7 @@
 //!
 //! ## Handling errors
 //!
-//! Awaiting a client method gives `Result<T, rpc::CallError<E>>`, where `E` is the
+//! Awaiting a client method gives `Result<T, lateen::CallError<E>>`, where `E` is the
 //! error type from the trait. Your handler's `Err(e)` arrives as
 //! `CallError::Service(e)`; the other variants mean the call itself failed.
 //!
@@ -478,15 +478,15 @@
 //!
 #![cfg_attr(feature = "serde", doc = "```rust")]
 #![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Clock {
 //!     async fn now_millis(&self) -> u64;
 //!     async fn tick(&self);
 //! }
 //!
-//! async fn read<T>(client: &ClockClient<T>) -> Result<u64, rpc::CallError<!>>
+//! async fn read<T>(client: &ClockClient<T>) -> Result<u64, lateen::CallError<!>>
 //! where
-//!     T: rpc::Transport<Format = rpc::Postcard>,
+//!     T: lateen::Transport<Format = lateen::Postcard>,
 //! {
 //!     client.tick().await?;
 //!     client.now_millis().await
@@ -498,7 +498,7 @@
 //! # }
 //! # #[tokio::main]
 //! # async fn main() {
-//! #     let transport = rpc::InMemoryTransport::<rpc::Postcard>::builder()
+//! #     let transport = lateen::InMemoryTransport::<lateen::Postcard>::builder()
 //! #         .register(ClockDispatcher::new(Fixed))
 //! #         .build();
 //! #     assert_eq!(read(&ClockClient::new(transport)).await.unwrap(), 42);
@@ -508,9 +508,9 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::CallError;
+//! use lateen::CallError;
 //!
-//! async fn show<T: rpc::Transport<Format = rpc::Postcard>>(client: &KvStoreClient<T>, key: &str) {
+//! async fn show<T: lateen::Transport<Format = lateen::Postcard>>(client: &KvStoreClient<T>, key: &str) {
 //!     match client.get(Get { key: key.into() }).await {
 //!         Ok(value) => println!("{key} = {value}"),
 //!         Err(CallError::Service(KvError::NotFound(key))) => {
@@ -567,7 +567,7 @@
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use tokio::task::JoinSet;
 //!
-//! async fn fill<T: rpc::Transport<Format = rpc::Postcard>>(
+//! async fn fill<T: lateen::Transport<Format = lateen::Postcard>>(
 //!     client: &KvStoreClient<T>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut tasks = JoinSet::new();
@@ -594,7 +594,7 @@
 //!
 //! ## Fire-and-forget calls
 //!
-//! A client method returns an `rpc::Call`. Awaiting it calls the method and
+//! A client method returns an `lateen::Call`. Awaiting it calls the method and
 //! waits for the reply. To send it without waiting, call `fire_and_forget` on
 //! it instead: the client returns once the request is sent, and the server
 //! runs the handler but sends nothing back. This suits notifications and
@@ -603,14 +603,14 @@
 //!
 #![cfg_attr(feature = "serde", doc = "```rust")]
 #![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Audit {
 //!     async fn record(&self, line: String);
 //! }
 //!
-//! async fn login<T>(audit: &AuditClient<T>) -> Result<(), rpc::TransportError>
+//! async fn login<T>(audit: &AuditClient<T>) -> Result<(), lateen::TransportError>
 //! where
-//!     T: rpc::Transport<Format = rpc::Postcard>,
+//!     T: lateen::Transport<Format = lateen::Postcard>,
 //! {
 //!     audit.record("alice logged in".into()).fire_and_forget().await
 //! }
@@ -620,7 +620,7 @@
 //! # }
 //! # #[tokio::main]
 //! # async fn main() {
-//! #     let transport = rpc::InMemoryTransport::<rpc::Postcard>::builder()
+//! #     let transport = lateen::InMemoryTransport::<lateen::Postcard>::builder()
 //! #         .register(AuditDispatcher::new(Stdout))
 //! #         .build();
 //! #     login(&AuditClient::new(transport)).await.unwrap();
@@ -658,7 +658,7 @@
 //! to all of them. Calls are routed by service name, which is the trait's name.
 //!
 //! ```rust
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Health {
 //!     async fn status(&self) -> Result<String, String>;
 //! }
@@ -676,7 +676,7 @@
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/health.rs"));
-//! use rpc::{Postcard, Server, TcpTransport};
+//! use lateen::{Postcard, Server, TcpTransport};
 //!
 //! async fn serve() -> std::io::Result<()> {
 //!     Server::<Postcard>::new()
@@ -688,7 +688,7 @@
 //!
 //! type Tcp = TcpTransport<Postcard>;
 //!
-//! async fn connect() -> Result<(KvStoreClient<Tcp>, HealthClient<Tcp>), rpc::TransportError> {
+//! async fn connect() -> Result<(KvStoreClient<Tcp>, HealthClient<Tcp>), lateen::TransportError> {
 //!     let transport = Tcp::connect("127.0.0.1:9000").await?;
 //!     // Both clients share the one connection.
 //!     Ok((KvStoreClient::new(transport.clone()), HealthClient::new(transport)))
@@ -704,18 +704,18 @@
 //!
 #![cfg_attr(feature = "serde", doc = "```rust")]
 #![cfg_attr(not(feature = "serde"), doc = "```rust,ignore")]
-//! use rpc::{InMemoryTransport, Postcard};
+//! use lateen::{InMemoryTransport, Postcard};
 //! use std::sync::{
 //!     Arc,
 //!     atomic::{AtomicU64, Ordering},
 //! };
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Orders {
 //!     async fn place(&self, item: String);
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Stats {
 //!     async fn placed(&self) -> u64;
 //! }
@@ -759,7 +759,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
+//! use lateen::{CallError, CarryRequest, EncodedReply, Transport, TransportError};
 //! use std::time::Instant;
 //!
 //! #[derive(Clone)]
@@ -819,7 +819,7 @@
 #![cfg_attr(all(feature = "serde", feature = "tcp"), doc = "```rust")]
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
-//! use rpc::{Body, EncodedTransport, TransportError, WireResponse};
+//! use lateen::{Body, EncodedTransport, TransportError, WireResponse};
 //!
 //! #[derive(Clone)]
 //! pub struct Retry<T> {
@@ -907,8 +907,8 @@
 //! | Format | Carries | Feature |
 //! | --- | --- | --- |
 //! | `Postcard` | any type that implements serde's `Serialize` and `Deserialize` | `serde` (default) |
-//! | `Flat` | types that `#[derive(rpc::Flat)]` or `#[derive(rpc::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
-//! | `Fixed` | types that `#[derive(rpc::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
+//! | `Flat` | types that `#[derive(lateen::Flat)]` or `#[derive(lateen::Fixed)]`, numbers, strings, lists, `Option`s and tuples | always |
+//! | `Fixed` | types that `#[derive(lateen::Fixed)]`, numbers, `bool`, `char`, and arrays of them | always |
 //! | `Direct` | any `Send + 'static` type, moved rather than encoded; in-process only | always |
 //!
 //! A type is carried by format `F` if it implements `Carry<F>`, or
@@ -933,10 +933,10 @@
 //! argument from values it only borrows.
 //!
 //! ```rust
-//! use rpc::{Flat, InMemoryTransport};
+//! use lateen::{Flat, InMemoryTransport};
 //! use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 //!
-//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy)]
+//! #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy)]
 //! #[repr(C)]
 //! pub struct Tick {
 //!     pub instrument: u32,
@@ -944,13 +944,13 @@
 //!     pub price: i64,
 //! }
 //!
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub customer: &'a str,
 //!     pub ticks: &'a [Tick],
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Orders {
 //!     async fn place(&self, order: Order<'_>) -> u64;
 //! }
@@ -1002,16 +1002,16 @@
 //! of its own data.
 //!
 //! ```rust
-//! use rpc::{Flat, InMemoryTransport};
+//! use lateen::{Flat, InMemoryTransport};
 //!
-//! #[derive(rpc::Flat)]
+//! #[derive(lateen::Flat)]
 //! pub struct Order<'a> {
 //!     pub id: u64,
 //!     pub customer: &'a str,
 //!     pub items: &'a [&'a str],
 //! }
 //!
-//! #[rpc::rpc]
+//! #[lateen::rpc]
 //! pub trait Orders {
 //!     async fn latest(&self) -> Order<'_>;
 //!     async fn count(&self) -> u64;
@@ -1066,11 +1066,11 @@
 //! a compile error.
 //!
 //! ```rust
-//! use rpc::DirectTransport;
+//! use lateen::DirectTransport;
 //! use std::sync::Arc;
 //! use tokio::sync::oneshot;
 //!
-//! #[rpc::rpc(local)]
+//! #[lateen::rpc(local)]
 //! pub trait Jobs {
 //!     /// Runs `job` later, and sends `done` when it has.
 //!     async fn submit(&self, job: (Arc<str>, oneshot::Sender<()>));
@@ -1155,9 +1155,9 @@
 #[cfg(doctest)]
 mod compile_fail;
 
-pub use rpc_core::*;
-pub use rpc_macros::{Fixed, Flat, rpc};
+pub use lateen_core::*;
+pub use lateen_macros::{Fixed, Flat, rpc};
 #[cfg(feature = "serde")]
-pub use rpc_serde::{Postcard, PostcardError};
+pub use lateen_serde::{Postcard, PostcardError};
 #[cfg(feature = "tcp")]
-pub use rpc_tcp::*;
+pub use lateen_tcp::*;

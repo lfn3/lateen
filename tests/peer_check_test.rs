@@ -1,7 +1,7 @@
 //! The peer check over TCP: peers connect only if they use the same format,
 //! in the same byte order, and a refused client has none of its requests run.
 
-use rpc::{
+use lateen::{
     CallError, Carry, CarryRequest, Fixed, Flat, Format, Postcard, ReadRequest, Server,
     ServiceRequest, TcpTransport, TransportError,
     frame::{Batch, CallId, RequestItem},

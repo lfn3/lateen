@@ -152,7 +152,7 @@ dependencies = [
 name = "example-clean-shutdown"
 version = "0.0.0"
 dependencies = [
- "rpc",
+ "lateen",
  "tokio",
 ]
 
@@ -160,7 +160,7 @@ dependencies = [
 name = "example-hand-written"
 version = "0.0.0"
 dependencies = [
- "rpc",
+ "lateen",
  "serde",
  "tokio",
 ]
@@ -169,7 +169,7 @@ dependencies = [
 name = "example-kv-store"
 version = "0.0.0"
 dependencies = [
- "rpc",
+ "lateen",
  "serde",
  "tokio",
 ]
@@ -296,6 +296,68 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
+]
+
+[[package]]
+name = "lateen"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "hegeltest",
+ "lateen-core",
+ "lateen-macros",
+ "lateen-serde",
+ "lateen-tcp",
+ "serde",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
+name = "lateen-core"
+version = "0.1.0"
+dependencies = [
+ "async-lock",
+ "bumpalo",
+ "futures-channel",
+ "futures-util",
+ "hegeltest",
+ "thiserror",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
+name = "lateen-macros"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "lateen-serde"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "lateen-core",
+ "postcard",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "lateen-tcp"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "hegeltest",
+ "lateen-core",
+ "libc",
+ "tokio",
+ "turmoil",
 ]
 
 [[package]]
@@ -509,68 +571,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
-]
-
-[[package]]
-name = "rpc"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "hegeltest",
- "rpc-core",
- "rpc-macros",
- "rpc-serde",
- "rpc-tcp",
- "serde",
- "tokio",
- "zerocopy",
-]
-
-[[package]]
-name = "rpc-core"
-version = "0.1.0"
-dependencies = [
- "async-lock",
- "bumpalo",
- "futures-channel",
- "futures-util",
- "hegeltest",
- "thiserror",
- "tokio",
- "zerocopy",
-]
-
-[[package]]
-name = "rpc-macros"
-version = "0.1.0"
-dependencies = [
- "hegeltest",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "rpc-serde"
-version = "0.1.0"
-dependencies = [
- "hegeltest",
- "postcard",
- "rpc-core",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "rpc-tcp"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "hegeltest",
- "libc",
- "rpc-core",
- "tokio",
- "turmoil",
 ]
 
 [[package]]

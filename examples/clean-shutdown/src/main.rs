@@ -20,7 +20,7 @@
 //!
 //! Run it with `cargo run -p example-clean-shutdown`.
 
-use rpc::{CallError, InFlight, Postcard, Server, Shutdown, TcpTransport, TransportError};
+use lateen::{CallError, InFlight, Postcard, Server, Shutdown, TcpTransport, TransportError};
 use std::{
     io,
     net::SocketAddr,
@@ -38,7 +38,7 @@ use tokio::{
     time,
 };
 
-#[rpc::rpc]
+#[lateen::rpc]
 pub trait Worker {
     /// Takes `ms` milliseconds, then returns how many calls have finished.
     async fn work(&self, ms: u64) -> u32;
