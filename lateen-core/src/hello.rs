@@ -87,7 +87,7 @@ pub struct Hello {
 }
 
 /// The first bytes of every hello.
-pub const MAGIC: [u8; 4] = *b"RPC\0";
+pub const MAGIC: [u8; 4] = *b"LATN";
 
 /// The version of the protocol: the hello and the batches after it.
 pub const VERSION: u16 = 2;
@@ -412,7 +412,7 @@ mod tests {
             ByteOrder::Little => 1,
             ByteOrder::Big => 2,
         };
-        let mut expected = b"RPC\0\x02\x00".to_vec();
+        let mut expected = b"LATN\x02\x00".to_vec();
         expected.push(order);
         expected.extend_from_slice(b"\x10\x27\0\0\x30\x75\0\0flat");
         assert_eq!(hello.to_bytes(), expected);
@@ -426,12 +426,15 @@ mod tests {
             assert_eq!(sent(&hello), bytes);
         }
         for bytes in [
-            &b"RPC"[..],
-            b"RPC\0\x02\x00",
+            &b"LAT"[..],
+            b"LATN\x02\x00",
             b"HTTP/1.1",
-            b"RPC\0\x02\x00\x03\0\0\0\0\0\0\0\0flat",
+            b"LATN\x02\x00\x03\0\0\0\0\0\0\0\0flat",
             // Too short for this version's durations.
-            b"RPC\0\x02\x00\x01flat",
+            b"LATN\x02\x00\x01flat",
+            // A whole hello, but with the magic from before the crate was
+            // renamed.
+            b"RPC\0\x02\x00\x01\x10\x27\0\0\x30\x75\0\0flat",
         ] {
             assert_eq!(PeerHello::from_bytes(bytes), Err(Incompatible::NoHello));
         }
@@ -441,7 +444,7 @@ mod tests {
     /// its version.
     #[test]
     fn a_hello_of_version_one_names_its_version() {
-        let theirs = PeerHello::from_bytes(b"RPC\0\x01\x00\x02flat").unwrap();
+        let theirs = PeerHello::from_bytes(b"LATN\x01\x00\x02flat").unwrap();
         assert_eq!(
             Hello::of::<Flat>().check(&theirs),
             Err(Incompatible::Version {

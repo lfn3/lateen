@@ -36,7 +36,7 @@
 //!
 //! | Part | Layout |
 //! | --- | --- |
-//! | Hello | `magic: [u8; 4]` = `RPC\0`, `version: u16` = 2, `byte_order: u8` (0 if the format's bytes don't depend on it, 1 little-endian, 2 big-endian), `heartbeat_interval_ms: u32` (rounded up), `liveness_timeout_ms: u32` (rounded down), each 0 for none, then the format's name in UTF-8, to the end |
+//! | Hello | `magic: [u8; 4]` = `LATN`, `version: u16` = 2, `byte_order: u8` (0 if the format's bytes don't depend on it, 1 little-endian, 2 big-endian), `heartbeat_interval_ms: u32` (rounded up), `liveness_timeout_ms: u32` (rounded down), each 0 for none, then the format's name in UTF-8, to the end |
 //! | Batch header | `flags: u8` (bit 0: has an origin, bit 1: has a committed position), then if set `origin_stream: u64`, `origin_position: u64`, then if set `committed: u64`, then `count: u32` |
 //! | Request item | `kind: u8` = 0, `method: u32`, `service_len: u16`, the service name in UTF-8, the argument |
 //! | Call item | `kind: u8` = 1, `session: u64`, `call: u64`, then as a request item |
