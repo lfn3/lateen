@@ -10,7 +10,7 @@ use conformance::{
 };
 use hegel::TestCase;
 use hegel::generators as gs;
-use rpc::{
+use lateen::{
     Direct, DirectTransport, Flat, Format, InMemoryTransport, Postcard, ReadRequest, Server,
     TcpTransport,
 };

@@ -4,9 +4,9 @@
 use futures_util::FutureExt;
 use hegel::generators as gs;
 use hegel::{DefaultGenerator, TestCase};
-use rpc::{
-    CallError, Carry, CarryRequest, DirectTransport, Format, InMemoryTransport, Postcard, Server,
-    Shutdown, TcpTransport, Transport, TransportError, WireResponse,
+use lateen::{
+    CallError, Carry, CarryRequest, DirectTransport, Format, InFlight, InMemoryTransport, Postcard,
+    Server, Shutdown, TcpTransport, Transport, TransportError, WireResponse,
     frame::{Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem},
     framing::{read_frame, write_frame},
     rpc,
@@ -85,8 +85,12 @@ fn request<R: CarryRequest<Postcard>>(id: Option<u64>, req: R) -> Vec<u8> {
 
 /// Makes the peer check on a raw connection, as a client of this crate does.
 async fn hello(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
-    rpc::framing::write_hello::<Postcard>(stream).await.unwrap();
-    rpc::framing::read_hello::<Postcard>(stream).await.unwrap();
+    lateen::framing::write_hello(stream, &lateen::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
+    lateen::framing::read_hello(stream, &lateen::hello::Hello::of::<Postcard>())
+        .await
+        .unwrap();
 }
 
 /// The only item of the next batch the server sends.
@@ -255,7 +259,7 @@ async fn fails_after_the_connection_closes() {
 async fn runs_when_read_after_shutdown_starts() {
     let shutdown = Shutdown::new();
     let (server, mut rx) = notes_server();
-    let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
+    let addr = serve(server.shutdown(shutdown.clone(), InFlight::Continue)).await;
     let mut stream = TcpStream::connect(addr).await.unwrap();
     hello(&mut stream).await;
 
@@ -308,7 +312,7 @@ async fn flush_waits_until_written_over_tcp() {
 async fn flush_succeeds_once_the_server_is_going_away() {
     let shutdown = Shutdown::new();
     let (server, mut rx) = notes_server();
-    let addr = serve(server.with_graceful_shutdown(&shutdown)).await;
+    let addr = serve(server.shutdown(shutdown.clone(), InFlight::Continue)).await;
     let transport = TcpTransport::<Postcard>::connect(addr).await.unwrap();
     let client = NotesClient::new(transport.clone());
 
@@ -371,7 +375,7 @@ pub trait Inbox {
 /// Written by hand for the `Inbox` trait's messages.
 mod mailbox {
     use super::{InboxRequest, InboxResponse};
-    use rpc::{BoxFuture, Reply, ServiceDispatcher};
+    use lateen::{BoxFuture, Reply, ServiceDispatcher};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, oneshot};
 
@@ -522,19 +526,19 @@ struct Gated {
     admitted: mpsc::UnboundedSender<u32>,
 }
 
-impl rpc::ServiceDispatcher for Gated {
+impl lateen::ServiceDispatcher for Gated {
     type Request<'a> = InboxRequest;
 
     #[expect(clippy::async_yields_async, reason = "admitting yields the reply")]
     fn dispatch<'a>(
         &'a self,
         req: InboxRequest,
-    ) -> rpc::BoxFuture<'a, rpc::Reply<'a, InboxRequest>> {
+    ) -> lateen::BoxFuture<'a, lateen::Reply<'a, InboxRequest>> {
         Box::pin(async move {
             let _ = self.gate.clone().wait_for(|&open| open).await;
             let InboxRequest::Push(n) = req;
             let _ = self.admitted.send(n);
-            let reply: rpc::Reply<'_, InboxRequest> =
+            let reply: lateen::Reply<'_, InboxRequest> =
                 Box::pin(std::future::ready(InboxResponse::Push(n)));
             reply
         })

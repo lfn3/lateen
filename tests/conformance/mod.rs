@@ -9,7 +9,7 @@
 //! a Hegel test that draws the ops with [`ops`]. A transport in a crate of
 //! its own takes this module from the workspace with
 //! `#[path = "../../tests/conformance/mod.rs"] mod conformance;`, given
-//! dev-dependencies on `rpc`, `hegeltest`, `tokio` and `futures-util`.
+//! dev-dependencies on `lateen`, `hegeltest`, `tokio` and `futures-util`.
 //! [`check_carry`] checks a format the same way, without a transport.
 
 pub mod model;
@@ -17,11 +17,11 @@ pub mod service;
 
 use futures_util::FutureExt;
 use hegel::generators::{self as gs, PrintableGenerator};
-use model::{Expected, Outcome, Raw, Stray, blob_outcome};
-use rpc::{
+use lateen::{
     BoxFuture, Carry, CarryError, CarryRequest, EncodedTransport, Format, ReadRequest,
     ServiceRequest, Transport, TransportError, WireResponse,
 };
+use model::{Expected, Outcome, Raw, Stray, blob_outcome};
 use service::{ElsewhereClient, Entry, KitchenSinkClient, KitchenSinkRequest, skew};
 use std::{
     convert::Infallible, future::Future, marker::PhantomData, panic::AssertUnwindSafe,
@@ -93,7 +93,7 @@ impl Caps {
     pub const TCP: Self = Self {
         panics: Panics::FailTheCall,
         fire_and_forget: Delivery::Remote,
-        reply_limit: Some(rpc::framing::DEFAULT_MAX_FRAME_SIZE),
+        reply_limit: Some(lateen::framing::DEFAULT_MAX_FRAME_SIZE),
     };
 }
 
@@ -238,7 +238,7 @@ async fn caught(f: impl Future<Output = Outcome>) -> Outcome {
 }
 
 fn sent(result: Result<(), TransportError>) -> Outcome {
-    Outcome::of(result.map_err(rpc::CallError::<!>::Transport))
+    Outcome::of(result.map_err(lateen::CallError::<!>::Transport))
 }
 
 struct Runner<T: Transport, E> {
@@ -502,7 +502,9 @@ where
     let method = reply.method_index();
     let written = <KitchenSinkRequest as CarryRequest<F>>::write_reply(method, reply.response())
         .expect("the reply encodes");
-    let read = <KitchenSinkRequest as CarryRequest<F>>::read_reply(method, written)
+    let mut written = lateen::EncodedReply::<F>::new(method, written);
+    let read = written
+        .read::<KitchenSinkRequest>()
         .expect("the reply decodes");
     assert_eq!(Reply::from_response(read), *reply);
 

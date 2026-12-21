@@ -1,4 +1,4 @@
-# Roadmap: from rpc core to the actor layer
+# Roadmap: from lateen core to the actor layer
 
 Status: proposal. Written 2026-12-19. This doc connects
 [structured payloads](structured-payloads.md) and [the outbox](outbox.md)
@@ -8,7 +8,7 @@ can run in parallel.
 
 ## Goal
 
-An actor library, `rpc-actor`, in this workspace and built on `rpc`:
+An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 
 - Local actors pass values without encoding them. Remote actors use the
   same service definitions over TCP, iceoryx2 and Aeron, without copying
@@ -18,8 +18,8 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 - Batching adapts to load. Each step drains whatever is ready and never
   waits on a timer.
 - Actors cannot deadlock each other through hidden waits.
-- `rpc` stays actor-agnostic. Nothing in `rpc-core` or `rpc-macros` names
-  actors, so `rpc-actor` uses only public APIs.
+- `lateen` stays actor-agnostic. Nothing in `lateen-core` or `lateen-macros` names
+  actors, so `lateen-actor` uses only public APIs.
 
 ## Where we are
 
@@ -28,11 +28,14 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | Fire-and-forget chosen at the call site. Requests admitted in order per connection and service. Client send batching (`send_queue_bytes`), `flush`, `admission_queue_bytes` | #28 |
 | A typed request and response enum per service, routed by method index | #29 |
 | A public encoded-call layer beneath `Transport` | #30 |
-| Structured payloads stage 1: the `rpc-core` and `rpc-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
+| Structured payloads stage 1: the `lateen-core` and `lateen-serde` crates, `Format`, `Carry`, `Postcard`, the `Direct` format, `#[rpc(local)]`, batches of items with session-scoped call ids, `from_arc` | #35 |
 | Structured payloads stage 2, first part: the `Flat` and `Fixed` derives, layout and formats, for owned messages | #37 |
 | Stage 2a: `DirectTransport`, which moves values and returns from a tell once it is admitted | #47 |
 | `DirectTransport` fixes: a bounded queue whose place is taken before admitting, a bounded drain per poll, `WeakDirectTransport` | #51 |
-| Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | pending |
+| Stage 2c, first part: shutdown for `DirectTransport` and `InMemoryTransport`, `InFlight`, `cancel_on` | #57 |
+| Stage 2c, second part: shutdown for `MultiplexedTransport` and the TCP client | #74 |
+| Stage 2b, first part: borrowed arguments read in place, for generated and hand-written dispatchers | #54 |
+| The peer check: a TCP client and server compare formats and byte orders on connecting | #53 |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -45,7 +48,7 @@ An actor library, `rpc-actor`, in this workspace and built on `rpc`:
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
 | Tells that queue rather than run the receiver inline | `DirectTransport` | now |
-| Stopping actors, including ones that hold each other's references | Shutdown for every transport | stage 2c |
+| Stopping actors, including ones that hold each other's references | `DirectBuilder::shutdown`, `InFlight`, `cancel_on` | now |
 | Holding a received message in a mailbox without copying it | `Flat`, `Fixed`, receive guards | stage 2b |
 | Shared-memory and network transports | iceoryx2, Aeron, `Publication`, `Subscription` | stage 3 |
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
@@ -66,8 +69,8 @@ actors                      └─► A1 local actors ───►└─► A2 r
 - 2a is small and unblocks A1. The two can be written side by side, but A1
   merges after 2a.
 - 2b and A1 are independent of each other.
-- 2c, shutdown, needs only 2a, and can run alongside 2b and A1. A1 can
-  stop actors only by dropping them until it lands.
+- 2c, shutdown, needed only 2a, and is done, so A1 can stop actors with
+  a `Shutdown`.
 - Instance addressing (see open questions) must be settled before stage 3
   fixes `Publication` and `Subscription`.
 
@@ -108,10 +111,9 @@ connection. They differ in when a tell runs and what a panic does.
   takes the tell. The driver
   takes a bounded batch per poll, so senders that keep it full can't keep
   handlers from running;
-- has no going-away signal yet: the driver completes only once every clone
-  is dropped. A handler that sends to its own transport holds a
-  `WeakDirectTransport`, so it doesn't keep the transport alive. Stage 2c
-  adds shutdown.
+- without a `Shutdown` (2c), completes its driver only once every clone is
+  dropped. A handler that sends to its own transport can hold a
+  `WeakDirectTransport`, so it doesn't keep the transport alive.
 
 ### 2c. Shutdown for every transport
 
@@ -159,10 +161,11 @@ may have run. Retrying wrappers need no change.
 Core has no timer, so the deadline is a future the caller gives, such as
 `tokio::time::sleep(d)`.
 
-**No cost per request.** Only admission borrows a dispatcher: a `Reply` is
-`'static`, and a generated one holds its own `Arc` to the handler. Every
-admission already holds its service's admission lock, so that lock guards
-the dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
+**No cost per request.** Admission is the only point a request reaches its
+dispatcher through the transport: from then on a request owns its own
+`Arc` to the dispatcher (as it has since borrowed arguments, 2b), taken
+under the admission lock it already holds. So that lock guards the
+dispatcher (`Mutex<Option<..>>` in place of `Mutex<()>` beside a map):
 
 - Admitting reads the slot under the lock it already takes, and refuses if
   it is empty.
@@ -201,6 +204,56 @@ caller's task: that is what lets most users skip the wrapper.
 3. The README: a section on shutdown across transports, replacing "no
    going-away signal yet".
 
+As built, the first:
+
+- The modes are `InFlight::{Continue, Cancel, Grace}`, given with the
+  `Shutdown` to `DirectBuilder::shutdown`. `InFlight::grace(|| deadline)`
+  makes the deadline when the shutdown is triggered.
+- Emptying a slot drops the transport's reference to the dispatcher; the
+  requests in flight hold theirs until they finish or are dropped, so a
+  cycle breaks once they do. Cancel and Grace's deadline drop the tells at
+  once, and with them their references.
+- `InMemoryTransport` has no driver, and every request runs on its caller's
+  task, so it takes no mode: its first request after the trigger empties
+  the slots and is refused.
+- `Shutdown::is_triggered` reads an atomic, not the trigger's lock, as
+  `InMemoryTransport` and `CancelOn` check it on every request.
+
+As built, the second:
+
+- `MultiplexedTransport::with_shutdown` and `TcpTransportBuilder::shutdown`
+  take a `Shutdown` and an `InFlight`. The trigger enters the going-away
+  state, so Continue needs nothing new: the sink closes once nothing is
+  sending, and a server of this crate answers what it read, then closes.
+  Cancel ends the driver, failing the calls waiting with
+  `ConnectionClosed`; for TCP that drops the connection and the requests
+  not yet written.
+- Senders check the trigger themselves, on `DirectTransport` too, so a
+  request made just after it is refused even before the driver has seen
+  it.
+- `InFlight` is `Clone`, with `grace` taking an `Fn`, so a builder that is
+  `Clone`, as the TCP client's is, can hold one, and one mode can serve
+  many connections.
+- `Server` keeps its `grace_period`. Whether it takes an `InFlight` instead
+  is left for the README PR, which documents the two together.
+
+As built, the third:
+
+- The README's "Shutting down" covers clients and in-process transports
+  beside the server: one `Shutdown` for all, the three modes, and
+  `cancel_on` for calls on the caller's task.
+- `Server::shutdown(shutdown, in_flight)` replaces `with_graceful_shutdown`
+  and `grace_period`, so a server is set up as its clients are, and one
+  `InFlight` serves them all. Each connection makes its own deadline once
+  the trigger fires, as `grace_period` timed it. `Cancel` still sends
+  `GoingAway` first, as a grace of zero did: a connection gets one turn of
+  the runtime's I/O driver before it is dropped, as a zero-length sleep
+  gave it, so one still in its hello, such as one taken from the accept
+  queue, can finish it. A server without a `Shutdown`
+  is stopped by dropping `serve`, with `Continue`: it can no longer have a
+  grace period without one.
+- `InFlight::until_cancelled` is public, for transports outside core.
+
 **Open:**
 
 - Whether "drained" includes in-process calls in flight, which would mean
@@ -214,11 +267,11 @@ caller's task: that is what lets most users skip the wrapper.
 As in [structured payloads](structured-payloads.md#stages), stage 2:
 
 - the `Flat` and `Fixed` derives and their layout (done);
-- borrowed message types (done for arguments; see "As built" under
-  [core traits](structured-payloads.md#core-traits-sketch));
-- `Received` for replies;
+- borrowed message types (done for arguments and replies; see "As built"
+  under [core traits](structured-payloads.md#core-traits-sketch));
+- `Received` for replies (done);
 - lent buffers and `*_in_place` sends;
-- the peer check.
+- the peer check (done, #53).
 
 A mailbox can't yet hold a borrowed request past its dispatcher's futures:
 holding the body itself as a guard comes with A2.
@@ -256,7 +309,7 @@ releaser, budgets, and the deduplication fields in the batch header.
 
 ### A1. Local actors
 
-A new crate, `rpc-actor`:
+A new crate, `lateen-actor`:
 
 ```rust
 pub trait Actor<S: ServiceRequest>: Send + 'static {
@@ -277,7 +330,7 @@ let client = CounterClient::new(direct.register(counter)); // the actor referenc
   - One task owns the actor. It drains up to `max_batch` with `recv_many`
     and calls `handle_batch`.
 - **No macro yet.** `handle` matches on the generated request enum. Sugar
-  for one handler method per rpc method (`rpc-actor-macros`) comes later.
+  for one handler method per rpc method (`lateen-actor-macros`) comes later.
 - **The client is the actor reference.** Local actors are reached over the
   direct transport. A portable service can also be served by `Server`, with
   no changes.
@@ -341,7 +394,7 @@ None of these waits for more work: a batch is whatever is ready.
 
   Recommendation: option 2. Decide it before stage 3, and decide too
   whether all instances share the service's one output stream.
-- **Call chains:** tracked in-process only (a task-local in `rpc-actor`), or
+- **Call chains:** tracked in-process only (a task-local in `lateen-actor`), or
   carried on request items so that cycles across processes are caught too?
   Recommendation: in-process first.
 - **Cycles of full queues:** which edge stops waiting? Options are

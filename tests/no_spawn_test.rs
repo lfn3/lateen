@@ -1,4 +1,4 @@
-use rpc::{CallError, Postcard, Server, TcpTransport, rpc};
+use lateen::{CallError, Postcard, Server, TcpTransport, rpc};
 use std::time::Duration;
 use tokio::{
     io::BufStream,

@@ -6,11 +6,11 @@ rust-version = "1.100"
 publish = false
 
 # Only what a crate writing its client and dispatcher by hand needs. Copying
-# this example into your own project? Swap the `rpc` line for the git one in
+# this example into your own project? Swap the `lateen` line for the git one in
 # the comment above it.
 [dependencies]
-# rpc = { git = "https://github.com/lfn3/rust-messaging" }
-rpc = { path = "../.." }
+# lateen = { git = "https://github.com/lfn3/lateen" }
+lateen = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 

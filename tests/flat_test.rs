@@ -1,10 +1,10 @@
-//! `#[derive(rpc::Flat)]` and `#[derive(rpc::Fixed)]` types, and services
+//! `#[derive(lateen::Flat)]` and `#[derive(lateen::Fixed)]` types, and services
 //! that send them with the `Flat` and `Fixed` formats.
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use rpc::flat::{self, FlatError, ReadLimits, Scratch};
-use rpc::{CallError, Fixed, Flat, InMemoryTransport, Transport, rpc};
+use lateen::flat::{self, FlatError, ReadLimits, Scratch};
+use lateen::{CallError, Fixed, Flat, InMemoryTransport, Transport, rpc};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -13,7 +13,7 @@ use std::{
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(C)]
 pub struct Tick {
@@ -23,7 +23,7 @@ pub struct Tick {
 }
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(u8)]
 pub enum Side {
@@ -32,14 +32,14 @@ pub enum Side {
 }
 
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(C)]
 pub struct Quote(pub Tick, pub [u8; 4], pub Side, pub [u8; 3]);
 
 /// Generic fixed types are fixed when their parameters are.
 #[derive(
-    TryFromBytes, IntoBytes, Immutable, KnownLayout, rpc::Fixed, Clone, Copy, Debug, PartialEq,
+    TryFromBytes, IntoBytes, Immutable, KnownLayout, lateen::Fixed, Clone, Copy, Debug, PartialEq,
 )]
 #[repr(C)]
 pub struct Pair<T> {
@@ -47,13 +47,13 @@ pub struct Pair<T> {
     pub b: T,
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Line<'a> {
     pub sku: &'a str,
     pub notes: Option<&'a str>,
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct Order<'a> {
     pub id: u64,
     pub customer: &'a str,
@@ -63,7 +63,7 @@ pub struct Order<'a> {
     pub tags: Cow<'a, [u16]>,
 }
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub enum Shape {
     Empty,
     Circle(u32),
@@ -165,7 +165,7 @@ fn a_fixed_type_is_its_bytes() {
     expected.extend(2u32.to_ne_bytes());
     expected.extend(3i64.to_ne_bytes());
     assert_eq!(flat::to_vec(&tick).unwrap(), expected);
-    assert_eq!(<Tick as rpc::flat::Fixed>::SIZE, 16);
+    assert_eq!(<Tick as lateen::flat::Fixed>::SIZE, 16);
 
     let buf = aligned(&expected);
     let scratch = Scratch::new();
@@ -210,7 +210,7 @@ fn generic_fixed_types_round_trip() {
     let scratch = Scratch::new();
     let read: &[Pair<u16>] = flat::read(as_bytes(&buf, bytes.len()), &scratch).unwrap();
     assert_eq!(read, pairs);
-    assert_eq!(<Pair<Tick> as rpc::flat::Fixed>::SIZE, 32);
+    assert_eq!(<Pair<Tick> as lateen::flat::Fixed>::SIZE, 32);
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn generated_shapes_round_trip(tc: TestCase) {
 }
 
 /// An enum with no variants derives `Flat` too, as an error that can't occur.
-#[derive(rpc::Flat, Debug, PartialEq)]
+#[derive(lateen::Flat, Debug, PartialEq)]
 pub enum Never {}
 
 #[test]
@@ -269,7 +269,7 @@ fn an_empty_enum_reads_no_value() {
     );
 }
 
-#[derive(rpc::Flat, Debug, PartialEq)]
+#[derive(lateen::Flat, Debug, PartialEq)]
 pub enum List {
     Nil,
     Cons(u32, Box<List>),
@@ -397,14 +397,14 @@ async fn a_transport_takes_its_limits_from_its_format() {
 
 // ── Services ──────────────────────────────────────────────────────────────────
 
-#[derive(rpc::Flat, Clone, Debug, PartialEq)]
+#[derive(lateen::Flat, Clone, Debug, PartialEq)]
 pub struct NewOrder {
     pub customer: String,
     pub ticks: Vec<Tick>,
     pub notes: Option<String>,
 }
 
-#[derive(rpc::Flat, Debug, PartialEq)]
+#[derive(lateen::Flat, Debug, PartialEq)]
 pub enum Rejected {
     NoTicks,
     Banned(String),
@@ -492,11 +492,11 @@ async fn flat_messages_in_memory() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn flat_messages_over_tcp() {
-    let server = rpc::Server::<Flat>::new().register(BookDispatcher::new(Ledger::default()));
+    let server = lateen::Server::<Flat>::new().register(BookDispatcher::new(Ledger::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = rpc::TcpTransport::<Flat>::connect(addr).await.unwrap();
+    let transport = lateen::TcpTransport::<Flat>::connect(addr).await.unwrap();
     exercise_book(BookClient::new(transport)).await;
 }
 
@@ -525,10 +525,10 @@ impl Ticker for Totals {
 
 async fn exercise_ticker<T: Transport>(client: TickerClient<T>)
 where
-    Tick: rpc::Carry<T::Format>,
-    Side: rpc::Carry<T::Format>,
-    i64: rpc::Carry<T::Format>,
-    (): rpc::Carry<T::Format>,
+    Tick: lateen::Carry<T::Format>,
+    Side: lateen::Carry<T::Format>,
+    i64: lateen::Carry<T::Format>,
+    (): lateen::Carry<T::Format>,
 {
     client
         .publish(Tick {
@@ -564,11 +564,11 @@ async fn fixed_messages_in_memory() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn fixed_messages_over_tcp() {
-    let server = rpc::Server::<Fixed>::new().register(TickerDispatcher::new(Totals::default()));
+    let server = lateen::Server::<Fixed>::new().register(TickerDispatcher::new(Totals::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server.serve_listener(listener).await.unwrap() });
-    let transport = rpc::TcpTransport::<Fixed>::connect(addr).await.unwrap();
+    let transport = lateen::TcpTransport::<Fixed>::connect(addr).await.unwrap();
     exercise_ticker(TickerClient::new(transport)).await;
 }
 
