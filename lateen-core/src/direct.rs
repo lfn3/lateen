@@ -1,11 +1,10 @@
 use crate::{
     BoxFuture, CallError, Direct, Dispatchers, EncodedReply, Shutdown, TransportError, codec,
     local::Local,
+    queue,
     shutdown::InFlight,
     transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
 };
-use async_lock::{Semaphore, SemaphoreGuardArc};
-use futures_channel::mpsc::{self, UnboundedSender};
 use futures_util::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use std::{
     future::{Future, poll_fn},
@@ -81,19 +80,13 @@ type Run = BoxFuture<'static, ()>;
 
 struct Inner {
     local: Local<Direct>,
-    // One permit per place in the queue. A sender takes one before admitting,
-    // and the driver gives it back as it takes the request off the queue.
-    room: Arc<Semaphore>,
-    // Fire-and-forget requests admitted and waiting to run on the driver.
-    runs: UnboundedSender<Queued>,
+    // Fire-and-forget requests admitted and waiting to run on the driver. A
+    // sender takes its place before admitting, and the driver frees it as it
+    // takes the request.
+    runs: queue::Sender<Run>,
     // Checked by senders, so a request made after the trigger is refused
     // even before the driver has seen it.
     shutdown: Option<Shutdown>,
-}
-
-struct Queued {
-    run: Run,
-    _room: SemaphoreGuardArc,
 }
 
 /// Builder for [`DirectTransport`].
@@ -163,10 +156,9 @@ impl DirectBuilder {
     /// shutdown; calls don't need it.
     pub fn build(self) -> (DirectTransport, impl Future<Output = ()> + Send + 'static) {
         let len = self.queue_len.max(1);
-        let (runs, queued) = mpsc::unbounded();
+        let (runs, queued) = queue::bounded(len);
         let inner = Arc::new(Inner {
             local: self.dispatchers.into(),
-            room: Arc::new(Semaphore::new(len)),
             runs,
             shutdown: self.shutdown.as_ref().map(|(shutdown, _)| shutdown.clone()),
         });
@@ -175,8 +167,6 @@ impl DirectBuilder {
             in_flight,
             inner: Arc::downgrade(&inner),
         });
-        // Dropping each request's permit as it is taken frees its place.
-        let queued = queued.map(|Queued { run, .. }| run);
         (DirectTransport { inner }, drive(queued, len, closing))
     }
 }
@@ -224,9 +214,6 @@ struct Closing {
     inner: Weak<Inner>,
 }
 
-// More permits than senders can be waiting for: adding them wakes every one.
-const WAKE_EVERY_SENDER: usize = usize::MAX >> 2;
-
 /// Closes the queue and wakes every sender waiting for room, so new
 /// fire-and-forget requests are refused, and returns the future that takes
 /// the dispatchers away.
@@ -235,8 +222,7 @@ fn close(inner: &Weak<Inner>) -> BoxFuture<'static, ()> {
     let Some(inner) = inner.upgrade() else {
         return Box::pin(std::future::ready(()));
     };
-    inner.runs.close_channel();
-    inner.room.add_permits(WAKE_EVERY_SENDER);
+    inner.runs.close();
     Box::pin(async move { inner.local.close().await })
 }
 
@@ -380,12 +366,9 @@ impl<R: CarryRequest<Direct>> Transport<Tell<R>> for DirectTransport {
         let body = codec::encode_request(req)?;
         // Room is taken before admitting, so an admitted request is queued
         // unless the driver has gone.
-        let room = self.inner.room.acquire_arc().await;
-        // Closing the queue frees its places, waking senders that waited for
-        // room.
-        if self.inner.runs.is_closed() {
+        let Ok(place) = self.inner.runs.reserve().await else {
             return Err(self.inner.refusal());
-        }
+        };
         // Admitting catches a handler's panic, so one can't stop the driver
         // running the others.
         let Ok(reply) = self.inner.local.admit(R::SERVICE, method, body).await else {
@@ -396,10 +379,7 @@ impl<R: CarryRequest<Direct>> Transport<Tell<R>> for DirectTransport {
         });
         // Fails only if the driver went, or shut down, while this was
         // admitted, so it may have run.
-        self.inner
-            .runs
-            .unbounded_send(Queued { run, _room: room })
-            .map_err(|_| TransportError::ConnectionClosed)
+        place.put(run).map_err(|_| TransportError::ConnectionClosed)
     }
 }
 
