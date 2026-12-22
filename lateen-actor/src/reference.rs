@@ -275,10 +275,14 @@ where
 /// reply then waits for the actor to handle it. Make one with
 /// [`ActorRef::mailbox`].
 ///
-/// A dispatcher has no way to refuse a request, so one that reaches a
-/// stopped actor panics, and the server answers it with
-/// [`CallError::Protocol`]. Stop the server with the same
-/// [`Shutdown`] as the actor to refuse requests before they reach it.
+/// A dispatcher has no way to refuse a request, so one that reaches an
+/// actor that has stopped, or closed its mailbox to shut down, panics, and
+/// the server answers it with [`CallError::Protocol`] even though it never
+/// ran. Stopping the server with the same [`Shutdown`] as the actor makes
+/// this rarer, but doesn't prevent it. The server refuses only the calls it
+/// reads after the trigger, so a call it read before, and is still
+/// admitting, still meets the closed mailbox, and so does a tell, which the
+/// server admits even after the trigger.
 ///
 /// It serves an actor whose replies are [`Owned`], which can be handed to
 /// the server as the response itself.

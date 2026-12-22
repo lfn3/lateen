@@ -98,3 +98,55 @@ async fn a_mailbox_is_served_over_tcp() {
         Err(CallError::Transport(TransportError::ShuttingDown))
     ));
 }
+
+// Ignored until a dispatcher can refuse a request (see "Open" in
+// design/actors.md). Run it with `--ignored`; today it fails.
+#[tokio::test]
+#[ignore = "known gap: a call the server admits after the actor's mailbox closes panics"]
+async fn a_call_waiting_for_room_at_the_trigger_runs_or_is_refused() {
+    let shutdown = Shutdown::new();
+    let (store, driver) = MailboxConfig::default()
+        .queue_len(1)
+        .shutdown(shutdown.clone(), InFlight::Continue)
+        .build(Map::default());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::<Postcard>::new()
+        .register(store.mailbox())
+        .shutdown(shutdown.clone(), InFlight::Continue);
+    let serving = tokio::spawn(server.serve_listener(listener));
+    drop(store);
+
+    // The actor isn't running yet, so the first call fills its mailbox of
+    // one and the second waits in the server for room.
+    let remote = StoreClient::new(TcpTransport::<Postcard>::connect(addr).await.unwrap());
+    let first = tokio::spawn({
+        let remote = remote.clone();
+        async move { remote.get("k".into()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = tokio::spawn({
+        let remote = remote.clone();
+        async move { remote.len().await }
+    });
+    // Both were read before the trigger, so each must run or be refused.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    shutdown.trigger();
+    let driver = tokio::spawn(driver);
+
+    assert!(matches!(
+        within(first).await.unwrap(),
+        Err(CallError::Service(NotFound(_)))
+    ));
+    let second = within(second).await.unwrap();
+    assert!(
+        matches!(
+            second,
+            Ok(0) | Err(CallError::Transport(TransportError::ShuttingDown))
+        ),
+        "{second:?}"
+    );
+    within(serving).await.unwrap().unwrap();
+    within(driver).await.unwrap();
+}

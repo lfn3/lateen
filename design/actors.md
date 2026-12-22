@@ -260,6 +260,11 @@ given a `Shutdown`.
 | In the mailbox when an earlier handler panicked, or sent after the actor stopped | `Transport(ConnectionClosed)` | `ConnectionClosed` |
 | The caller's `cancel_on` fired while it waited | `Transport(ConnectionClosed)`: it may still run | `ConnectionClosed` if it was waiting for room |
 | Sent through `cancel_on` after its trigger | `Transport(ShuttingDown)` | `ShuttingDown` |
+| Delivered by a server through `Mailbox` after the mailbox closed or the actor stopped | `Protocol("handler panicked: S.m")`, though it did not run: a known gap (see [Open](#open)) | dropped |
+
+Each row but the last is for a sender in the process, through an
+`ActorRef`. A server's caller gets the same errors from the server, except
+in that last case.
 
 A panicking handler stops the actor, since its state may be half-changed.
 Restarting it with fresh state while keeping its mailbox is supervision,
@@ -302,13 +307,30 @@ edge of each cycle from waiting.
   the others. One per recipient would need recipients to be comparable,
   which an arbitrary `Transport` is not.
 - **A dispatcher can't refuse.** `ServiceDispatcher::dispatch` has no error,
-  so a `Mailbox` whose actor has stopped panics. The server then answers
-  "handler panicked", where `ShuttingDown` or `ConnectionClosed` would say
-  what happened. This would be a core change, but a general one: any
-  dispatcher in front of a queue or a worker pool meets it. A fallible admit
-  step would let a dispatcher refuse with `ShuttingDown`, which the server
-  already sends on the wire. Not needed yet: stopping the server and its
-  actors with one `Shutdown` refuses requests at the server first.
+  so a `Mailbox` whose actor has stopped, or is shutting down and has closed
+  its mailbox, panics. The server then answers "handler panicked", where
+  `ShuttingDown` or `ConnectionClosed` would say what happened.
+  - **Sharing one `Shutdown` doesn't prevent it.** The server refuses only
+    the calls it reads after the trigger. Two kinds still reach the mailbox:
+    - calls it read before the trigger and is still admitting, such as one
+      waiting for room in a full mailbox;
+    - tells, which it admits even after the trigger.
+    The actor closes its mailbox at the trigger, so each of these panics.
+    A call fails with `Protocol("handler panicked: S.m")` though it never
+    ran. A tell is dropped, as a refused one would be, but by way of a panic.
+  - `a_call_waiting_for_room_at_the_trigger_runs_or_is_refused`, in
+    `tests/server_test.rs`, reproduces the call case and is ignored until
+    this is fixed. Run it with `--ignored`.
+  - **Two general fixes, which would work together:**
+    - A fallible admit step would let a dispatcher refuse with
+      `ShuttingDown`, which the server already sends on the wire. Any
+      dispatcher in front of a queue or a worker pool needs it. Core already
+      has one, crate-private, behind `DirectTransport` and the server; this
+      would expose it in the public trait.
+    - A server that triggers its services' shutdown only once it has
+      finished admitting would keep the mailbox open for everything it
+      admits. That covers this case, but not an actor stopped for another
+      reason, such as a panic.
 - **One actor, several services.** An actor is `Actor<S>` for one `S`, and
   its driver serves one mailbox. A struct can implement `Actor` for two
   services, but they would be two actors with two states. Serving both from
