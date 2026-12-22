@@ -85,6 +85,10 @@ jobs:
       - name: Test lateen without serde
         run: cargo test -p lateen --no-default-features --locked
 
+      # lateen-actor spawns nothing without its default `tokio` feature.
+      - name: Test lateen-actor without tokio
+        run: cargo test -p lateen-actor --no-default-features --locked
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
