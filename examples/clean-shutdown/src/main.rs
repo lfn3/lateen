@@ -25,7 +25,6 @@ use std::{
     io,
     net::SocketAddr,
     pin::pin,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::SeqCst},
@@ -61,14 +60,14 @@ impl Worker for Sleeper {
 /// Serves connections until `shutdown` is triggered, then waits for them to
 /// close. Each closes by itself within the server's grace period.
 async fn serve(server: Server<Postcard>, listener: TcpListener, shutdown: Shutdown) {
-    let server = Rc::new(server);
     let mut connections = JoinSet::new();
     let spawn = |connections: &mut JoinSet<()>, stream| {
-        let server = Rc::clone(&server);
+        // The future borrows nothing from the server.
+        let serving = server.serve_connection(stream);
         connections.spawn_local(async move {
             // Fails only if the client was never served, such as one using
             // another format.
-            if let Err(e) = server.serve_connection(stream).await {
+            if let Err(e) = serving.await {
                 eprintln!("server: refused a client: {e:?}");
             }
         });
@@ -120,8 +119,7 @@ async fn connect(addr: SocketAddr) -> io::Result<WorkerClient<TcpTransport<Postc
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // Everything runs on this thread. `serve_connection` borrows the
-    // server, which `spawn_local` lets an `Rc` share between connections.
+    // Everything runs on this thread.
     LocalSet::new()
         .run_until(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;

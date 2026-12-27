@@ -8,7 +8,10 @@ use lateen::{
 };
 use std::{
     future::{Future, IntoFuture},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -285,6 +288,150 @@ async fn cancel_on_shuts_down_what_it_wraps_but_not_its_shutdown() {
     assert!(is_shutting_down(&TaskClient::new(transport).ping().await));
 }
 
+/// The transport's own `Shutdown` is held weakly by the one it was given, so
+/// the driver holds it, and still hears the trigger, once every clone is gone.
+#[tokio::test]
+async fn a_direct_driver_hears_the_trigger_once_every_clone_is_gone() {
+    let log = Log::default();
+    let (worker, _gate) = gated("worker", false, &log);
+    let shutdown = Shutdown::new();
+    let (transport, driver) = DirectTransport::builder()
+        .register(TaskDispatcher::new(worker).on_shutdown())
+        .shutdown(shutdown.clone(), InFlight::Cancel)
+        .build();
+    let mut driver = tokio::spawn(driver);
+    within(TaskClient::new(transport.clone()).run(1).fire_and_forget())
+        .await
+        .unwrap();
+    drop(transport);
+    assert!(
+        still_pending(&mut driver).await,
+        "the tell is still running"
+    );
+
+    shutdown.trigger();
+    within(driver).await.unwrap();
+    assert_eq!(log.events(), ["worker shut down"]);
+}
+
+/// The driver takes the dispatchers away itself, so they are shut down even
+/// if every clone is dropped before it sees the trigger.
+#[tokio::test]
+async fn a_direct_transport_dropped_after_the_trigger_still_shuts_its_services_down() {
+    let log = Log::default();
+    let (worker, _) = gated("worker", true, &log);
+    let shutdown = Shutdown::new();
+    let (transport, driver) = DirectTransport::builder()
+        .register(TaskDispatcher::new(worker).on_shutdown())
+        .shutdown(shutdown.clone(), InFlight::Continue)
+        .build();
+    shutdown.trigger();
+    drop(transport);
+    within(driver).await;
+    assert_eq!(log.events(), ["worker shut down"]);
+}
+
+/// Shuts down only once its gate opens.
+struct SlowToShutDown {
+    gate: watch::Receiver<bool>,
+    log: Log,
+}
+
+impl Task for SlowToShutDown {
+    async fn run(&self, n: u32) -> u32 {
+        n
+    }
+
+    fn ping(&self) -> u32 {
+        0
+    }
+}
+
+impl Shutdownable for SlowToShutDown {
+    async fn shutdown(&self) {
+        self.log.push("shutting down");
+        let _ = self.gate.clone().wait_for(|&open| open).await;
+        self.log.push("shut down");
+    }
+}
+
+/// The request carrying out the shutdown is dropped partway: the next one
+/// carries on, rather than the service never being shut down.
+#[tokio::test]
+async fn in_memory_carries_on_a_shutdown_whose_request_was_dropped() {
+    let log = Log::default();
+    let (gate, gate_rx) = watch::channel(false);
+    let shutdown = Shutdown::new();
+    let client = TaskClient::new(
+        InMemoryTransport::<Direct>::builder()
+            .register(
+                TaskDispatcher::new(SlowToShutDown {
+                    gate: gate_rx,
+                    log: log.clone(),
+                })
+                .on_shutdown(),
+            )
+            .shutdown(shutdown.clone())
+            .build(),
+    );
+    shutdown.trigger();
+    let mut first = Box::pin(client.ping().into_future());
+    assert!(still_pending(&mut first).await, "didn't wait for the hook");
+    drop(first);
+    assert_eq!(log.events(), ["shutting down"]);
+
+    gate.send_replace(true);
+    assert!(is_shutting_down(&within(client.ping()).await));
+    assert_eq!(log.events(), ["shutting down", "shut down"]);
+}
+
+/// Requests of its own transport, from a service as it shuts down.
+struct CallsItself {
+    me: Arc<OnceLock<TaskClient<InMemoryTransport<Direct>>>>,
+    log: Log,
+}
+
+impl Task for CallsItself {
+    async fn run(&self, n: u32) -> u32 {
+        n
+    }
+
+    fn ping(&self) -> u32 {
+        0
+    }
+}
+
+impl Shutdownable for CallsItself {
+    async fn shutdown(&self) {
+        let me = self.me.get().unwrap();
+        if is_shutting_down(&me.ping().await) {
+            self.log.push("refused");
+        }
+    }
+}
+
+/// A request made by a service's shutdown is refused, rather than waiting
+/// for the shutdown it is part of.
+#[tokio::test]
+async fn in_memory_refuses_a_request_its_shutdown_makes() {
+    let log = Log::default();
+    let me = Arc::default();
+    let client = TaskClient::new(
+        InMemoryTransport::<Direct>::builder()
+            .register(
+                TaskDispatcher::new(CallsItself {
+                    me: Arc::clone(&me),
+                    log: log.clone(),
+                })
+                .on_shutdown(),
+            )
+            .build(),
+    );
+    assert!(me.set(client.clone()).is_ok());
+    within(client.shutdown()).await;
+    assert_eq!(log.events(), ["refused"]);
+}
+
 // ── TCP ───────────────────────────────────────────────────────────────────────
 
 /// A server for `handler`, listening to `shutdown` if given, serving on a
@@ -422,4 +569,101 @@ async fn a_handle_waits_for_connections_served_without_spawning() {
     within(serving).await.unwrap().unwrap();
     within(shutting).await;
     assert_eq!(log.events(), ["server ran 1", "server shut down"]);
+}
+
+/// The connections `serve` accepted keep the services from being shut down
+/// under them, even once its future is dropped and they run detached.
+#[tokio::test]
+async fn a_handle_waits_for_connections_left_running_by_a_dropped_serve() {
+    let log = Log::default();
+    let (handler, gate) = gated("server", false, &log);
+    let shutdown = Shutdown::new();
+    let (addr, handle, serving) =
+        serve(TaskDispatcher::new(handler).on_shutdown(), Some(&shutdown)).await;
+    let client = connect(&addr).await;
+    let mut call = Box::pin(client.run(1).into_future());
+    assert!(still_pending(&mut call).await, "the call didn't wait");
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+
+    let mut shutting = Box::pin(handle.shutdown());
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for the connection"
+    );
+    assert!(log.events().is_empty(), "shut down under a running call");
+
+    gate.send_replace(true);
+    assert_eq!(within(call).await.unwrap(), 1);
+    within(shutting).await;
+    assert_eq!(log.events(), ["server ran 1", "server shut down"]);
+}
+
+/// A `serve_connection` or `serve_listener` future counts from when it is
+/// made, so the services aren't shut down before it is polled.
+#[tokio::test]
+async fn a_handle_waits_for_serving_futures_not_yet_polled() {
+    let log = Log::default();
+    let (handler, _) = gated("server", true, &log);
+    let server = Server::<Postcard>::new().register(TaskDispatcher::new(handler).on_shutdown());
+    let handle = server.handle();
+    let (stream, _client_end) = tokio::io::duplex(64);
+    let connection = server.serve_connection(stream);
+    let listening = server.serve_listener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+
+    let mut shutting = Box::pin(handle.shutdown());
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for the futures"
+    );
+    drop(connection);
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for serve_listener"
+    );
+    assert!(log.events().is_empty());
+    drop(listening);
+    within(shutting).await;
+    assert_eq!(log.events(), ["server shut down"]);
+}
+
+/// Holds its own server's handle, and says when it is dropped.
+struct HoldsItsServer {
+    _server: lateen::ServerHandle,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for HoldsItsServer {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Task for HoldsItsServer {
+    async fn run(&self, n: u32) -> u32 {
+        n
+    }
+
+    fn ping(&self) -> u32 {
+        0
+    }
+}
+
+/// The handle doesn't keep the handlers once they have shut down, so one
+/// holding its own server's handle is still dropped.
+#[tokio::test]
+async fn a_server_drops_its_handlers_once_they_have_shut_down() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let server = Server::<Postcard>::new();
+    let handle = server.handle();
+    let server = server.register(TaskDispatcher::new(HoldsItsServer {
+        _server: handle.clone(),
+        dropped: Arc::clone(&dropped),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serving = tokio::spawn(server.serve_listener(listener));
+    within(handle.shutdown()).await;
+    within(serving).await.unwrap().unwrap();
+    drop(handle);
+    assert!(dropped.load(Ordering::SeqCst), "the handler was kept");
 }

@@ -18,7 +18,7 @@
 #![cfg_attr(not(all(feature = "serde", feature = "tcp")), doc = "```rust,ignore")]
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_support/kv.rs"));
 //! use lateen::{InFlight, Postcard, Server, Shutdown};
-//! use std::{io, rc::Rc, time::Duration};
+//! use std::{io, time::Duration};
 //! use tokio::{net::TcpListener, runtime, task};
 //!
 //! fn main() -> io::Result<()> {
@@ -27,20 +27,18 @@
 //!     let shutdown = Shutdown::new();
 //!     let connections = task::LocalSet::new();
 //!     let accepting = connections.block_on(&runtime, async {
-//!         let server = Rc::new(
-//!             Server::<Postcard>::new()
-//!                 .register(KvStoreDispatcher::new(MemoryKv::default()))
-//!                 .shutdown(
-//!                     shutdown.clone(),
-//!                     InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30))),
-//!                 ),
-//!         );
+//!         let server = Server::<Postcard>::new()
+//!             .register(KvStoreDispatcher::new(MemoryKv::default()))
+//!             .shutdown(
+//!                 shutdown.clone(),
+//!                 InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30))),
+//!             );
 //!         let listener = TcpListener::bind("127.0.0.1:9000").await?;
 //!         loop {
 //!             match listener.accept().await {
+//!                 // The future borrows nothing from the server.
 //!                 Ok((stream, _)) => {
-//!                     let server = Rc::clone(&server);
-//!                     task::spawn_local(async move { server.serve_connection(stream).await });
+//!                     task::spawn_local(server.serve_connection(stream));
 //!                 }
 //!                 // Only that connection failed.
 //!                 Err(e) if matches!(
@@ -103,6 +101,13 @@
 //! [Telling handlers](crate::guide::shutdown#telling-handlers)). Stop
 //! accepting on `ServerHandle::shutdown_token` rather than the `Shutdown` the
 //! server was given, so the handle stops the accepting too.
+//!
+//! Each `serve_connection` future counts from when it is made, but the
+//! accept loop doesn't count. So trigger the `shutdown_token` first, wait for
+//! the loop to make a future for each connection still waiting to be
+//! accepted, then await `shutdown`: awaited sooner, it may find no
+//! connection open and shut the services down before the queued ones are
+//! served.
 //!
 //! A client can also close its connection without losing work: let its calls
 //! finish, drop every clone of its client and transport, then await the

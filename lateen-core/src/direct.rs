@@ -83,7 +83,9 @@ pub struct WeakDirectTransport {
 type Run = BoxFuture<'static, ()>;
 
 struct Inner {
-    local: Local<Direct>,
+    // Shared with the driver, which takes the dispatchers away on shutdown
+    // even once every clone is gone.
+    local: Arc<Local<Direct>>,
     // Fire-and-forget requests admitted and waiting to run on the driver. A
     // sender takes its place before admitting, and the driver frees it as it
     // takes the request.
@@ -178,16 +180,19 @@ impl DirectBuilder {
             None => (Shutdown::new(), InFlight::Continue),
         };
         let (closer, closed) = shutdown::closed();
+        let local = Arc::new(Local::from(self.dispatchers));
         let inner = Arc::new(Inner {
-            local: self.dispatchers.into(),
+            local: Arc::clone(&local),
             runs,
             shutdown: shutdown.clone(),
             closed,
         });
         let closing = Closing {
             triggered: Box::pin(shutdown.triggered()),
+            shutdown,
             in_flight,
             inner: Arc::downgrade(&inner),
+            local,
         };
         (
             DirectTransport { inner },
@@ -266,9 +271,17 @@ impl Inner {
 /// The driver's shutdown, until it is triggered.
 struct Closing {
     triggered: BoxFuture<'static, ()>,
+    // The transport's own `Shutdown`, whose parent holds it only weakly:
+    // held here so the parent's trigger still reaches the driver once every
+    // clone of the transport is gone.
+    #[allow(dead_code)]
+    shutdown: Shutdown,
     in_flight: InFlight,
     // Weak, so the driver doesn't keep the transport open.
     inner: Weak<Inner>,
+    // Strong, so the services are still shut down if every clone is
+    // dropped before the driver sees the trigger.
+    local: Arc<Local<Direct>>,
 }
 
 type Taken = Vec<Arc<dyn ErasedDispatcher<Direct>>>;
@@ -276,13 +289,13 @@ type Taken = Vec<Arc<dyn ErasedDispatcher<Direct>>>;
 /// Closes the queue and wakes every sender waiting for room, so new
 /// fire-and-forget requests are refused, and returns the future that takes
 /// the dispatchers away.
-fn close(inner: &Weak<Inner>) -> BoxFuture<'static, Taken> {
-    // Gone already: every clone was dropped, which closed the queue.
-    let Some(inner) = inner.upgrade() else {
-        return Box::pin(std::future::ready(Vec::new()));
-    };
-    inner.runs.close();
-    Box::pin(async move { inner.local.close().await })
+fn close(closing: &Closing) -> BoxFuture<'static, Taken> {
+    // Gone already if every clone was dropped, which closed the queue.
+    if let Some(inner) = closing.inner.upgrade() {
+        inner.runs.close();
+    }
+    let local = Arc::clone(&closing.local);
+    Box::pin(async move { local.close().await })
 }
 
 /// Where the driver is in shutting down.
@@ -309,7 +322,7 @@ impl Phase {
             && closing.triggered.poll_unpin(cx).is_ready()
         {
             *self = Self::Draining {
-                local: Some(close(&closing.inner)),
+                local: Some(close(closing)),
                 deadline: closing.in_flight.until_cancelled(),
             };
         }
@@ -501,8 +514,10 @@ mod tests {
         };
         let closing = Closing {
             triggered: Box::pin(std::future::pending()),
+            shutdown: Shutdown::new(),
             in_flight: InFlight::Continue,
             inner: Weak::new(),
+            local: Arc::new(Dispatchers::default().into()),
         };
         let (closer, _closed) = shutdown::closed();
         let mut driver = std::pin::pin!(drive(runs, 8, closing, closer));

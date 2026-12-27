@@ -230,8 +230,11 @@
 //!
 //! A handler must not await the shutdown of the server or transport that
 //! runs it, which waits for that handler's calls to finish. To stop its own
-//! server, say from an admin call, it calls `shutdown` and drops the future,
-//! or triggers `ServerHandle::shutdown_token`.
+//! server, say from an admin call, it triggers `ServerHandle::shutdown_token`.
+//! It holds that token rather than a `ServerHandle`: a handle keeps the
+//! server's handlers alive until they have shut down, so one held by a
+//! handler of its own server keeps that handler if the server is dropped
+//! without shutting down.
 //!
 //! `InMemoryTransport` has no driver, so its first request after its
 //! `Shutdown` is triggered shuts its services down, on that request's task,

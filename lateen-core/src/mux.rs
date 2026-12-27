@@ -172,6 +172,10 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
         };
         let (closer, closed) = shutdown::closed();
         let triggered = shutdown.triggered();
+        // The parent holds the transport's `Shutdown` only weakly: held by the
+        // driver so the parent's trigger still reaches it once every
+        // transport is gone.
+        let own_shutdown = shutdown.clone();
         let inner = Arc::new(Inner {
             sink,
             pending: Arc::clone(&pending),
@@ -188,6 +192,7 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
             _closer: closer,
         };
         let driver = async move {
+            let _own_shutdown = own_shutdown;
             let read = read_responses(source, session, &close.pending, &sink);
             let closing = async {
                 triggered.await;
@@ -976,6 +981,27 @@ mod tests {
             session: t.session(),
             number: 1,
         }
+    }
+
+    /// The transport's own `Shutdown` is held weakly by the one it was given,
+    /// so the driver holds it, and still hears the trigger, once every
+    /// transport is gone.
+    #[tokio::test]
+    async fn a_trigger_reaches_the_driver_once_every_transport_is_gone() {
+        let Shut {
+            t,
+            shutdown,
+            mut driver,
+            responses: _responses,
+            ..
+        } = shut(InFlight::Cancel);
+        drop(t);
+        assert!(still_running(&mut driver).await, "the source is open");
+        shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("the trigger didn't reach the driver")
+            .unwrap();
     }
 
     /// A local shutdown goes away as the server's `GoingAway` does: later
