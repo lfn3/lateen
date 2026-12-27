@@ -1,5 +1,7 @@
 use crate::{
-    CallError, Dispatchers, EncodedReply, Format, Shutdown, TransportError, WireResponse, codec,
+    CallError, Dispatchers, EncodedReply, Format, Shutdown, Shutdownable, TransportError,
+    WireResponse, codec,
+    dispatch::shut_down_all,
     local::Local,
     transport::{CarryRequest, Flush, ReadRequest, ServiceDispatcher, Tell, Transport},
 };
@@ -21,8 +23,8 @@ use std::sync::Arc;
 /// clones share one connection. A handler's panic reaches the caller.
 ///
 /// Every handler runs on its caller's task, so on shutdown (see
-/// [`InMemoryBuilder::shutdown`]) the requests in flight finish, or are
-/// dropped, with their callers.
+/// [`InMemoryBuilder::shutdown`] and [`Shutdownable`]) the requests in
+/// flight finish, or are dropped, with their callers.
 ///
 /// # Example
 /// ```rust
@@ -37,7 +39,8 @@ use std::sync::Arc;
 /// ```
 pub struct InMemoryTransport<F: Format> {
     local: Arc<Local<F>>,
-    shutdown: Option<Shutdown>,
+    // Its own, so shutting it down leaves alone the `Shutdown` it was given.
+    shutdown: Shutdown,
 }
 
 impl<F: Format> Clone for InMemoryTransport<F> {
@@ -77,11 +80,16 @@ impl<F: Format> InMemoryBuilder<F> {
     /// holds it.
     ///
     /// The transport has no driver, so its first request after the trigger
-    /// carries it out: it takes each service's dispatcher away, once the
-    /// admission in progress for it has finished, and is refused, as are
-    /// all later requests, with [`TransportError::ShuttingDown`]. A
-    /// dispatcher, and the handler it holds, is dropped once the requests it
-    /// is running have finished.
+    /// carries it out, as [`Shutdownable::shutdown`] does: it takes each
+    /// service's dispatcher away, once the admission in progress for it has
+    /// finished, and shuts the service down (see
+    /// [`ServiceDispatcher::shutdown`]). Then it is refused, as are all later
+    /// requests, with [`TransportError::ShuttingDown`]. A dispatcher, and
+    /// the handler it holds, is dropped once its shutdown and the requests
+    /// it is running have finished.
+    ///
+    /// The transport listens to a [child](Shutdown::child) of `shutdown`, so
+    /// shutting it down through `Shutdownable` leaves `shutdown` alone.
     pub fn shutdown(mut self, shutdown: Shutdown) -> Self {
         self.shutdown = Some(shutdown);
         self
@@ -90,17 +98,21 @@ impl<F: Format> InMemoryBuilder<F> {
     pub fn build(self) -> InMemoryTransport<F> {
         InMemoryTransport {
             local: Arc::new(self.dispatchers.into()),
-            shutdown: self.shutdown,
+            shutdown: self
+                .shutdown
+                .as_ref()
+                .map_or_else(Shutdown::new, Shutdown::child),
         }
     }
 }
 
 impl<F: Format> From<Dispatchers<F>> for InMemoryTransport<F> {
     fn from(dispatchers: Dispatchers<F>) -> Self {
-        Self {
-            local: Arc::new(dispatchers.into()),
+        InMemoryBuilder {
+            dispatchers,
             shutdown: None,
         }
+        .build()
     }
 }
 
@@ -109,12 +121,33 @@ impl<F: Format> InMemoryTransport<F> {
         InMemoryBuilder::default()
     }
 
-    /// Takes the dispatchers away once the shutdown is triggered, so the
-    /// request about to be admitted is refused.
+    /// Takes the dispatchers away, and shuts their services down, once the
+    /// shutdown is triggered, so the request about to be admitted is refused.
     async fn close_if_triggered(&self) {
-        if self.shutdown.as_ref().is_some_and(Shutdown::is_triggered) {
-            self.local.close().await;
+        if self.shutdown.is_triggered() {
+            self.close().await;
         }
+    }
+
+    /// Takes the dispatchers away and shuts their services down. Each is
+    /// taken once, so a service is shut down by whichever request or
+    /// [`shutdown`](Shutdownable::shutdown) takes it.
+    async fn close(&self) {
+        shut_down_all(self.local.close().await).await;
+    }
+}
+
+/// Refuses later requests, then takes each service's dispatcher away, once
+/// the admission in progress for it has finished, and shuts the service down
+/// (see [`ServiceDispatcher::shutdown`]). Completes once it has shut down
+/// those it took; a request made after the trigger may have taken some.
+///
+/// Calls already admitted run on their callers' tasks, so this doesn't wait
+/// for them.
+impl<F: Format> Shutdownable for InMemoryTransport<F> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.shutdown.trigger();
+        self.close()
     }
 }
 

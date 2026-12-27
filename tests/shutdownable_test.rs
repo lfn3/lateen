@@ -1,0 +1,425 @@
+//! Shutting things down one at a time through `Shutdownable`, and the
+//! shutdown passing down from a host to its services, their handlers and
+//! what those hold, but never up.
+
+use lateen::{
+    CallError, Direct, DirectTransport, InFlight, InMemoryTransport, Postcard, Server, Shutdown,
+    Shutdownable, TcpTransport, TransportError, TransportExt, rpc,
+};
+use std::{
+    future::{Future, IntoFuture},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+
+#[rpc]
+pub trait Task {
+    /// Waits until the gate opens.
+    async fn run(&self, n: u32) -> u32;
+    fn ping(&self) -> u32;
+}
+
+/// What happened, in order, across every handler that shares it.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, event: impl Into<String>) {
+        self.0.lock().unwrap().push(event.into());
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Holds `run` until the gate opens, and logs its runs and its shutdown.
+struct Gated {
+    name: &'static str,
+    gate: watch::Receiver<bool>,
+    log: Log,
+}
+
+impl Task for Gated {
+    async fn run(&self, n: u32) -> u32 {
+        let _ = self.gate.clone().wait_for(|&open| open).await;
+        self.log.push(format!("{} ran {n}", self.name));
+        n
+    }
+
+    fn ping(&self) -> u32 {
+        0
+    }
+}
+
+impl Shutdownable for Gated {
+    async fn shutdown(&self) {
+        self.log.push(format!("{} shut down", self.name));
+    }
+}
+
+/// A handler for `name`, with its gate open or closed.
+fn gated(name: &'static str, open: bool, log: &Log) -> (Gated, watch::Sender<bool>) {
+    let (gate, gate_rx) = watch::channel(open);
+    let handler = Gated {
+        name,
+        gate: gate_rx,
+        log: log.clone(),
+    };
+    (handler, gate)
+}
+
+/// Passes each call on to a client it holds, and its shutdown too.
+struct Forwarder {
+    downstream: TaskClient<DirectTransport>,
+    log: Log,
+}
+
+impl Task for Forwarder {
+    async fn run(&self, n: u32) -> u32 {
+        self.downstream.run(n).await.unwrap_or(0)
+    }
+
+    fn ping(&self) -> u32 {
+        1
+    }
+}
+
+impl Shutdownable for Forwarder {
+    async fn shutdown(&self) {
+        self.log.push("forwarder shut down");
+        self.downstream.shutdown().await;
+    }
+}
+
+/// A `DirectTransport` for `handler`, listening to `shutdown` if given, with
+/// its driver spawned.
+fn direct(
+    dispatcher: TaskDispatcher<impl Task>,
+    shutdown: Option<&Shutdown>,
+) -> (DirectTransport, JoinHandle<()>) {
+    let builder = DirectTransport::builder().register(dispatcher);
+    let builder = match shutdown {
+        Some(shutdown) => builder.shutdown(shutdown.clone(), InFlight::Continue),
+        None => builder,
+    };
+    let (transport, driver) = builder.build();
+    (transport, tokio::spawn(driver))
+}
+
+async fn within<T>(f: impl IntoFuture<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), f)
+        .await
+        .expect("timed out")
+}
+
+/// Whether `f` is still pending after a moment.
+async fn still_pending(f: &mut (impl Future + Unpin)) -> bool {
+    tokio::time::timeout(Duration::from_millis(30), f)
+        .await
+        .is_err()
+}
+
+fn is_shutting_down<T>(result: &Result<T, CallError<!>>) -> bool {
+    matches!(
+        result,
+        Err(CallError::Transport(TransportError::ShuttingDown))
+    )
+}
+
+// ── Shutdown tokens ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_child_is_triggered_with_its_parent_but_not_the_other_way() {
+    let parent = Shutdown::new();
+    let child = parent.child();
+    let grandchild = child.child();
+
+    child.trigger();
+    assert!(grandchild.is_triggered());
+    assert!(!parent.is_triggered());
+
+    let sibling = parent.child();
+    parent.trigger();
+    assert!(sibling.is_triggered());
+    within(sibling.triggered()).await;
+    assert!(parent.child().is_triggered(), "born after the trigger");
+}
+
+#[tokio::test]
+async fn shutdowns_that_adopt_each_other_trigger_once() {
+    let a = Shutdown::new();
+    let b = Shutdown::new();
+    a.adopt(&b);
+    b.adopt(&a);
+    b.trigger();
+    assert!(a.is_triggered());
+}
+
+// ── In-process transports ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn shutting_one_transport_down_leaves_its_shutdown_and_its_siblings_alone() {
+    let log = Log::default();
+    let parent = Shutdown::new();
+    let (one, _) = gated("one", true, &log);
+    let (two, _) = gated("two", true, &log);
+    let (one, one_driver) = direct(TaskDispatcher::new(one).on_shutdown(), Some(&parent));
+    let (two, _two_driver) = direct(TaskDispatcher::new(two).on_shutdown(), Some(&parent));
+
+    within(one.shutdown()).await;
+    within(one_driver).await.unwrap();
+    assert!(!parent.is_triggered());
+    assert!(is_shutting_down(&TaskClient::new(one.clone()).ping().await));
+    let two = TaskClient::new(two);
+    assert_eq!(within(two.ping()).await.unwrap(), 0);
+    assert_eq!(log.events(), ["one shut down"]);
+
+    parent.trigger();
+    assert!(is_shutting_down(&two.ping().await));
+}
+
+#[tokio::test]
+async fn a_direct_transport_shuts_its_services_down_once_its_tells_have_run() {
+    let log = Log::default();
+    let (worker, gate) = gated("worker", false, &log);
+    let (transport, _driver) = direct(TaskDispatcher::new(worker).on_shutdown(), None);
+    within(TaskClient::new(transport.clone()).run(1).fire_and_forget())
+        .await
+        .unwrap();
+
+    let mut shutting = Box::pin(transport.shutdown());
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for the tell"
+    );
+    assert!(log.events().is_empty(), "shut down under a running tell");
+
+    gate.send_replace(true);
+    within(shutting).await;
+    assert_eq!(log.events(), ["worker ran 1", "worker shut down"]);
+}
+
+#[tokio::test]
+async fn a_handler_is_told_only_if_its_dispatcher_opts_in() {
+    let log = Log::default();
+    let (told, _) = gated("told", true, &log);
+    let (untold, _) = gated("untold", true, &log);
+    let (told, _) = direct(TaskDispatcher::new(told).on_shutdown(), None);
+    let (untold, _) = direct(TaskDispatcher::new(untold), None);
+
+    within(told.shutdown()).await;
+    within(untold.shutdown()).await;
+    assert_eq!(log.events(), ["told shut down"]);
+}
+
+#[tokio::test]
+async fn a_handler_passes_the_shutdown_on_to_the_clients_it_holds() {
+    let log = Log::default();
+    let (worker, _) = gated("worker", true, &log);
+    let (downstream, downstream_driver) = direct(TaskDispatcher::new(worker).on_shutdown(), None);
+    let forwarder = Forwarder {
+        downstream: TaskClient::new(downstream.clone()),
+        log: log.clone(),
+    };
+    let (upstream, _) = direct(TaskDispatcher::new(forwarder).on_shutdown(), None);
+    let upstream = TaskClient::new(upstream);
+    assert_eq!(within(upstream.run(3)).await.unwrap(), 3);
+
+    // Through the generated client, which shuts its transport down.
+    within(upstream.shutdown()).await;
+    within(downstream_driver).await.unwrap();
+    assert_eq!(
+        log.events(),
+        ["worker ran 3", "forwarder shut down", "worker shut down"]
+    );
+    assert!(is_shutting_down(&TaskClient::new(downstream).ping().await));
+}
+
+#[tokio::test]
+async fn in_memory_shuts_its_services_down() {
+    let log = Log::default();
+    let (worker, _) = gated("worker", true, &log);
+    let transport = InMemoryTransport::<Direct>::builder()
+        .register(TaskDispatcher::new(worker).on_shutdown())
+        .build();
+    within(transport.shutdown()).await;
+    assert_eq!(log.events(), ["worker shut down"]);
+    assert!(is_shutting_down(&TaskClient::new(transport).ping().await));
+}
+
+/// With no driver, the first request after the trigger shuts the services
+/// down.
+#[tokio::test]
+async fn in_memory_shuts_its_services_down_on_the_first_request_after_a_trigger() {
+    let log = Log::default();
+    let (worker, _) = gated("worker", true, &log);
+    let shutdown = Shutdown::new();
+    let client = TaskClient::new(
+        InMemoryTransport::<Direct>::builder()
+            .register(TaskDispatcher::new(worker).on_shutdown())
+            .shutdown(shutdown.clone())
+            .build(),
+    );
+    shutdown.trigger();
+    assert!(log.events().is_empty());
+    assert!(is_shutting_down(&within(client.ping()).await));
+    assert_eq!(log.events(), ["worker shut down"]);
+    assert!(is_shutting_down(&within(client.ping()).await));
+    assert_eq!(log.events(), ["worker shut down"], "shut down twice");
+}
+
+#[tokio::test]
+async fn cancel_on_shuts_down_what_it_wraps_but_not_its_shutdown() {
+    let log = Log::default();
+    let (worker, _) = gated("worker", true, &log);
+    let (transport, driver) = direct(TaskDispatcher::new(worker).on_shutdown(), None);
+    let parent = Shutdown::new();
+    let cancelling = transport.clone().cancel_on(parent.clone());
+
+    within(cancelling.shutdown()).await;
+    within(driver).await.unwrap();
+    assert!(!parent.is_triggered());
+    assert_eq!(log.events(), ["worker shut down"]);
+    assert!(is_shutting_down(&TaskClient::new(transport).ping().await));
+}
+
+// ── TCP ───────────────────────────────────────────────────────────────────────
+
+/// A server for `handler`, listening to `shutdown` if given, serving on a
+/// spawned task. Returns its address, its handle and the task.
+async fn serve(
+    dispatcher: TaskDispatcher<impl Task>,
+    shutdown: Option<&Shutdown>,
+) -> (
+    String,
+    lateen::ServerHandle,
+    JoinHandle<std::io::Result<()>>,
+) {
+    let server = Server::<Postcard>::new().register(dispatcher);
+    let server = match shutdown {
+        Some(shutdown) => server.shutdown(shutdown.clone(), InFlight::Continue),
+        None => server,
+    };
+    let handle = server.handle();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    (addr, handle, tokio::spawn(server.serve_listener(listener)))
+}
+
+async fn connect(addr: &str) -> TaskClient<TcpTransport<Postcard>> {
+    TaskClient::new(TcpTransport::connect(addr).await.unwrap())
+}
+
+#[tokio::test]
+async fn serve_shuts_its_services_down_once_its_calls_are_answered() {
+    let log = Log::default();
+    let (handler, gate) = gated("server", false, &log);
+    let shutdown = Shutdown::new();
+    let (addr, _handle, mut serving) =
+        serve(TaskDispatcher::new(handler).on_shutdown(), Some(&shutdown)).await;
+    let client = connect(&addr).await;
+    let mut call = Box::pin(client.run(1).into_future());
+    assert!(still_pending(&mut call).await, "the call didn't wait");
+
+    shutdown.trigger();
+    assert!(
+        still_pending(&mut serving).await,
+        "didn't wait for the call"
+    );
+    assert!(log.events().is_empty(), "shut down under a running call");
+
+    gate.send_replace(true);
+    assert_eq!(within(call).await.unwrap(), 1);
+    within(serving).await.unwrap().unwrap();
+    assert_eq!(log.events(), ["server ran 1", "server shut down"]);
+}
+
+#[tokio::test]
+async fn a_server_handle_shuts_down_its_server_alone() {
+    let log = Log::default();
+    let parent = Shutdown::new();
+    let (one, _) = gated("one", true, &log);
+    let (two, _) = gated("two", true, &log);
+    let (one_addr, one, one_serving) =
+        serve(TaskDispatcher::new(one).on_shutdown(), Some(&parent)).await;
+    let (two_addr, _two, _two_serving) =
+        serve(TaskDispatcher::new(two).on_shutdown(), Some(&parent)).await;
+    let one_client = connect(&one_addr).await;
+    let two_client = connect(&two_addr).await;
+
+    within(one.shutdown()).await;
+    within(one_serving).await.unwrap().unwrap();
+    assert!(!parent.is_triggered());
+    assert_eq!(log.events(), ["one shut down"]);
+    assert!(is_shutting_down(&within(one_client.ping()).await));
+    assert_eq!(within(two_client.ping()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn shutting_a_client_down_leaves_its_server_running() {
+    let log = Log::default();
+    let (handler, _) = gated("server", true, &log);
+    let (addr, _handle, mut serving) =
+        serve(TaskDispatcher::new(handler).on_shutdown(), None).await;
+    let shutdown = Shutdown::new();
+    let first = TaskClient::new(
+        TcpTransport::<Postcard>::builder()
+            .shutdown(shutdown.clone(), InFlight::Continue)
+            .connect(&addr)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(within(first.ping()).await.unwrap(), 0);
+
+    within(first.shutdown()).await;
+    assert!(!shutdown.is_triggered());
+    assert!(is_shutting_down(&first.ping().await));
+    assert_eq!(within(connect(&addr).await.ping()).await.unwrap(), 0);
+    assert!(still_pending(&mut serving).await, "the server stopped");
+    assert!(log.events().is_empty(), "the server's services shut down");
+}
+
+#[tokio::test]
+async fn a_handle_shuts_down_the_services_of_a_server_not_serving() {
+    let log = Log::default();
+    let (handler, _) = gated("idle", true, &log);
+    let server = Server::<Postcard>::new().register(TaskDispatcher::new(handler).on_shutdown());
+    within(server.handle().shutdown()).await;
+    assert_eq!(log.events(), ["idle shut down"]);
+}
+
+#[tokio::test]
+async fn a_handle_waits_for_connections_served_without_spawning() {
+    let log = Log::default();
+    let (handler, gate) = gated("server", false, &log);
+    let server =
+        Arc::new(Server::<Postcard>::new().register(TaskDispatcher::new(handler).on_shutdown()));
+    let handle = server.handle();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let serving = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            server.serve_connection(stream).await
+        }
+    });
+    let client = connect(&addr).await;
+    let mut call = Box::pin(client.run(1).into_future());
+    assert!(still_pending(&mut call).await, "the call didn't wait");
+
+    let mut shutting = Box::pin(handle.shutdown());
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for the call"
+    );
+    assert!(log.events().is_empty(), "shut down under a running call");
+
+    gate.send_replace(true);
+    assert_eq!(within(call).await.unwrap(), 1);
+    within(serving).await.unwrap().unwrap();
+    within(shutting).await;
+    assert_eq!(log.events(), ["server ran 1", "server shut down"]);
+}

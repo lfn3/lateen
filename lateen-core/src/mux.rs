@@ -1,8 +1,9 @@
 use crate::{
-    InFlight, Shutdown, WireResponse,
+    InFlight, Shutdown, Shutdownable, WireResponse,
     error::{SourceError, TransportError},
     frame::{Batch, CallId, ControlItem, OutputItem, RequestItem},
     hello::Incompatible,
+    shutdown::{self, Closed, Closer},
     transport::{Body, EncodedTransport, RpcSink, RpcSource},
 };
 use futures_channel::oneshot;
@@ -94,8 +95,11 @@ struct Inner<Si: RpcSink> {
     session: u64,
     next_call: AtomicU64,
     // Checked by senders, so a request made after the trigger is refused
-    // even before the driver has seen it.
-    shutdown: Option<Shutdown>,
+    // even before the driver has seen it. Its own, so shutting it down
+    // leaves alone the `Shutdown` it was given.
+    shutdown: Shutdown,
+    // Completes once the driver has completed or been dropped.
+    closed: Closed,
 }
 
 impl<Si: RpcSink> MultiplexedTransport<Si> {
@@ -143,6 +147,9 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     ///   the source.
     /// - [`InFlight::Grace`]: as `Continue` until the deadline, then as
     ///   `Cancel`.
+    ///
+    /// The transport listens to a [child](Shutdown::child) of `shutdown`, so
+    /// shutting it down through [`Shutdownable`] leaves `shutdown` alone.
     pub fn with_shutdown<So: RpcSource<Format = Si::Format>>(
         sink: Si,
         source: So,
@@ -159,36 +166,38 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     ) -> (Self, impl Future<Output = ()>) {
         let pending: PendingMap<Body<Si::Format>> = Arc::default();
         let session = new_session();
+        let (shutdown, in_flight) = match shutdown {
+            Some((shutdown, in_flight)) => (shutdown.child(), in_flight),
+            None => (Shutdown::new(), InFlight::Continue),
+        };
+        let (closer, closed) = shutdown::closed();
+        let triggered = shutdown.triggered();
         let inner = Arc::new(Inner {
             sink,
             pending: Arc::clone(&pending),
             session,
             next_call: AtomicU64::new(1),
-            shutdown: shutdown.as_ref().map(|(shutdown, _)| shutdown.clone()),
+            shutdown,
+            closed,
         });
         // Weak, so that dropping every transport still drops the sink.
         let sink = Arc::downgrade(&inner);
         let mut close = CloseOnDrop {
             pending,
             ended: Ended::Closed,
+            _closer: closer,
         };
         let driver = async move {
             let read = read_responses(source, session, &close.pending, &sink);
-            let ended = match shutdown {
-                None => read.await,
-                Some((shutdown, in_flight)) => {
-                    let closing = async {
-                        shutdown.triggered().await;
-                        go_away(&close.pending, &sink);
-                        in_flight.until_cancelled().await;
-                    };
-                    match select(pin!(read), pin!(closing)).await {
-                        Either::Left((ended, _)) => ended,
-                        Either::Right(((), _)) => Ended::Closed,
-                    }
-                }
+            let closing = async {
+                triggered.await;
+                go_away(&close.pending, &sink);
+                in_flight.until_cancelled().await;
             };
-            close.ended = ended;
+            close.ended = match select(pin!(read), pin!(closing)).await {
+                Either::Left((ended, _)) => ended,
+                Either::Right(((), _)) => Ended::Closed,
+            };
             drop(close);
         };
         (Self { inner }, driver)
@@ -197,6 +206,22 @@ impl<Si: RpcSink> MultiplexedTransport<Si> {
     /// The session in the [`CallId`] of every call this transport makes.
     pub fn session(&self) -> u64 {
         self.inner.session
+    }
+}
+
+/// Refuses later calls, closes the sink once the calls already sending have
+/// sent, and settles the calls waiting for replies as the [`InFlight`]
+/// given to [`with_shutdown`](MultiplexedTransport::with_shutdown) says,
+/// [`Continue`](InFlight::Continue) without one. Leaves alone the
+/// [`Shutdown`] given there, and with it the server. Completes once the
+/// driver has.
+///
+/// The driver does the work, so this completes only while the driver is
+/// polled.
+impl<Si: RpcSink> Shutdownable for MultiplexedTransport<Si> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.inner.shutdown.trigger();
+        self.inner.closed.wait()
     }
 }
 
@@ -283,7 +308,7 @@ impl<Si: RpcSink> Inner<Si> {
     /// [`send`](Self::send).
     fn start_sending(&self) -> Result<MutexGuard<'_, Pending<Body<Si::Format>>>, TransportError> {
         let mut pending = lock(&self.pending)?;
-        if pending.going_away || self.shutdown.as_ref().is_some_and(Shutdown::is_triggered) {
+        if pending.going_away || self.shutdown.is_triggered() {
             return Err(TransportError::ShuttingDown);
         }
         if pending.closed {
@@ -450,6 +475,9 @@ struct CloseOnDrop<B> {
     pending: PendingMap<B>,
     /// Why the driver stopped, which the calls waiting are told.
     ended: Ended,
+    /// Dropped after `drop` has failed the calls waiting, so a shutdown
+    /// completes once they have been told.
+    _closer: Closer,
 }
 
 impl<B> Drop for CloseOnDrop<B> {

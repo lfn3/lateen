@@ -4,7 +4,7 @@ use futures_util::future::{FutureExt, Shared};
 use std::{
     fmt,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -24,16 +24,28 @@ use std::{
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Shutdowns form a tree: a [`child`](Self::child) is triggered with its
+/// parent, but triggering it leaves the parent alone. Each server and
+/// transport given a `Shutdown` listens to a child of it, so shutting one
+/// down through [`Shutdownable`] stops only that one.
 #[derive(Clone, Debug)]
 pub struct Shutdown(Arc<Inner>);
 
 #[derive(Debug)]
 struct Inner {
-    /// Taken by the first trigger.
-    trigger: Mutex<Option<oneshot::Sender<()>>>,
+    state: Mutex<State>,
     triggered: Shared<oneshot::Receiver<()>>,
     // Set by the first trigger, so checking needs no lock.
     is_triggered: AtomicBool,
+}
+
+#[derive(Debug)]
+struct State {
+    /// Taken by the first trigger.
+    trigger: Option<oneshot::Sender<()>>,
+    /// Triggered with this one. Weak, so a child no one holds is not kept.
+    children: Vec<Weak<Inner>>,
 }
 
 impl Default for Shutdown {
@@ -46,18 +58,29 @@ impl Shutdown {
     pub fn new() -> Self {
         let (trigger, triggered) = oneshot::channel();
         Self(Arc::new(Inner {
-            trigger: Mutex::new(Some(trigger)),
+            state: Mutex::new(State {
+                trigger: Some(trigger),
+                children: Vec::new(),
+            }),
             triggered: triggered.shared(),
             is_triggered: AtomicBool::new(false),
         }))
     }
 
-    /// Starts the shutdown. Triggering it again does nothing.
+    /// Starts the shutdown, and that of every child. Triggering it again does
+    /// nothing.
     pub fn trigger(&self) {
-        let trigger = self.trigger_slot().take();
-        if let Some(trigger) = trigger {
-            self.0.is_triggered.store(true, Ordering::Release);
-            let _ = trigger.send(());
+        let mut state = self.state();
+        let Some(trigger) = state.trigger.take() else {
+            return;
+        };
+        self.0.is_triggered.store(true, Ordering::Release);
+        let children = std::mem::take(&mut state.children);
+        drop(state);
+        let _ = trigger.send(());
+        // Each child takes its own lock, so none is held here.
+        for child in children.iter().filter_map(Weak::upgrade) {
+            Self(child).trigger();
         }
     }
 
@@ -66,7 +89,7 @@ impl Shutdown {
     }
 
     /// Completes once the shutdown is triggered, at once if it already was.
-    pub fn triggered(&self) -> impl Future<Output = ()> + Send + 'static {
+    pub fn triggered(&self) -> impl Future<Output = ()> + Send + use<> {
         let triggered = self.0.triggered.clone();
         async move {
             // Errs once every handle is dropped, after which nothing can
@@ -77,13 +100,100 @@ impl Shutdown {
         }
     }
 
-    fn trigger_slot(&self) -> MutexGuard<'_, Option<oneshot::Sender<()>>> {
+    /// A new `Shutdown` that is triggered when this one is, at once if this
+    /// one already was. Triggering the child leaves this one alone.
+    pub fn child(&self) -> Shutdown {
+        let child = Shutdown::new();
+        self.adopt(&child);
+        child
+    }
+
+    /// Triggers `child` when this is triggered, at once if it already was,
+    /// as for a [`child`](Self::child). `child` keeps any parents it had, and
+    /// is triggered by whichever is triggered first.
+    pub fn adopt(&self, child: &Shutdown) {
+        let mut state = self.state();
+        if state.trigger.is_none() {
+            drop(state);
+            child.trigger();
+            return;
+        }
+        // Children no one holds are dropped here, so a parent that outlives
+        // many short-lived children doesn't keep a slot for each.
+        state.children.retain(|c| c.strong_count() > 0);
+        state.children.push(Arc::downgrade(&child.0));
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
         // Nothing panics while the lock is held, so a poisoned one is still
         // consistent.
-        self.0
-            .trigger
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Something that can be shut down: a transport, a server (through its
+/// `ServerHandle`), the [`Dispatchers`](crate::Dispatchers) of a service
+/// host, or a service's handler.
+///
+/// [`shutdown`](Self::shutdown) shuts this down, passing the shutdown on to
+/// what it owns, and completes once it is done. It never passes it up: shutting
+/// a client transport down leaves its server running, and shutting a transport
+/// down leaves alone the [`Shutdown`] it was given, and so the other
+/// transports given that `Shutdown`.
+///
+/// What each passes it on to:
+///
+/// - A server, or an in-process transport, which hosts services: once it has
+///   settled the requests in flight, as its [`InFlight`] says, it shuts down
+///   each service it hosts (see
+///   [`ServiceDispatcher::shutdown`](crate::ServiceDispatcher::shutdown)).
+/// - A dispatcher generated by `#[rpc]`: its handler, if it was made with
+///   `on_shutdown`, which requires the handler to implement this trait.
+/// - A handler: whatever its implementation shuts down, such as the clients
+///   it holds. A handler that implements nothing passes it on to nothing.
+/// - A wrapping transport, such as [`CancelOn`](crate::CancelOn), or a
+///   generated client: the transport it wraps.
+///
+/// The implementations in this crate start shutting down as soon as
+/// `shutdown` is called, before its future is polled. A handler must not
+/// await the shutdown of the server or transport running it, which waits for
+/// that handler to finish: call `shutdown` and drop the future instead.
+pub trait Shutdownable {
+    /// Shuts this down, with what it owns, and completes once it has.
+    fn shutdown(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl<T: Shutdownable + ?Sized> Shutdownable for Arc<T> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        (**self).shutdown()
+    }
+}
+
+/// `it`'s [`shutdown`](Shutdownable::shutdown), boxed, for keeping the
+/// shutdowns of different types together.
+pub fn boxed<T: Shutdownable + ?Sized>(it: &T) -> BoxFuture<'_, ()> {
+    Box::pin(it.shutdown())
+}
+
+/// Completes once its [`Closer`] is dropped. Clones complete together.
+#[derive(Clone)]
+pub(crate) struct Closed(Shared<oneshot::Receiver<()>>);
+
+/// Held by whatever is closing, such as a driver, until it has closed.
+pub(crate) struct Closer(#[allow(dead_code)] oneshot::Sender<()>);
+
+pub(crate) fn closed() -> (Closer, Closed) {
+    let (closer, closed) = oneshot::channel();
+    (Closer(closer), Closed(closed.shared()))
+}
+
+impl Closed {
+    pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        let closed = self.0.clone();
+        async move {
+            // Nothing is ever sent: the `Closer` is only dropped.
+            let _ = closed.await;
+        }
     }
 }
 

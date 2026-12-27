@@ -20,7 +20,9 @@ use syn::{
 /// - `XxxClient<T>` — call service methods over any `T` that is
 ///   `lateen::Calls<XxxRequest>`: a transport, or a sender for this service alone
 /// - `XxxDispatcher<H: Xxx>` — routes incoming requests to a handler impl;
-///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one
+///   `new(handler)` takes the handler, and `from_arc(Arc<H>)` shares one.
+///   `on_shutdown()` passes the service's shutdown on to a handler that
+///   implements `lateen::Shutdownable`
 /// - `xxx_methods` — a module with one type per method, named after its
 ///   variant, which names the method in the `lateen::Call` its client returns
 ///   and in the `lateen::Received` that `in_place` returns
@@ -652,9 +654,18 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             #(#client_methods)*
         }
 
+        /// Shuts down the transport the client calls through.
+        impl<T: ::lateen::Shutdownable> ::lateen::Shutdownable for #client_ident<T> {
+            fn shutdown(&self) -> impl ::std::future::Future<Output = ()> + ::std::marker::Send {
+                ::lateen::Shutdownable::shutdown(&self.transport)
+            }
+        }
+
         // Generated dispatcher — routes raw frames to a handler impl.
         #vis struct #dispatcher_ident<H: #trait_ident> {
             handler: ::std::sync::Arc<H>,
+            // Set by `on_shutdown`, which alone knows `H: Shutdownable`.
+            on_shutdown: ::std::option::Option<fn(&H) -> ::lateen::BoxFuture<'_, ()>>,
         }
 
         impl<H: #trait_ident> #dispatcher_ident<H> {
@@ -666,12 +677,36 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
             /// A dispatcher that calls a shared `handler`, such as one that
             /// also implements other services, each with its own dispatcher.
             pub fn from_arc(handler: ::std::sync::Arc<H>) -> Self {
-                Self { handler }
+                Self { handler, on_shutdown: ::std::option::Option::None }
+            }
+
+            /// Shuts the handler down, through `lateen::Shutdownable`, when
+            /// the service is: once whatever hosts it, a server or an
+            /// in-process transport, has settled the requests in flight on
+            /// shutting down.
+            ///
+            /// Without this the handler is not told. A handler shared by
+            /// several dispatchers is shut down once by each made with this.
+            pub fn on_shutdown(mut self) -> Self
+            where
+                H: ::lateen::Shutdownable,
+            {
+                self.on_shutdown = ::std::option::Option::Some(::lateen::shutdown::boxed::<H>);
+                self
             }
         }
 
         impl<H: #trait_ident> ::lateen::ServiceDispatcher for #dispatcher_ident<H> {
             type Request<#lt> = #request_ident #req_params;
+
+            fn shutdown(&self) -> ::lateen::BoxFuture<'_, ()> {
+                match self.on_shutdown {
+                    ::std::option::Option::Some(shutdown) => shutdown(&self.handler),
+                    ::std::option::Option::None => {
+                        ::std::boxed::Box::pin(::std::future::ready(()))
+                    }
+                }
+            }
 
             fn dispatch<#lt>(
                 &#lt self,

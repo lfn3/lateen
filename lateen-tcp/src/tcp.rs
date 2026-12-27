@@ -7,7 +7,7 @@ use crate::{
 };
 use futures_util::future::Either;
 use lateen_core::{
-    Format, InFlight, Shutdown, WireResponse,
+    Format, InFlight, Shutdown, Shutdownable, WireResponse,
     error::{SourceError, TransportError},
     frame::{Batch, OutputItem, RequestItem, heartbeat_bytes},
     hello::Hello,
@@ -277,6 +277,18 @@ impl<F: Format<Body = Vec<u8>>> TcpTransport<F> {
     }
 }
 
+/// Closes this client's connection as the [`Shutdown`] given to
+/// [`TcpTransportBuilder::shutdown`] being triggered does, but leaves that
+/// `Shutdown`, and the server, alone. Completes once the driver has.
+///
+/// The driver does the work, so this completes only while the driver is
+/// polled, as it always is after [`connect`](TcpTransport::connect).
+impl<F: Format<Body = Vec<u8>>> Shutdownable for TcpTransport<F> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.0.shutdown()
+    }
+}
+
 impl<F: Format<Body = Vec<u8>>> Clone for TcpTransport<F> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -415,6 +427,11 @@ impl<F: Format<Body = Vec<u8>>> TcpTransportBuilder<F> {
     /// not yet written, and [`InFlight::Grace`] waits until its deadline
     /// first. See
     /// [`MultiplexedTransport::with_shutdown`](lateen_core::mux::MultiplexedTransport::with_shutdown).
+    ///
+    /// The transport listens to a [child](Shutdown::child) of `shutdown`, so
+    /// shutting it down through [`Shutdownable`] leaves `shutdown`, and the
+    /// server, alone. Without this, `Shutdownable` shuts it down with
+    /// [`InFlight::Continue`].
     pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
         self.shutdown = Some((shutdown, in_flight));
         self

@@ -96,6 +96,14 @@
 //! closing the listener resets them unanswered. The `clean-shutdown` example
 //! runs a single-threaded server this way.
 //!
+//! No one `serve_connection` future knows it is the last, so none shuts the
+//! server's services down. To shut them down too, as `serve` does, await
+//! `server.handle().shutdown()`, which triggers the shutdown, waits for every
+//! `serve_connection` future to complete, then shuts the services down (see
+//! [Telling handlers](crate::guide::shutdown#telling-handlers)). Stop
+//! accepting on `ServerHandle::shutdown_token` rather than the `Shutdown` the
+//! server was given, so the handle stops the accepting too.
+//!
 //! A client can also close its connection without losing work: let its calls
 //! finish, drop every clone of its client and transport, then await the
 //! driver. The driver sends what is queued, closes its side, and completes

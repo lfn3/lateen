@@ -266,6 +266,38 @@ As built, the third:
   grace period without one.
 - `InFlight::until_cancelled` is public, for transports outside core.
 
+As built, the fourth: shutting down one piece at a time, and telling
+handlers.
+
+- `Shutdownable`, one trait, `shutdown(&self)`, that shuts something down
+  and completes once it has. Implemented by every transport, `CancelOn` and
+  generated clients (which forward to what they wrap), `Dispatchers`, and a
+  server's `ServerHandle`, taken with `Server::handle` before `serve`
+  consumes it. This reverses "no `close` on the transport traits" above,
+  but as a trait of its own: a wrapper that doesn't implement it still
+  works as a transport.
+- `Shutdown::child` and `Shutdown::adopt` make shutdowns a tree. Every
+  transport and server listens to a child of the `Shutdown` it is given, or
+  to one of its own without one, so `shutdown()` on one leaves the parent,
+  and its siblings, alone. A shutdown passes down, never up: shutting a
+  client down leaves its server running.
+- Hosts pass it on to their services once drained: a server once every
+  `serve`, `serve_listener` and `serve_connection` future has completed; a
+  `DirectTransport`'s driver once its tells have settled (not counting calls
+  on callers' tasks); `InMemoryTransport` on its first request after the
+  trigger, or on `shutdown()`. `ServiceDispatcher::shutdown`, a provided
+  method that does nothing by default, is the service's step: a provided
+  method, not `Shutdownable`, so hand-written dispatchers need no change.
+- Handlers opt in per dispatcher: `XxxDispatcher::new(h).on_shutdown()`
+  requires `H: Shutdownable` and passes the service's shutdown on to it. A
+  handler passes it on to what it holds, such as its clients, in its own
+  `shutdown`. Services are shut down concurrently, each panic caught.
+- Hooks are not bounded by the `InFlight` deadline: they are not requests.
+  A hook that may hang should bound itself.
+- The implementations here trigger as soon as `shutdown` is called, so a
+  handler can stop its own server by calling it and dropping the future;
+  awaiting it from inside would wait for itself.
+
 **Open:**
 
 - Whether "drained" includes in-process calls in flight, which would mean
