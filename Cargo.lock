@@ -314,6 +314,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lateen-actor"
+version = "0.1.0"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "lateen",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "lateen-core"
 version = "0.1.0"
 dependencies = [

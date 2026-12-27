@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "lateen-core", "lateen-serde", "lateen-tcp", "lateen-macros", "examples/*"]
+members = [".", "lateen-core", "lateen-serde", "lateen-tcp", "lateen-macros", "lateen-actor", "examples/*"]
 resolver = "2"
 
 [workspace.package]

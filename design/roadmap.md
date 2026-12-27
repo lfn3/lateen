@@ -1,11 +1,11 @@
 # Roadmap: from lateen core to the actor layer
 
 Status: proposal. Written 2026-12-19; updated 2026-12-20 for
-`Transport<R>` and its replies. This doc connects
-[structured payloads](structured-payloads.md) and [the outbox](outbox.md)
-to the actor layer, which has no design doc of its own yet. Each stage says
-what it needs from earlier ones, so stages that don't depend on each other
-can run in parallel.
+`Transport<R>` and its replies, and 2026-12-21 for the first part of A1.
+This doc connects [structured payloads](structured-payloads.md) and
+[the outbox](outbox.md) to the actor layer, whose own design is in
+[actors](actors.md). Each stage says what it needs from earlier ones, so
+stages that don't depend on each other can run in parallel.
 
 ## Goal
 
@@ -39,6 +39,7 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | The peer check: a TCP client and server compare formats and byte orders on connecting | #53 |
 | `Transport<R>`: a transport is typed by the requests it sends, a tell is `Transport<Tell<R>>`, `Flush` is its own trait, and generated clients bound on `Calls<R>`. A call's reply is any `ReadReply<R>`: an `EncodedReply`, an `Owned` value, or a reply of the sender's own, and `Received` holds any of them. A sender for one service is checked at compile time, and one wrapper covers calls and tells | #83 |
 | `queue::bounded`: `DirectTransport`'s bounded queue, made public. Its places are taken before sending and freed as the receiver takes each item, and either end can close it | #95 |
+| Stage A1, first part: the `lateen-actor` crate and [its design](actors.md). `Actor<S>` with synchronous handlers and `handle_batch`; a bounded mailbox drained up to `max_batch` per wake-up; `ActorRef<S>`, a transport for its one service with `Owned` replies; `Mailbox`, a dispatcher the TCP `Server` serves; tells from handlers that go out after they return; shutdown with `Shutdown` and `InFlight`; a driver returned rather than spawned, with a tokio `spawn` | #94 |
 | Designs: structured payloads, the outbox | #31, #33 |
 | Aeron bindings research: use `rusteron-client`. Aeron removed controlled peek and setting the image position in 1.53, so the transport reads one request in place per image | #34 (closed; its findings are in [structured payloads](structured-payloads.md#aeron)) |
 
@@ -50,8 +51,8 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Per-sender order into a mailbox | Two-step dispatch, with each connection's requests admitted in order | now |
 | A mailbox as a dispatcher | A hand-written `ServiceDispatcher` whose admit step enqueues the typed request | now |
 | One struct serving several services | `XDispatcher::from_arc` | now |
-| An actor reference that only its own service's client accepts, with no check at run time | `Transport<R>` and `Calls<R>`: the reference implements them for its service alone | pending |
-| Actor replies with nothing copied, encoded or boxed, including results that borrow | `ReadReply`: the reference returns `Owned` or a reply of the actor's own, which `in_place` reads like any other | pending |
+| An actor reference that only its own service's client accepts, with no check at run time | `Transport<R>` and `Calls<R>`: the reference implements them for its service alone | now (#83), used by A1 |
+| Actor replies with nothing copied, encoded or boxed, including results that borrow | `ReadReply`: the reference returns `Owned` or a reply of the actor's own, which `in_place` reads like any other | now (#83). A1 returns `Owned`; a holder for results that borrow is next |
 | Tells that queue rather than run the receiver inline | `DirectTransport` | now |
 | A bounded mailbox that slows its senders and can be closed from either end | `queue::bounded`, which `DirectTransport` queues its tells in too | now |
 | Stopping actors, including ones that hold each other's references | `DirectBuilder::shutdown`, `InFlight`, `cancel_on` | now |
@@ -60,11 +61,11 @@ An actor library, `lateen-actor`, in this workspace and built on `lateen`:
 | Outputs released when the handler completes, written together in groups | `Emit` and the releaser | stage 4 |
 | Many instances of one service | not designed yet | see [open questions](#open-questions) |
 
-The mailbox, the `Actor` trait and actors called from outside could be
-built today. Actor-to-actor tells were the exception: they need a tell that
-queues rather than runs the receiver, for the reason given under stage 2a.
-An actor reference gets that from its mailbox, and the direct transport
-gives it to a service reached by name.
+A1's first part is built on these, and its one change to core was a general
+one: making `DirectTransport`'s bounded queue public (#95). Actor-to-actor
+tells needed a tell that queues rather than runs the receiver, for the
+reason given under stage 2a. An actor reference gets that from its mailbox,
+and the direct transport gives it to a service reached by name.
 
 ## Order
 
@@ -371,6 +372,30 @@ let client = CounterClient::new(counter.clone());
 - **Handlers are synchronous** over `&mut self`. See below for why, and for
   how they wait on other actors.
 
+As built, the first part ([actors](actors.md) has the details, and what is
+open):
+
+- `MailboxConfig::build(actor)` returns the reference and the driver, and
+  spawns nothing, as `DirectBuilder::build` does. `spawn`, behind the
+  default `tokio` feature, spawns it on tokio.
+- Replies are `Owned`. `ActorRef<S, H>` takes the reply holder as a second
+  parameter, which defaults to `Owned`, so a holder for results that borrow
+  can be added without breaking `ActorRef<S>`.
+- The dispatcher is `Mailbox<S, H>`, from `actor_ref.mailbox()`, rather than
+  `Mailbox<A, S>`: it needs nothing from the actor's type.
+- A handler sends with `cx.tell(&to, req)` or `cx.tell_self(req)`. Sends go
+  out in order on the actor's task after the handler returns, while it
+  keeps taking requests, up to `max_outgoing` waiting. A tell to itself
+  skips the mailbox, so it never waits for room, and shares each batch with
+  the mailbox.
+- `handle_batch` takes each request with an `Answer`, so an actor can handle
+  a whole batch before answering any of it. `Handled` wraps the reply, so
+  `cx.then` can later return one that comes later.
+- A panicking handler fails its call with `CallError::Protocol`, as a
+  server does, and stops the actor.
+- Not yet: `cx.then`, replies that borrow, exclusive async handlers and call
+  chains, the macro sugar, and A2.
+
 ### Deadlocks
 
 | Wait | How it's avoided |
@@ -411,7 +436,7 @@ let client = CounterClient::new(counter.clone());
 |---|---|---|
 | Client sends | Bounded send queue, written in one go | done (#28) |
 | Server reads | A `BufReader` on the connection | follow-up |
-| Mailbox | Drain with `recv_many`, then `handle_batch` | A1 |
+| Mailbox | Drain whatever is ready, up to `max_batch`, then `handle_batch` | done (A1) |
 | iceoryx2 and Aeron | Drain until empty; `poll` with a fragment limit; one iceoryx2 event per drained batch | 3 |
 | Handler outputs | The releaser's group commit | 4 |
 
