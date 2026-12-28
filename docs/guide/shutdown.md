@@ -12,8 +12,9 @@ the calls it is running. Clients stop sending at once, failing later calls
 with `TransportError::ShuttingDown` without sending them, so each
 connection closes as soon as its running calls are answered. So every call
 either runs and gets its reply, or fails with `ShuttingDown` and does not
-run, which makes it safe to retry elsewhere. `serve` returns once every
-connection has closed.
+run, which makes it safe to retry elsewhere. Once every connection has
+closed, the server shuts its services down (see
+[Telling handlers](#telling-handlers)), and `serve` returns.
 
 ```rust
 use lateen::{InFlight, Postcard, Server, Shutdown};
@@ -133,5 +134,109 @@ which fails them with `ConnectionClosed`.
 A server that serves its connections itself, with `Server::serve_connection`,
 shuts down as in
 [Shutting down without spawning](runtimes.md#shutting-down-without-spawning).
+
+## One at a time
+
+Servers, transports and handlers implement one trait, `Shutdownable`,
+whose `shutdown` shuts one of them down and completes once it is done:
+
+- `server.handle().shutdown()` for a server, through a `ServerHandle`
+  taken before `serve` consumes the server. It completes once `serve` has.
+- `transport.shutdown()` for any transport of this crate, and for a
+  generated client, which shuts its transport down. It completes once
+  the driver has, so the driver must be running.
+
+Each is shut down as its `Shutdown` being triggered would, with the
+`InFlight` it was given, or `InFlight::Continue` without one. But each
+listens to a child of the `Shutdown` it was given, made with
+`Shutdown::child`, which is triggered with its parent but leaves the
+parent alone when it is triggered itself. So shutting a client down
+leaves its server running, and shutting one server down leaves the other
+servers and transports given the same `Shutdown` running.
+
+## Telling handlers
+
+A shutdown passes down, never up: from a server or an in-process
+transport to the services it hosts, from a service to its handler, and
+from a handler to whatever it holds. Each step comes after the one before
+has settled:
+
+1. The server, or a `DirectTransport`'s driver, settles the requests in
+   flight as its `InFlight` says. A server waits for every connection to
+   close.
+2. It shuts each service down, concurrently. A dispatcher made with
+   `on_shutdown`, as in `AuditDispatcher::new(auditor).on_shutdown()`,
+   calls its handler's `Shutdownable::shutdown`; one made without it
+   tells its handler nothing.
+3. The handler's `shutdown` does whatever it must: flush what it holds,
+   then shut down the clients it uses. Every call it was given has been
+   answered by then, so none of them still needs those clients.
+
+`serve`, and the shutdown of a server or transport, completes once its
+services' have.
+
+```rust
+use lateen::{Postcard, Server, Shutdownable, TcpTransport};
+
+#[lateen::rpc]
+pub trait Audit {
+    async fn record(&self, entry: String);
+}
+
+/// Holds entries back, then writes them to a store on another server.
+struct Auditor {
+    pending: tokio::sync::Mutex<Vec<String>>,
+    store: KvStoreClient<TcpTransport<Postcard>>,
+}
+
+impl Audit for Auditor {
+    async fn record(&self, entry: String) {
+        self.pending.lock().await.push(entry);
+    }
+}
+
+impl Shutdownable for Auditor {
+    async fn shutdown(&self) {
+        // Every call has been answered, so no entry is still coming.
+        for (n, entry) in self.pending.lock().await.drain(..).enumerate() {
+            let put = Put { key: n.to_string(), value: entry };
+            let _ = self.store.put(put).await;
+        }
+        // Then pass the shutdown on, closing the connection to the store.
+        self.store.shutdown().await;
+    }
+}
+
+async fn serve(store: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let auditor = Auditor {
+        pending: Default::default(),
+        store: KvStoreClient::new(TcpTransport::connect(store).await?),
+    };
+    let server = Server::<Postcard>::new()
+        .register(AuditDispatcher::new(auditor).on_shutdown());
+    let handle = server.handle();
+    let serving = tokio::spawn(server.serve("127.0.0.1:9001"));
+
+    tokio::signal::ctrl_c().await?;
+    // The server, then the auditor, then its client.
+    handle.shutdown().await;
+    serving.await??;
+    Ok(())
+}
+```
+
+A handler must not await the shutdown of the server or transport that
+runs it, which waits for that handler's calls to finish. To stop its own
+server, say from an admin call, it triggers `ServerHandle::shutdown_token`.
+It holds that token rather than a `ServerHandle`: a handle keeps the
+server's handlers alive until they have shut down, so one held by a
+handler of its own server keeps that handler if the server is dropped
+without shutting down.
+
+`InMemoryTransport` has no driver, so its first request after its
+`Shutdown` is triggered shuts its services down, on that request's task,
+before it is refused. A `DirectTransport` may shut its services down while
+calls on their callers' tasks are still running, as it doesn't wait for
+those.
 
 <!-- generated from src/guide/shutdown.rs: end -->

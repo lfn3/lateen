@@ -1,6 +1,6 @@
 //! Stopping requests in flight when a [`Shutdown`] is triggered.
 
-use crate::{BoxFuture, Flush, Shutdown, Transport, TransportError};
+use crate::{BoxFuture, Flush, Shutdown, Shutdownable, Transport, TransportError};
 use std::{
     future::{Future, poll_fn},
     pin::pin,
@@ -23,6 +23,10 @@ use std::{
 ///
 /// Make one with [`TransportExt::cancel_on`](crate::TransportExt::cancel_on). It
 /// wraps a sender for one service as readily as a transport for many.
+///
+/// It listens to a [child](Shutdown::child) of the `Shutdown` it is given, so
+/// shutting it down through [`Shutdownable`] stops its own requests, and
+/// shuts down the transport it wraps, but leaves that `Shutdown` alone.
 ///
 /// # Example
 /// ```rust
@@ -54,7 +58,7 @@ impl<T> CancelOn<T> {
     pub fn new(transport: T, shutdown: Shutdown) -> Self {
         Self {
             transport,
-            shutdown,
+            shutdown: shutdown.child(),
         }
     }
 
@@ -88,6 +92,15 @@ impl<T: Flush> Flush for CancelOn<T> {
         until_triggered(self.transport.flush(), &self.shutdown)
             .await
             .unwrap_or(Err(TransportError::ConnectionClosed))
+    }
+}
+
+/// Stops the requests through this wrapper, as its `Shutdown` being
+/// triggered does, then shuts down the transport it wraps.
+impl<T: Shutdownable> Shutdownable for CancelOn<T> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.shutdown.trigger();
+        self.transport.shutdown()
     }
 }
 

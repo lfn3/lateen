@@ -21,7 +21,7 @@ This server runs on a single thread, with one local task per connection:
 
 ```rust
 use lateen::{InFlight, Postcard, Server, Shutdown};
-use std::{io, rc::Rc, time::Duration};
+use std::{io, time::Duration};
 use tokio::{net::TcpListener, runtime, task};
 
 fn main() -> io::Result<()> {
@@ -30,20 +30,18 @@ fn main() -> io::Result<()> {
     let shutdown = Shutdown::new();
     let connections = task::LocalSet::new();
     let accepting = connections.block_on(&runtime, async {
-        let server = Rc::new(
-            Server::<Postcard>::new()
-                .register(KvStoreDispatcher::new(MemoryKv::default()))
-                .shutdown(
-                    shutdown.clone(),
-                    InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30))),
-                ),
-        );
+        let server = Server::<Postcard>::new()
+            .register(KvStoreDispatcher::new(MemoryKv::default()))
+            .shutdown(
+                shutdown.clone(),
+                InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30))),
+            );
         let listener = TcpListener::bind("127.0.0.1:9000").await?;
         loop {
             match listener.accept().await {
+                // The future borrows nothing from the server.
                 Ok((stream, _)) => {
-                    let server = Rc::clone(&server);
-                    task::spawn_local(async move { server.serve_connection(stream).await });
+                    task::spawn_local(server.serve_connection(stream));
                 }
                 // Only that connection failed.
                 Err(e) if matches!(
@@ -95,6 +93,21 @@ then wait for the connections to close. Serve the connections still
 waiting to be accepted too: their clients may have sent calls already, and
 closing the listener resets them unanswered. The `clean-shutdown` example
 runs a single-threaded server this way.
+
+No one `serve_connection` future knows it is the last, so none shuts the
+server's services down. To shut them down too, as `serve` does, await
+`server.handle().shutdown()`, which triggers the shutdown, waits for every
+`serve_connection` future to complete, then shuts the services down (see
+[Telling handlers](shutdown.md#telling-handlers)). Stop
+accepting on `ServerHandle::shutdown_token` rather than the `Shutdown` the
+server was given, so the handle stops the accepting too.
+
+Each `serve_connection` future counts from when it is made, but the
+handle can't see the accept loop. Have the loop hold a guard from
+`ServerHandle::serving` from before it starts until it has made a future
+for each connection still waiting to be accepted. Otherwise a
+`shutdown` awaited in between finds no connection open, and shuts the
+services down before the queued ones are served.
 
 A client can also close its connection without losing work: let its calls
 finish, drop every clone of its client and transport, then await the

@@ -40,7 +40,7 @@ pub use memory::{InMemoryBuilder, InMemoryTransport};
 pub use mux::MultiplexedTransport;
 pub use received::Received;
 pub use reply::{EncodedReply, Holds, Method, Owned, OwnedReply, OwnedResponse, ReadReply};
-pub use shutdown::{InFlight, Shutdown};
+pub use shutdown::{InFlight, Shutdown, Shutdownable};
 pub use transport::{
     Body, Calls, CarryError, CarryRequest, EncodedTransport, Flush, ReadRequest, ReadRequestError,
     Reply, Request, Response, RpcSink, RpcSource, ServiceDispatcher, ServiceRequest, Tell,

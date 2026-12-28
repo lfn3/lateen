@@ -3,11 +3,12 @@ use crate::{
     tcp::DEFAULT_LIVENESS_TIMEOUT,
 };
 use futures_util::{
-    StreamExt,
+    FutureExt, StreamExt,
+    future::Shared,
     stream::{self, FuturesUnordered},
 };
 use lateen_core::{
-    Dispatchers, Format, InFlight, Shutdown, TransportError, WireResponse,
+    BoxFuture, Dispatchers, Format, InFlight, Shutdown, Shutdownable, TransportError, WireResponse,
     frame::{
         Batch, CallId, ControlItem, OutputItem, ReplyItem, RequestItem, heartbeat_bytes,
         is_heartbeat,
@@ -20,7 +21,7 @@ use std::{
     io::{self, ErrorKind},
     pin::{Pin, pin},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -94,6 +95,15 @@ use tokio::{
 /// [`serve_listener`](Self::serve_listener) is the trigger: the connections it
 /// accepted shut down the same way, with `Continue`.
 ///
+/// Once every connection has closed, the server shuts each of its services
+/// down (see [`ServiceDispatcher::shutdown`]), which a dispatcher generated
+/// by `#[rpc]` passes on to its handler if it was made with `on_shutdown`.
+/// `serve` completes once they have. So a handler can shut down the clients
+/// it holds once it has answered every call that might use them.
+///
+/// To shut down this server alone, leaving the `Shutdown` it was given and
+/// the rest of the process running, use its [`handle`](Self::handle).
+///
 /// # Example
 /// ```rust,ignore
 /// let grace = InFlight::grace(|| tokio::time::sleep(Duration::from_secs(30)));
@@ -105,7 +115,9 @@ use tokio::{
 /// ```
 pub struct Server<F: Format> {
     dispatchers: Dispatchers<F>,
-    shutdown: Option<(Shutdown, InFlight)>,
+    state: Arc<ServerState>,
+    // Given with a `Shutdown`; `Continue` without.
+    in_flight: Option<InFlight>,
     admission_queue_bytes: usize,
     heartbeat: Option<Duration>,
     liveness: Option<Duration>,
@@ -119,9 +131,16 @@ impl<F: Format> Default for Server<F> {
 
 impl<F: Format> From<Dispatchers<F>> for Server<F> {
     fn from(dispatchers: Dispatchers<F>) -> Self {
+        let state = Arc::new(ServerState {
+            shutdown: Shutdown::new(),
+            serving: watch::Sender::new(0),
+            services: Arc::new(Mutex::new(Some(services_of(&dispatchers)))),
+            finished: Mutex::new(None),
+        });
         Self {
             dispatchers,
-            shutdown: None,
+            state,
+            in_flight: None,
             admission_queue_bytes: DEFAULT_ADMISSION_QUEUE_BYTES,
             heartbeat: Some(DEFAULT_HEARTBEAT_INTERVAL),
             liveness: Some(DEFAULT_LIVENESS_TIMEOUT),
@@ -139,13 +158,26 @@ impl<F: Format> Server<F> {
         for<'a> D::Request<'a>: ReadRequest<'a, F>,
     {
         self.dispatchers = self.dispatchers.register(dispatcher);
+        *lock(&self.state.services) = Some(services_of(&self.dispatchers));
         self
+    }
+
+    /// A handle that shuts this server down through [`Shutdownable`],
+    /// leaving alone the [`Shutdown`] it was given, and with it the other
+    /// servers and transports given that `Shutdown`. See [`ServerHandle`].
+    pub fn handle(&self) -> ServerHandle {
+        ServerHandle(Arc::clone(&self.state))
     }
 
     /// Shuts the server down gracefully once `shutdown` is triggered, dropping
     /// each connection still open when `in_flight` says (see
     /// [Shutting down](Self#shutting-down)). Give the same `Shutdown` to the
     /// process's transports to stop them together.
+    ///
+    /// The server listens to a [child](Shutdown::child) of `shutdown`, so
+    /// shutting it down through its [`handle`](Self::handle) leaves
+    /// `shutdown` alone. Without this, the handle shuts it down with
+    /// [`InFlight::Continue`].
     ///
     /// Each connection makes its own [grace](InFlight::grace) deadline once
     /// the shutdown is triggered. A client of this crate stops sending as soon
@@ -155,7 +187,8 @@ impl<F: Format> Server<F> {
     /// the server is going away before its connection is dropped, if the
     /// connection can take that at once.
     pub fn shutdown(mut self, shutdown: Shutdown, in_flight: InFlight) -> Self {
-        self.shutdown = Some((shutdown, in_flight));
+        shutdown.adopt(&self.state.shutdown);
+        self.in_flight = Some(in_flight);
         self
     }
 
@@ -226,39 +259,53 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// Spawns a task per connection and per in-flight request onto the
     /// current tokio runtime. Once shutdown is triggered, it stops accepting
     /// (serving, to tell them it is going away, the connections already
-    /// waiting to be accepted) and completes when every connection has closed
-    /// and no handler is still running.
+    /// waiting to be accepted) and completes when every connection has closed,
+    /// no handler is still running, and the services have been shut down
+    /// (see [Shutting down](Self#shutting-down)).
     ///
     /// Dropping the returned future stops accepting connections. The ones
     /// already accepted keep running in their tasks: without a
     /// [`shutdown`](Self::shutdown), dropping it triggers their shutdown;
     /// with one, they shut down when that is triggered.
-    pub async fn serve(self, addr: impl ToSocketAddrs) -> io::Result<()> {
-        self.serve_listener(TcpListener::bind(addr).await?).await
+    ///
+    /// The server counts as serving, for its [`handle`](Self::handle), from
+    /// when this is called, before the future is polled, until it and every
+    /// connection it accepted have completed.
+    pub fn serve(self, addr: impl ToSocketAddrs) -> impl Future<Output = io::Result<()>> {
+        let serving = self.state.serving();
+        async move {
+            let listener = TcpListener::bind(addr).await?;
+            self.listen(listener, serving).await
+        }
     }
 
-    /// Serves connections from `listener`. Spawns tasks, shuts down, and
-    /// behaves when dropped, as [`serve`](Self::serve) does.
+    /// Serves connections from `listener`. Spawns tasks, shuts down, counts
+    /// as serving, and behaves when dropped, as [`serve`](Self::serve) does.
     ///
     /// An error from [`Listener::accept`] is returned at once, leaving the
     /// connections already accepted as dropping the future would.
-    pub async fn serve_listener<L: Listener>(self, mut listener: L) -> io::Result<()> {
+    pub fn serve_listener<L: Listener>(self, listener: L) -> impl Future<Output = io::Result<()>> {
+        let serving = self.state.serving();
+        self.listen(listener, serving)
+    }
+
+    /// Serves connections from `listener`, counting as serving while
+    /// `serving` is held.
+    async fn listen<L: Listener>(self, mut listener: L, serving: ServingGuard) -> io::Result<()> {
         let Self {
             dispatchers,
-            shutdown,
+            state,
+            in_flight,
             admission_queue_bytes,
             heartbeat,
             liveness,
         } = self;
+        let shutdown = state.shutdown.clone();
         // Without a `Shutdown` of the caller's, dropping this future is the
         // trigger.
-        let (shutdown, in_flight, _trigger_on_drop) = match shutdown {
-            Some((shutdown, in_flight)) => (shutdown, in_flight, None),
-            None => {
-                let shutdown = Shutdown::new();
-                let trigger_on_drop = TriggerOnDrop(shutdown.clone());
-                (shutdown, InFlight::Continue, Some(trigger_on_drop))
-            }
+        let (in_flight, _trigger_on_drop) = match in_flight {
+            Some(in_flight) => (in_flight, None),
+            None => (InFlight::Continue, Some(TriggerOnDrop(shutdown.clone()))),
         };
         let dispatchers = Arc::new(dispatchers);
         let mut connections = DetachOnDrop(JoinSet::new());
@@ -266,7 +313,10 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
 
         let spawn = |connections: &mut JoinSet<()>, io: L::Io| {
             let dispatchers = Arc::clone(&dispatchers);
-            connections.spawn(serve_spawning(
+            // Until the connection closes, so the services aren't shut down
+            // under it, even once this future is dropped and it is detached.
+            let serving = state.serving();
+            let connection = serve_spawning(
                 io,
                 dispatchers,
                 shutdown.clone(),
@@ -274,7 +324,11 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
                 admission_queue_bytes,
                 heartbeat,
                 liveness,
-            ));
+            );
+            connections.spawn(async move {
+                connection.await;
+                drop(serving);
+            });
         };
         loop {
             tokio::select! {
@@ -293,6 +347,8 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
             spawn(&mut connections.0, io);
         }
         while connections.0.join_next().await.is_some() {}
+        drop(serving);
+        state.finished().await;
         Ok(())
     }
 
@@ -320,51 +376,67 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
     /// heartbeat interval or liveness timeout the server's settings don't
     /// fit, with [`TransportError::Incompatible`], or can't be read.
     ///
+    /// It doesn't shut the services down: no one connection knows it is the
+    /// last. Shut the server down through its [`handle`](Self::handle) for
+    /// that, which waits for every `serve_connection` future to complete
+    /// first. Each counts from when `serve_connection` is called, before it
+    /// is polled, so one made but not yet spawned or polled is waited for
+    /// too. The returned future borrows nothing from the server.
+    ///
     /// For a TCP connection, set `TCP_NODELAY` on it first, as
     /// [`serve`](Self::serve) does.
-    pub async fn serve_connection<IO>(&self, io: IO) -> Result<(), TransportError>
+    pub fn serve_connection<IO>(
+        &self,
+        io: IO,
+    ) -> impl Future<Output = Result<(), TransportError>> + use<F, IO>
     where
         IO: AsyncRead + AsyncWrite,
     {
-        // Without a `Shutdown`, one that is never triggered.
-        let (shutdown, in_flight) = self
-            .shutdown
-            .clone()
-            .unwrap_or_else(|| (Shutdown::new(), InFlight::Continue));
-        let (reader, mut writer) = tokio::io::split(io);
-        // Wrapped before the peer check, so a client that never says hello
-        // is given up too.
-        let mut reader = Silence::new(reader, self.liveness);
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
-        let dispatchers = &self.dispatchers;
-        let admit_request = move |frame| {
-            let req_tx = req_tx.clone();
-            async move {
-                let _ = req_tx.send(admit(dispatchers, frame).await);
-            }
-        };
+        let serving = self.state.serving();
+        let shutdown = self.state.shutdown.clone();
+        let in_flight = self.in_flight.clone().unwrap_or(InFlight::Continue);
+        let dispatchers = self.dispatchers.clone();
+        let hello = self.hello();
+        let admission_queue_bytes = self.admission_queue_bytes;
+        let heartbeat = self.heartbeat;
+        let liveness = self.liveness;
+        async move {
+            let _serving = serving;
+            let (reader, mut writer) = tokio::io::split(io);
+            // Wrapped before the peer check, so a client that never says hello
+            // is given up too.
+            let mut reader = Silence::new(reader, liveness);
+            let (req_tx, req_rx) = mpsc::unbounded_channel();
+            let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+            let dispatchers = &dispatchers;
+            let admit_request = move |frame| {
+                let req_tx = req_tx.clone();
+                async move {
+                    let _ = req_tx.send(admit(dispatchers, frame).await);
+                }
+            };
 
-        let connection = async {
-            greet(&mut reader, &mut writer, &self.hello()).await?;
-            tokio::join!(
-                read_requests(
-                    reader,
-                    shutdown.triggered(),
-                    self.admission_queue_bytes,
-                    resp_tx.clone(),
-                    admit_request,
-                ),
-                run_requests(req_rx, resp_tx),
-                write_responses(writer, &mut resp_rx, self.heartbeat),
-            );
-            Ok(())
-        };
-        // Once cancelled, dropping `connection` drops the handlers it was
-        // running, so none is left to wait for.
-        until_cancelled(connection, shutdown.triggered(), &in_flight)
-            .await
-            .unwrap_or(Ok(()))
+            let connection = async {
+                greet(&mut reader, &mut writer, &hello).await?;
+                tokio::join!(
+                    read_requests(
+                        reader,
+                        shutdown.triggered(),
+                        admission_queue_bytes,
+                        resp_tx.clone(),
+                        admit_request,
+                    ),
+                    run_requests(req_rx, resp_tx),
+                    write_responses(writer, &mut resp_rx, heartbeat),
+                );
+                Ok(())
+            };
+            // Once cancelled, dropping `connection` drops the handlers it was
+            // running, so none is left to wait for.
+            until_cancelled(connection, shutdown.triggered(), &in_flight)
+                .await
+                .unwrap_or(Ok(()))
+        }
     }
 }
 
@@ -402,6 +474,160 @@ async fn until_cancelled<T>(
         Poll::Pending => Poll::Ready(None),
     })
     .await
+}
+
+/// Shuts a [`Server`] down, from [`Server::handle`]. Clones share the server.
+///
+/// A handle keeps the server's handlers alive until its services have been
+/// shut down, so one held by a handler of its own server keeps that handler
+/// if the server is dropped without shutting down. A handler that stops its
+/// own server should hold its [`shutdown_token`](Self::shutdown_token)
+/// instead, which keeps nothing alive.
+///
+/// See [`Shutdownable for ServerHandle`](#impl-Shutdownable-for-ServerHandle).
+#[derive(Clone)]
+pub struct ServerHandle(Arc<ServerState>);
+
+impl ServerHandle {
+    /// The server's own [`Shutdown`]: a [child](Shutdown::child) of the one
+    /// it was given, if any. Triggering it starts shutting down this server
+    /// alone, as [`shutdown`](Shutdownable::shutdown) does, without waiting.
+    ///
+    /// Await its [`triggered`](Shutdown::triggered) to stop accepting
+    /// connections served with [`Server::serve_connection`], or give a
+    /// [`child`](Shutdown::child) of it to a transport to stop that too as
+    /// soon as the server starts shutting down.
+    pub fn shutdown_token(&self) -> Shutdown {
+        self.0.shutdown.clone()
+    }
+
+    /// Counts the server as serving until the guard is dropped, as a
+    /// `serve_connection` future does. See [`ServingGuard`].
+    ///
+    /// ```rust,ignore
+    /// let handle = server.handle();
+    /// let token = handle.shutdown_token();
+    /// let accepting = handle.serving();
+    /// loop {
+    ///     tokio::select! {
+    ///         () = token.triggered() => break,
+    ///         Ok((stream, _)) = listener.accept() => {
+    ///             task::spawn_local(server.serve_connection(stream));
+    ///         }
+    ///     }
+    /// }
+    /// // Serve those still waiting to be accepted, then let the shutdown go on.
+    /// drop(accepting);
+    /// ```
+    pub fn serving(&self) -> ServingGuard {
+        self.0.serving()
+    }
+}
+
+/// Starts shutting the server down, as the [`Shutdown`] given to
+/// [`Server::shutdown`] being triggered does, but leaves that `Shutdown`
+/// alone. Completes once every `serve`, `serve_listener` and
+/// `serve_connection` future of the server, and every connection `serve`
+/// and `serve_listener` accepted, has completed or been dropped, and then
+/// each service has been shut down (see
+/// [`ServiceDispatcher::shutdown`]). If none is running, it shuts the
+/// services down at once.
+///
+/// The services are shut down once, by whichever of this and `serve` gets
+/// there first; the other waits for it.
+///
+/// A handler must not await this, since it waits for that handler to
+/// finish: call it and drop the future, or trigger the
+/// [`shutdown_token`](ServerHandle::shutdown_token).
+impl Shutdownable for ServerHandle {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.0.shutdown.trigger();
+        self.0.finished()
+    }
+}
+
+/// What a [`Server`] shares with its handles.
+struct ServerState {
+    /// The server's own, a child of the one it was given.
+    shutdown: Shutdown,
+    /// How many `serve_listener` and `serve_connection` futures are running.
+    serving: watch::Sender<usize>,
+    /// Shuts every registered service down. Taken when it does, so the
+    /// handlers aren't kept once they have shut down.
+    services: Arc<Mutex<Option<ShutDownServices>>>,
+    /// Waits for the shutdown, then for serving to end, then shuts the
+    /// services down. Made once, by whoever first waits for it, and shared so
+    /// the services are shut down once.
+    finished: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
+}
+
+type ShutDownServices = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Shuts every one of `dispatchers` down.
+fn services_of<F: Format>(dispatchers: &Dispatchers<F>) -> ShutDownServices {
+    let dispatchers = dispatchers.clone();
+    Arc::new(move || {
+        let dispatchers = dispatchers.clone();
+        Box::pin(async move { dispatchers.shutdown().await })
+    })
+}
+
+impl ServerState {
+    /// Counts a `serve_listener` or `serve_connection` future as running
+    /// until the guard is dropped.
+    fn serving(self: &Arc<Self>) -> ServingGuard {
+        self.serving.send_modify(|n| *n += 1);
+        ServingGuard(Arc::clone(self))
+    }
+
+    /// Completes once the shutdown has been triggered, nothing is serving
+    /// and the services have been shut down.
+    fn finished(&self) -> Shared<BoxFuture<'static, ()>> {
+        lock(&self.finished)
+            .get_or_insert_with(|| {
+                let triggered = self.shutdown.triggered();
+                let mut serving = self.serving.subscribe();
+                let services = Arc::clone(&self.services);
+                let finish: BoxFuture<'static, ()> = Box::pin(async move {
+                    triggered.await;
+                    // Errs only once the server and every handle are gone.
+                    let _ = serving.wait_for(|&n| n == 0).await;
+                    let shut_down = lock(&services).take();
+                    if let Some(shut_down) = shut_down {
+                        shut_down().await;
+                    }
+                });
+                finish.shared()
+            })
+            .clone()
+    }
+}
+
+/// Counts its server as serving until dropped, so the server's
+/// [`shutdown`](Shutdownable::shutdown) waits for it before shutting the
+/// services down. From [`ServerHandle::serving`].
+///
+/// The server's own futures hold one each, from when they are made. Hold
+/// one where the server can't see the work, as in an accept loop around
+/// [`Server::serve_connection`]: from before the loop starts until it has
+/// made a future for each connection still waiting to be accepted. Without
+/// it, a shutdown awaited in between finds nothing serving and shuts the
+/// services down before those connections are served.
+///
+/// One taken once the services have started shutting down holds nothing up.
+#[must_use = "it counts as serving only until dropped"]
+pub struct ServingGuard(Arc<ServerState>);
+
+impl Drop for ServingGuard {
+    fn drop(&mut self) {
+        self.0.serving.send_modify(|n| *n -= 1);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing panics while these locks are held, so a poisoned one is still
+    // consistent.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Triggers the shutdown when dropped.

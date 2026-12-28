@@ -1,6 +1,6 @@
 //! What the in-process transports share: their dispatchers, admitting each
 //! service's requests one at a time, and taking the dispatchers away on
-//! shutdown.
+//! shutdown, to be shut down in turn.
 
 use crate::{
     BoxFuture, Dispatchers, Format, WireResponse,
@@ -73,15 +73,17 @@ impl<F: Format> Local<F> {
     }
 
     /// Takes every service's dispatcher away, each once the admission in
-    /// progress for it, if any, has finished. Later requests are refused,
-    /// and each dispatcher is dropped once the requests it is running have
-    /// finished.
-    pub(crate) async fn close(&self) {
+    /// progress for it, if any, has finished, and returns those it took.
+    /// Later requests are refused. Each dispatcher is dropped once the
+    /// requests it is running have finished and the caller has dropped it.
+    pub(crate) async fn close(&self) -> Vec<Arc<dyn ErasedDispatcher<F>>> {
+        let mut taken = Vec::new();
         for slot in self.services.values() {
-            let dispatcher = slot.lock().await.take();
-            // Dropped without the lock: its handler may hold this transport.
-            drop(dispatcher);
+            // Returned, so dropped without the lock: its handler may hold
+            // this transport.
+            taken.extend(slot.lock().await.take());
         }
+        taken
     }
 
     /// Waits for `service`'s turn to admit. `None` for an unknown service,

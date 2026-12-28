@@ -1,10 +1,11 @@
 use crate::{
-    BoxFuture, Format, WireResponse,
+    BoxFuture, Format, Shutdownable, WireResponse,
     transport::{
         Dispatch, ErasedDispatcher, Progress, ReadRequest, RequestOf, ServiceDispatcher,
         ServiceRequest,
     },
 };
+use futures_util::FutureExt;
 use std::{
     any::Any,
     collections::HashMap,
@@ -48,6 +49,40 @@ use std::{
 pub struct Dispatchers<F: Format> {
     // Shared, so a request being run can hold its dispatcher.
     by_service: HashMap<String, Arc<dyn ErasedDispatcher<F>>>,
+}
+
+// Clones share the dispatchers.
+impl<F: Format> Clone for Dispatchers<F> {
+    fn clone(&self) -> Self {
+        Self {
+            by_service: self.by_service.clone(),
+        }
+    }
+}
+
+/// Shuts down every registered service (see [`ServiceDispatcher::shutdown`]),
+/// concurrently. One whose shutdown panics doesn't stop the others.
+impl<F: Format> Shutdownable for Dispatchers<F> {
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        shut_down_all(self.by_service.values().cloned().collect())
+    }
+}
+
+/// Shuts down each of `dispatchers`, concurrently, catching panics, and drops
+/// each once its shutdown is done.
+pub(crate) fn shut_down_all<F: Format>(
+    dispatchers: Vec<Arc<dyn ErasedDispatcher<F>>>,
+) -> impl Future<Output = ()> + Send + use<F> {
+    let hooks: Vec<_> = dispatchers
+        .into_iter()
+        .map(|dispatcher| async move {
+            // As in admitting, the future goes straight into `CatchUnwind`.
+            if let Ok(hook) = panic::catch_unwind(AssertUnwindSafe(|| dispatcher.shutdown())) {
+                let _ = CatchUnwind::new(hook).await;
+            }
+        })
+        .collect();
+    futures_util::future::join_all(hooks).map(drop)
 }
 
 impl<F: Format> Default for Dispatchers<F> {

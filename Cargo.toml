@@ -100,5 +100,9 @@ name = "shutdown_test"
 required-features = ["serde", "tcp"]
 
 [[test]]
+name = "shutdownable_test"
+required-features = ["serde", "tcp"]
+
+[[test]]
 name = "sync_methods_test"
 required-features = ["serde", "tcp"]
