@@ -291,7 +291,7 @@ impl<F: Format<Body = Vec<u8>>> Server<F> {
 
     /// Serves connections from `listener`, counting as serving while
     /// `serving` is held.
-    async fn listen<L: Listener>(self, mut listener: L, serving: Serving) -> io::Result<()> {
+    async fn listen<L: Listener>(self, mut listener: L, serving: ServingGuard) -> io::Result<()> {
         let Self {
             dispatchers,
             state,
@@ -500,6 +500,28 @@ impl ServerHandle {
     pub fn shutdown_token(&self) -> Shutdown {
         self.0.shutdown.clone()
     }
+
+    /// Counts the server as serving until the guard is dropped, as a
+    /// `serve_connection` future does. See [`ServingGuard`].
+    ///
+    /// ```rust,ignore
+    /// let handle = server.handle();
+    /// let token = handle.shutdown_token();
+    /// let accepting = handle.serving();
+    /// loop {
+    ///     tokio::select! {
+    ///         () = token.triggered() => break,
+    ///         Ok((stream, _)) = listener.accept() => {
+    ///             task::spawn_local(server.serve_connection(stream));
+    ///         }
+    ///     }
+    /// }
+    /// // Serve those still waiting to be accepted, then let the shutdown go on.
+    /// drop(accepting);
+    /// ```
+    pub fn serving(&self) -> ServingGuard {
+        self.0.serving()
+    }
 }
 
 /// Starts shutting the server down, as the [`Shutdown`] given to
@@ -553,9 +575,9 @@ fn services_of<F: Format>(dispatchers: &Dispatchers<F>) -> ShutDownServices {
 impl ServerState {
     /// Counts a `serve_listener` or `serve_connection` future as running
     /// until the guard is dropped.
-    fn serving(self: &Arc<Self>) -> Serving {
+    fn serving(self: &Arc<Self>) -> ServingGuard {
         self.serving.send_modify(|n| *n += 1);
-        Serving(Arc::clone(self))
+        ServingGuard(Arc::clone(self))
     }
 
     /// Completes once the shutdown has been triggered, nothing is serving
@@ -581,10 +603,22 @@ impl ServerState {
     }
 }
 
-/// Counts as serving until dropped.
-struct Serving(Arc<ServerState>);
+/// Counts its server as serving until dropped, so the server's
+/// [`shutdown`](Shutdownable::shutdown) waits for it before shutting the
+/// services down. From [`ServerHandle::serving`].
+///
+/// The server's own futures hold one each, from when they are made. Hold
+/// one where the server can't see the work, as in an accept loop around
+/// [`Server::serve_connection`]: from before the loop starts until it has
+/// made a future for each connection still waiting to be accepted. Without
+/// it, a shutdown awaited in between finds nothing serving and shuts the
+/// services down before those connections are served.
+///
+/// One taken once the services have started shutting down holds nothing up.
+#[must_use = "it counts as serving only until dropped"]
+pub struct ServingGuard(Arc<ServerState>);
 
-impl Drop for Serving {
+impl Drop for ServingGuard {
     fn drop(&mut self) {
         self.0.serving.send_modify(|n| *n -= 1);
     }

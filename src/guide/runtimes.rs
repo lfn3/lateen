@@ -103,11 +103,11 @@
 //! server was given, so the handle stops the accepting too.
 //!
 //! Each `serve_connection` future counts from when it is made, but the
-//! accept loop doesn't count. So trigger the `shutdown_token` first, wait for
-//! the loop to make a future for each connection still waiting to be
-//! accepted, then await `shutdown`: awaited sooner, it may find no
-//! connection open and shut the services down before the queued ones are
-//! served.
+//! handle can't see the accept loop. Have the loop hold a guard from
+//! `ServerHandle::serving` from before it starts until it has made a future
+//! for each connection still waiting to be accepted. Otherwise a
+//! `shutdown` awaited in between finds no connection open, and shuts the
+//! services down before the queued ones are served.
 //!
 //! A client can also close its connection without losing work: let its calls
 //! finish, drop every clone of its client and transport, then await the

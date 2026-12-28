@@ -3,8 +3,12 @@
 //! what those hold, but never up.
 
 use lateen::{
-    CallError, Direct, DirectTransport, InFlight, InMemoryTransport, Postcard, Server, Shutdown,
-    Shutdownable, TcpTransport, TransportError, TransportExt, rpc,
+    CallError, CarryRequest, Direct, DirectTransport, InFlight, InMemoryTransport, Postcard,
+    Server, ServiceRequest, Shutdown, Shutdownable, TcpTransport, TransportError, TransportExt,
+    frame::{Batch, RequestItem},
+    framing::{write_frame, write_hello},
+    hello::Hello,
+    rpc,
 };
 use std::{
     future::{Future, IntoFuture},
@@ -14,7 +18,12 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+};
 
 #[rpc]
 pub trait Task {
@@ -385,6 +394,51 @@ async fn in_memory_carries_on_a_shutdown_whose_request_was_dropped() {
     assert_eq!(log.events(), ["shutting down", "shut down"]);
 }
 
+/// The race left in the in-memory transport's closing. A request made while
+/// another carries out the shutdown is refused at once, so that one made by
+/// a service's own shutdown doesn't wait for itself. But if the request
+/// carrying it out is dropped then, nothing carries it on until the next
+/// request or `shutdown()`, though the shutdown was triggered and requests
+/// are being refused.
+#[tokio::test]
+#[ignore = "known race: a dropped carrier stalls the shutdown until the next request"]
+async fn in_memory_finishes_a_shutdown_whose_carrier_is_dropped_after_refusing_another() {
+    let log = Log::default();
+    let (gate, gate_rx) = watch::channel(false);
+    let shutdown = Shutdown::new();
+    let client = TaskClient::new(
+        InMemoryTransport::<Direct>::builder()
+            .register(
+                TaskDispatcher::new(SlowToShutDown {
+                    gate: gate_rx,
+                    log: log.clone(),
+                })
+                .on_shutdown(),
+            )
+            .shutdown(shutdown.clone())
+            .build(),
+    );
+    shutdown.trigger();
+    let mut carrier = Box::pin(client.ping().into_future());
+    assert!(
+        still_pending(&mut carrier).await,
+        "didn't wait for the hook"
+    );
+    assert!(
+        is_shutting_down(&within(client.ping()).await),
+        "a second request waited for the first's shutdown"
+    );
+    drop(carrier);
+
+    gate.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        log.events(),
+        ["shutting down", "shut down"],
+        "the shutdown stalled once its carrier was dropped"
+    );
+}
+
 /// Requests of its own transport, from a service as it shuts down.
 struct CallsItself {
     me: Arc<OnceLock<TaskClient<InMemoryTransport<Direct>>>>,
@@ -666,4 +720,56 @@ async fn a_server_drops_its_handlers_once_they_have_shut_down() {
     within(serving).await.unwrap().unwrap();
     drop(handle);
     assert!(dropped.load(Ordering::SeqCst), "the handler was kept");
+}
+
+/// A fire-and-forget `run(n)`, as a client lays it out.
+fn tell(n: u32) -> Vec<u8> {
+    let req = TaskRequest::Run(n);
+    let request = RequestItem {
+        call: None,
+        service: TaskRequest::SERVICE.into(),
+        method: req.method_index(),
+        body: CarryRequest::<Postcard>::write_request(req).unwrap(),
+    };
+    Batch::of(request).to_bytes().unwrap()
+}
+
+/// The race in an accept loop around `serve_connection`: the shutdown is
+/// triggered, then awaited while a client that already sent a tell waits to
+/// be accepted. The loop's `ServingGuard` holds the shutdown off until the
+/// loop has made that connection's future. Without the guard, nothing is
+/// serving when the shutdown is awaited, so it shuts the service down at
+/// once, and the tell then runs on a handler that has shut down.
+#[tokio::test]
+async fn a_serving_guard_holds_the_shutdown_for_connections_waiting_to_be_accepted() {
+    let log = Log::default();
+    let (handler, _) = gated("server", true, &log);
+    let server = Server::<Postcard>::new().register(TaskDispatcher::new(handler).on_shutdown());
+    let handle = server.handle();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    write_hello(&mut client, &Hello::of::<Postcard>())
+        .await
+        .unwrap();
+    write_frame(&mut client, &tell(1)).await.unwrap();
+
+    let accepting = handle.serving();
+    handle.shutdown_token().trigger();
+    let mut shutting = Box::pin(handle.shutdown());
+    assert!(
+        still_pending(&mut shutting).await,
+        "didn't wait for the accept loop"
+    );
+    assert!(log.events().is_empty(), "shut down before the queued tell");
+
+    // The accept loop, having seen the trigger, serves what is queued.
+    let (queued, _) = listener.accept().await.unwrap();
+    let connection = tokio::spawn(server.serve_connection(queued));
+    drop(accepting);
+    client.shutdown().await.unwrap();
+    within(connection).await.unwrap().unwrap();
+    within(shutting).await;
+    assert_eq!(log.events(), ["server ran 1", "server shut down"]);
 }

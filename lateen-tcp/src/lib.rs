@@ -13,5 +13,5 @@ mod test_format;
 #[cfg(test)]
 mod turmoil_tests;
 
-pub use server::{Listener, Server, ServerHandle};
+pub use server::{Listener, Server, ServerHandle, ServingGuard};
 pub use tcp::{TcpSink, TcpSource, TcpTransport, TcpTransportBuilder};
