@@ -102,3 +102,7 @@ required-features = ["serde", "tcp"]
 [[test]]
 name = "sync_methods_test"
 required-features = ["serde", "tcp"]
+
+[[test]]
+name = "trait_bounds_test"
+required-features = ["serde"]
