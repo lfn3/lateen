@@ -80,6 +80,14 @@ use syn::{
 /// Methods may be `async fn` or plain `fn`. A plain `fn` is called
 /// synchronously by the dispatcher.
 ///
+/// # The trait itself
+///
+/// The handler trait keeps the trait's supertraits and `where` clause, and
+/// adds `Send + Sync + 'static`, which its dispatcher needs. A supertrait's
+/// methods are not part of the service: only the trait's own methods are
+/// sent. The trait can't have generic parameters, since the generated types
+/// name the service without them.
+///
 /// Each client method returns an `lateen::Call`. Awaiting it calls the method
 /// and returns its result, if `T` borrows nothing. `.in_place().await` calls
 /// it and returns an `lateen::Received`, which holds the reply and lends `T`
@@ -398,7 +406,19 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
 
     let vis = &input.vis;
     let attrs = &input.attrs;
-    let generics = &input.generics;
+    // The request and response enums, client and dispatcher name the trait
+    // without parameters, so a generic service can't be expanded.
+    if let Some(param) = input.generics.params.first() {
+        return Err(syn::Error::new_spanned(
+            param,
+            "an `#[rpc]` trait can't have generic parameters; \
+             name concrete types in its methods instead",
+        ));
+    }
+    // Kept on the handler trait, alongside the bounds its dispatcher needs.
+    let supertraits = input.supertraits.iter();
+    let where_clause = &input.generics.where_clause;
+    let unsafety = &input.unsafety;
 
     let handler_items: Vec<TokenStream2> = input.items.iter().map(rewrite_handler_item).collect();
 
@@ -628,7 +648,10 @@ fn expand_rpc(input: ItemTrait, kind: Kind) -> syn::Result<TokenStream2> {
         // async fn methods are rewritten to fn -> impl Future + Send so the
         // BoxFuture dispatcher can be sent across threads.
         #(#attrs)*
-        #vis trait #trait_ident #generics: ::std::marker::Send + ::std::marker::Sync + 'static {
+        #vis #unsafety trait #trait_ident:
+            #(#supertraits +)* ::std::marker::Send + ::std::marker::Sync + 'static
+        #where_clause
+        {
             #(#handler_items)*
         }
 
@@ -1099,6 +1122,64 @@ mod tests {
         };
         let err = expand_rpc(input, Kind::Portable).unwrap_err().to_string();
         assert!(err.contains("`get_all` and `getAll`"), "got {err:?}");
+    }
+
+    #[test]
+    fn generic_traits_are_rejected() {
+        let traits: [ItemTrait; 3] = [
+            syn::parse_quote! { pub trait Store<T> { fn get(&self) -> T; } },
+            syn::parse_quote! { pub trait Store<'a> { fn get(&self) -> u32; } },
+            syn::parse_quote! { pub trait Store<const N: usize> { fn get(&self) -> u32; } },
+        ];
+        for input in traits {
+            for kind in [Kind::Portable, Kind::Local] {
+                let err = expand_rpc(input.clone(), kind).unwrap_err().to_string();
+                assert!(err.contains("can't have generic parameters"), "got {err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn handler_trait_keeps_supertraits_where_clause_and_unsafety() {
+        let input: ItemTrait = syn::parse_quote! {
+            pub unsafe trait Store: Clone + Default where Self: Sized {
+                fn get(&self) -> u32;
+            }
+        };
+        let file: syn::File = syn::parse2(expand_rpc(input, Kind::Portable).unwrap()).unwrap();
+        let handler = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Trait(t) if t.ident == "Store" => Some(t),
+                _ => None,
+            })
+            .expect("a handler trait");
+        assert!(handler.unsafety.is_some());
+        let supers: Vec<String> = handler
+            .supertraits
+            .iter()
+            .map(|b| quote!(#b).to_string().replace(' ', ""))
+            .collect();
+        assert_eq!(
+            supers,
+            [
+                "Clone",
+                "Default",
+                "::std::marker::Send",
+                "::std::marker::Sync",
+                "'static"
+            ]
+        );
+        let where_clause = handler
+            .generics
+            .where_clause
+            .as_ref()
+            .expect("a where clause");
+        assert_eq!(
+            quote!(#where_clause).to_string().replace(' ', ""),
+            "whereSelf:Sized"
+        );
     }
 
     #[test]

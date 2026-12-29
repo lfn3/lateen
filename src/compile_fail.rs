@@ -251,3 +251,27 @@
 //!     async fn note(&self) -> Result<u32, &str>;
 //! }
 //! ```
+//!
+//! A handler implements the service's supertraits:
+//!
+//! ```compile_fail,E0277
+//! #[lateen::rpc]
+//! pub trait Notes: Clone {
+//!     async fn note(&self, text: String);
+//! }
+//!
+//! struct Unclonable;
+//!
+//! impl Notes for Unclonable {
+//!     async fn note(&self, _text: String) {}
+//! }
+//! ```
+//!
+//! A service can't be generic:
+//!
+//! ```compile_fail
+//! #[lateen::rpc]
+//! pub trait Store<T> {
+//!     async fn get(&self) -> T;
+//! }
+//! ```
